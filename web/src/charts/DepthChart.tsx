@@ -8,7 +8,7 @@ import { linearScale, niceDomain, niceTicks, stepPath } from "./scale";
 
 const W = 640;
 const H = 200;
-const M = { top: 10, right: 56, bottom: 22, left: 8 };
+const M = { top: 10, right: 56, bottom: 22, left: 36 };
 
 /** Cumulative quantities from the best level outwards: `[price, total]` pairs. */
 export function cumulate(levels: readonly BookLevel[]): [number, number][] {

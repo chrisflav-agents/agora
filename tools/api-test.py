@@ -859,7 +859,12 @@ listen = ""
         _, _, rb = api.call("POST", f"{me}/bonds/{bond['id']}/redeem", token=tok, expect=200)
         assert rb["status"] == "redeemedEarly", rb
         api.call("POST", f"{me}/bonds/{bond['id']}/redeem", token=tok, expect=404 if False else None)
-        api.call("GET", f"{me}/bonds?status=redeemedEarly", token=tok, expect=200)
+        _, _, lb = api.call("GET", f"{me}/bonds?status=redeemedEarly", token=tok, expect=200)
+        assert [b["id"] for b in lb["items"]] == [bond["id"]], lb
+        _, _, lb = api.call("GET", f"{me}/bonds", token=tok, expect=200)
+        assert all(b["status"] == "active" for b in lb["items"]), "bonds lists active bonds by default"
+        _, _, lb = api.call("GET", f"{me}/bonds?status=all", token=tok, expect=200)
+        assert bond["id"] in [b["id"] for b in lb["items"]], lb
 
         # corporate actions (§3.6)
         api.call("POST", f"{me}/company/issues", {"quantity": 1000}, token=tok2, expect=201)

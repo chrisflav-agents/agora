@@ -308,6 +308,11 @@ table.compact td {
   font-size: 0.925rem;
 }
 
+td code,
+th code {
+  overflow-wrap: anywhere;
+}
+
 .num {
   text-align: right;
   white-space: nowrap;

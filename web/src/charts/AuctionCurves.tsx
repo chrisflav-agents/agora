@@ -9,7 +9,7 @@ import { linearScale, niceDomain, niceTicks, stepPath } from "./scale";
 
 const W = 640;
 const H = 260;
-const M = { top: 12, right: 64, bottom: 24, left: 8 };
+const M = { top: 12, right: 64, bottom: 24, left: 36 };
 
 /** The prices of the curve at which the executable volume `min(D, Σ)` is largest. */
 export function maxVolumeRange(curve: AuctionInstrument["curve"]): { low: number; high: number; volume: number } | null {

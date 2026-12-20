@@ -10,7 +10,7 @@ import { extent, linearScale, niceDomain, niceTicks, timeTicks } from "./scale";
 
 const W = 640;
 const H = 280;
-const M = { top: 12, right: 64, bottom: 24, left: 8 };
+const M = { top: 12, right: 64, bottom: 24, left: 24 };
 const VOL_H = 40;
 
 export function CandleChart({
@@ -44,7 +44,8 @@ export function CandleChart({
   const y = linearScale([d0, d1], [H - M.bottom - VOL_H - 4, M.top]);
   const maxVol = Math.max(1, ...candles.map((c) => c.volume));
   const vy = linearScale([0, maxVol], [H - M.bottom, H - M.bottom - VOL_H]);
-  const bw = Math.max(1, ((W - M.left - M.right) / Math.max(candles.length, (t1 - t0) / intervalMs)) * 0.7);
+  // at most 16 px wide, so that a few candles do not turn into blocks
+  const bw = Math.min(16, Math.max(1, ((W - M.left - M.right) / Math.max(candles.length, (t1 - t0) / intervalMs)) * 0.7));
   const first = candles[0]!;
   const last = candles[candles.length - 1]!;
   const shown = sel === null ? last : candles[sel]!;

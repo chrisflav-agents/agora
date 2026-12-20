@@ -14,7 +14,7 @@ export interface Series {
 
 const W = 640;
 const H = 260;
-const M = { top: 12, right: 72, bottom: 24, left: 8 };
+const M = { top: 12, right: 72, bottom: 24, left: 40 };
 const DASHES = [undefined, "6 3", "2 3", "8 3 2 3"];
 /** At most this many series (fixed slot order; more would need colours that cannot be told apart). */
 export const MAX_SERIES = 8;
@@ -137,7 +137,9 @@ export function LineChart({
         ))}
         {timeTicks(t0, t1, 5).map((t) => (
           <text key={t} x={x(t)} y={H - 6} textAnchor="middle" className="tick">
-            {new Date(t).toLocaleDateString(i.lang, { month: "short", day: "numeric" })}
+            {t1 - t0 < 2 * 86_400_000
+              ? new Date(t).toLocaleString(i.lang, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })
+              : new Date(t).toLocaleDateString(i.lang, { month: "short", day: "numeric" })}
           </text>
         ))}
         {shown.map((s, k) => (

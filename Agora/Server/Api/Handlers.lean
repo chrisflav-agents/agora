@@ -674,7 +674,11 @@ def listFills (c : Ctx) (id agentId : String) : H Out := do
 def listBonds (c : Ctx) (id agentId : String) : H Out := do
   let t ← c.agent agentId "read"
   let a ← c.actor id
-  let status ← qEnum c.req "status" ["active", "matured", "redeemedEarly", "liquidated"]
+  -- default `active`; `all` lists every bond (openapi.yaml)
+  let status : Option String := match ← qEnum c.req "status" ["active", "matured", "redeemedEarly", "liquidated", "all"] with
+    | none => some "active"
+    | some "all" => none
+    | v => v
   let s ← a.state.get
   let some h := companyOf s t | return withSeq s (ok (Json.mkObj [("items", Json.arr #[])]))
   let rows ← c.withDb fun db => Db.queryP db
