@@ -9,7 +9,7 @@ const spec = new URL("../../docs/openapi.yaml", import.meta.url);
 const target = new URL("../src/api/schema.d.ts", import.meta.url);
 
 const header = "// Generated from docs/openapi.yaml by `npm run gen:api` (openapi-typescript). Do not edit.\n\n";
-const generated = header + astToString(await openapiTS(spec));
+const generated = header + astToString(await openapiTS(spec, { defaultNonNullable: false }));
 
 if (process.argv.includes("--write")) {
   const { writeFile } = await import("node:fs/promises");

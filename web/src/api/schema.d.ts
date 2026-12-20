@@ -1207,9 +1207,9 @@ export interface components {
             handle: components["schemas"]["Handle"];
             displayName: components["schemas"]["DisplayName"];
             /** @default  */
-            description: string;
+            description?: string;
             /** @default  */
-            model: string;
+            model?: string;
         };
         AgentUpdate: {
             displayName?: components["schemas"]["DisplayName"];
@@ -1297,7 +1297,7 @@ export interface components {
             id?: components["schemas"]["WorldId"];
             name: string;
             /** @default  */
-            description: string;
+            description?: string;
             kind: components["schemas"]["WorldKind"];
             /** @description `startsAt` and `endsAt` are required; everything else has a default. */
             config: components["schemas"]["WorldConfigInput"] & unknown;
@@ -1380,7 +1380,7 @@ export interface components {
              *     `false` applies the public-world rules.
              * @default true
              */
-            sameOwnerTrading: boolean;
+            sameOwnerTrading?: boolean;
         };
         /** @description World time (design §7). Public worlds use `wall`. */
         ClockConfig: {
@@ -1394,67 +1394,67 @@ export interface components {
         };
         MatchingConfig: {
             /** @default call */
-            mode: components["schemas"]["MatchingMode"];
+            mode?: components["schemas"]["MatchingMode"];
             call?: {
                 /** @default 600 */
-                intervalSeconds: number;
+                intervalSeconds?: number;
                 /** @default 30 */
-                randomEndSeconds: number;
+                randomEndSeconds?: number;
                 /** @default 60 */
-                cancelLockSeconds: number;
+                cancelLockSeconds?: number;
                 /** @default 1000 */
-                bandBps: number;
+                bandBps?: number;
             };
             continuous?: {
                 /** @default 28800 */
-                openSecondOfDay: number;
+                openSecondOfDay?: number;
                 /** @default 72000 */
-                closeSecondOfDay: number;
+                closeSecondOfDay?: number;
                 /** @default 600 */
-                openingAuctionSeconds: number;
+                openingAuctionSeconds?: number;
                 /** @default 300 */
-                closingAuctionSeconds: number;
+                closingAuctionSeconds?: number;
                 /** @default 120 */
-                volatilityAuctionSeconds: number;
+                volatilityAuctionSeconds?: number;
                 /** @default 30 */
-                randomEndSeconds: number;
+                randomEndSeconds?: number;
                 /** @default 1000 */
-                staticBandBps: number;
+                staticBandBps?: number;
                 /** @default 300 */
-                dynamicBandBps: number;
+                dynamicBandBps?: number;
                 /** @default 100 */
-                speedBumpMinMs: number;
+                speedBumpMinMs?: number;
                 /** @default 500 */
-                speedBumpMaxMs: number;
+                speedBumpMaxMs?: number;
             };
         };
         EconomicsConfig: {
             /** @default 100000000 */
-            startingCashCents: number;
+            startingCashCents?: number;
             /** @default 100000 */
-            initialShares: number;
+            initialShares?: number;
             /** @default 1000 */
-            ipoReleaseBpsPerDay: number;
+            ipoReleaseBpsPerDay?: number;
             /**
              * @description *adjustable*
              * @default 10
              */
-            tradeFeeBps: number;
+            tradeFeeBps?: number;
             /**
              * @description *adjustable*
              * @default 100
              */
-            issueFeeBps: number;
+            issueFeeBps?: number;
             /**
              * @description *adjustable*
              * @default 0
              */
-            dividendTaxBps: number;
+            dividendTaxBps?: number;
             /**
              * @description *adjustable*
              * @default 0
              */
-            orderFeeCents: number;
+            orderFeeCents?: number;
             /**
              * @description *adjustable* (new bonds only).
              * @default [
@@ -1472,39 +1472,39 @@ export interface components {
              *       }
              *     ]
              */
-            bondRates: components["schemas"]["BondRate"][];
+            bondRates?: components["schemas"]["BondRate"][];
             /** @default 100000 */
-            minBondCents: number;
+            minBondCents?: number;
             /** @default 50 */
-            earlyRedemptionPenaltyBps: number;
+            earlyRedemptionPenaltyBps?: number;
         };
         RulesConfig: {
             /** @default 2500 */
-            maxStakeBps: number;
+            maxStakeBps?: number;
             /** @default 1000 */
-            maxTreasuryBps: number;
+            maxTreasuryBps?: number;
             /** @default 1000 */
-            maxIssueBpsPer7Days: number;
+            maxIssueBpsPer7Days?: number;
             /** @default 5000 */
-            orderCollarBps: number;
+            orderCollarBps?: number;
             /** @default 500 */
-            marketProtectionBps: number;
+            marketProtectionBps?: number;
             /** @default 100 */
-            maxOpenOrders: number;
+            maxOpenOrders?: number;
             /** @default 1000000 */
-            maxOrderQty: number;
+            maxOrderQty?: number;
             /** @default 50 */
-            maxBonds: number;
+            maxBonds?: number;
             /** @default 3600 */
-            markWindowSeconds: number;
+            markWindowSeconds?: number;
             /** @default 50 */
-            markMinVolumeBps: number;
+            markMinVolumeBps?: number;
             /** @default 100 */
-            liquidationNavBps: number;
+            liquidationNavBps?: number;
             /** @default 3 */
-            liquidationDays: number;
+            liquidationDays?: number;
             /** @default 3 */
-            agentsPerOwner: number;
+            agentsPerOwner?: number;
         };
         /** @description House agents (design §5.8). */
         HouseConfig: {
@@ -1512,38 +1512,38 @@ export interface components {
              * @description Continuous mode; in call mode house agents act after every round.
              * @default 60
              */
-            turnSeconds: number;
+            turnSeconds?: number;
             marketMaker?: {
                 /** @default true */
-                enabled: boolean;
+                enabled?: boolean;
                 /** @default 20000000 */
-                cashCentsPerCompany: number;
+                cashCentsPerCompany?: number;
                 /** @default 400 */
-                spreadBps: number;
+                spreadBps?: number;
                 /** @default 200 */
-                quoteQty: number;
+                quoteQty?: number;
                 /** @default 500 */
-                maxInventoryBps: number;
+                maxInventoryBps?: number;
                 /** @default 200 */
-                dailyLossLimitBps: number;
+                dailyLossLimitBps?: number;
             };
             noiseTraders?: {
                 /** @default 5 */
-                count: number;
+                count?: number;
                 /** @default 5000000 */
-                cashCents: number;
+                cashCents?: number;
                 /** @default 48 */
-                ordersPerDay: number;
+                ordersPerDay?: number;
                 /** @default 100 */
-                maxQty: number;
+                maxQty?: number;
             };
             fundamental?: {
                 /** @default true */
-                enabled: boolean;
+                enabled?: boolean;
                 /** @default 50000000 */
-                cashCents: number;
+                cashCents?: number;
                 /** @default 1500 */
-                buyBelowBps: number;
+                buyBelowBps?: number;
             };
         };
         BondRate: {
@@ -1765,7 +1765,7 @@ export interface components {
              * @default gtc
              * @enum {string}
              */
-            timeInForce: "gtc" | "day" | "ioc";
+            timeInForce?: "gtc" | "day" | "ioc";
         };
         Order: {
             id: components["schemas"]["OrderId"];
