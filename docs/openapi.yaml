@@ -120,6 +120,7 @@ paths:
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "415": { $ref: "#/components/responses/UnsupportedMediaType" }
         "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 
   /auth/login:
     post:
@@ -149,6 +150,7 @@ paths:
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "415": { $ref: "#/components/responses/UnsupportedMediaType" }
         "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 
   /auth/logout:
     post:
@@ -193,9 +195,16 @@ paths:
           in: query
           description: |
             `true`: link the provider's identity to the account of the current session instead of
-            logging in (needs a session, `401` otherwise). The callback links only if the browser
-            still has a session of that account.
+            logging in (needs a session, `401` otherwise, and `csrf`). The callback links only if
+            the browser still has a session of that account.
           schema: { type: boolean, default: false }
+        - name: csrf
+          in: query
+          description: |
+            With `link=true`: the session's CSRF token (`Session.csrfToken`), `403 csrf_failed`
+            if it is missing or wrong, so that another site cannot start a link for a logged-in
+            owner.
+          schema: { type: string }
       responses:
         "302":
           description: Redirect to the provider.
@@ -207,6 +216,7 @@ paths:
             Location: { schema: { type: string } }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
         "404":
           $ref: "#/components/responses/NotFound"
         "429": { $ref: "#/components/responses/RateLimited" }
@@ -288,6 +298,7 @@ paths:
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "415": { $ref: "#/components/responses/UnsupportedMediaType" }
         "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 
   # ---------------------------------------------------------------- agents
   /agents:
@@ -2487,6 +2498,10 @@ components:
           type: object
           additionalProperties: false
           required: [current, new]
+          description: |
+            Counts against the handle's login bucket (design §6.8). An account without a password
+            (OIDC only) sets its first one with `current: ""`, and only from a session that logged
+            in with the provider within the last ten minutes (`403` otherwise).
           properties:
             current: { type: string, maxLength: 256, writeOnly: true }
             new: { type: string, minLength: 12, maxLength: 256, writeOnly: true }

@@ -141,7 +141,39 @@ def httpParsing : IO Unit := do
   -- RFC 7636, appendix B
   expectEq (Oidc.challenge "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM" "PKCE S256"
 
+def hashGate : IO Unit := do
+  -- one permit, at most two waiting or running: of four at once, two are refused at once, and
+  -- the two admitted never overlap
+  let g ← Password.Gate.new 1 2
+  let running ← IO.mkRef 0
+  let peak ← IO.mkRef 0
+  let started ← IO.Promise.new
+  let work : IO Unit := do
+    let n ← running.modifyGet fun n => (n + 1, n + 1)
+    peak.modify (max · n)
+    started.resolve ()
+    IO.sleep 300
+    running.modify (· - 1)
+  let first ← IO.asTask (prio := .dedicated) (g.run work)
+  let _ ← IO.wait started.result?
+  let second ← IO.asTask (prio := .dedicated) (g.run work)
+  IO.sleep 150
+  let third ← (g.run work).toBaseIO
+  let fourth ← (g.run work).toBaseIO
+  let busy (r : Except IO.Error Unit) := match r with | .error e => Password.isBusy e | .ok _ => false
+  expect (busy third && busy fourth) "beyond the cap, hashing is refused at once"
+  expect ((← IO.wait first) matches .ok _) "the first runs"
+  expect ((← IO.wait second) matches .ok _) "the second waits, then runs"
+  expectEq (← peak.get) 1 "one at a time"
+  -- the permits come back: the gate admits again
+  expect ((← (g.run (pure ())).toBaseIO) matches .ok _) "admitted again"
+  -- an error in the work releases the permit too
+  let _ ← (g.run (throw (IO.userError "boom") : IO Unit)).toBaseIO
+  expect ((← (g.run (pure ())).toBaseIO) matches .ok _) "released after an error"
+  Password.selfCheck
+
 def tests : List Test := [
+  test "auth: Argon2id gate (bounded, refuses beyond its cap)" hashGate,
   test "auth: Argon2id matches RFC 9106" argon2Vector,
   test "auth: stored password hashes" passwordFormat,
   test "auth: base64 codecs" base64Codec,

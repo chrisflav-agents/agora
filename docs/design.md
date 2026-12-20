@@ -1680,12 +1680,22 @@ against login CSRF.
 
 *Clarification:* the handles in `auth.admins` cannot be registered through the API (`403`): an
 admin is created with `agora create-admin` and given a password with `agora owner password` (or
-an OIDC identity), so that nobody claims an admin handle by registering it first.
+an OIDC identity), so that nobody claims an admin handle by registering it first. Only accounts
+made with `agora create-admin` are promoted to `admin` by the list: an account that got such a
+handle otherwise (registered before the handle was listed, or named after an OIDC claim) is not,
+and the server warns about it when it starts.
+
+*Clarification:* a password change counts against the handle's login bucket (§6.8). An account
+without a password (OIDC only) sets its first one only from a session that logged in with the
+provider within the last ten minutes. An event stream opened with a session ends, like one
+opened with a token, when the session ends (logout, expiry, a password change, the account
+disabled) or the agent it names is no longer the account's.
 
 *Clarification:* the OIDC login binds its `state` to the browser with the cookie
 `__Host-agora_oidc` (10 minutes); the pending login (`state`, `nonce`, PKCE verifier, `returnTo`)
 is stored hashed by `state` and used once. A login started with `link=true` by a logged-in owner
-links the provider's identity (`iss` + `sub`) to that account, if the browser still has a session
+(with the session's CSRF token as the query parameter `csrf`, since a cross-site navigation
+carries the `SameSite=Lax` cookie) links the provider's identity (`iss` + `sub`) to that account, if the browser still has a session
 of it at the callback (refused if another account has the identity); logging out drops pending
 links. Disabling an account (or setting it back to `pending`) also stops its agents' tokens. An
 unknown identity gets a new account per `auth.registration` (handle from `preferred_username`,

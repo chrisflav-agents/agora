@@ -489,6 +489,36 @@ class FakeIdp:
 
 # ------------------------------------------------------------------ a browser with a session
 
+class SessionStream(Stream):
+    """An event stream opened with a browser's session cookie."""
+
+    def __init__(self, browser, path):
+        import threading
+        hs = {"Accept": "text/event-stream",
+              "Cookie": "; ".join(f"{k}={v}" for k, v in browser.cookies.items())}
+        # streams closed just before free their slots once the server notices (within a second)
+        for attempt in range(20):
+            try:
+                self.r = OPENER.open(urllib.request.Request(browser.base + path, headers=hs), timeout=60)
+                break
+            except urllib.error.HTTPError as e:
+                if e.code != 429 or attempt == 19:
+                    raise Failure(f"stream: {e.code}")
+                time.sleep(0.5)
+        if self.r.status != 200:
+            raise Failure(f"stream: {self.r.status}")
+        self.msgs = []
+        self.thread = threading.Thread(target=self.read, daemon=True)
+        self.thread.start()
+
+    def ends(self, what, seconds=8.0):
+        """The server ends the stream (EOF) within `seconds` (it re-checks every 2 s)."""
+        self.thread.join(seconds)
+        if not self.closed():
+            self.close()
+            raise Failure(f"the session stream stayed open after {what}")
+
+
 class Browser:
     """Cookies, `Origin` and the session's CSRF token, as the web UI sends them (§6.2.2)."""
 
@@ -537,6 +567,7 @@ class Browser:
         q = {"returnTo": return_to}
         if link:
             q["link"] = "true"
+            q["csrf"] = self.csrf
         _, h, _ = self.call("GET", "/api/v1/auth/oidc/login?" + urllib.parse.urlencode(q), expect=302)
         loc = h["Location"]
         try:
@@ -1053,6 +1084,7 @@ listen = ""
         # the account; a password change ends the other sessions, not this one (§6.2.2)
         other = Browser(api, base)
         other.login("olivia", "olivia-secret-1")
+        other_stream = SessionStream(other, f"{OW}/stream?agentId={oa['id']}")
         olivia.call("PATCH", f"{P}/account", {"password": {"current": "wrong", "new": "olivia-secret-2"}}, expect=403)
         olivia.call("PATCH", f"{P}/account", {"password": {"current": "olivia-secret-1", "new": "short"}}, expect=400)
         _, _, acc = olivia.call("PATCH", f"{P}/account", {"displayName": "Olivia O.", "email": None}, expect=200)
@@ -1060,6 +1092,7 @@ listen = ""
         olivia.call("PATCH", f"{P}/account", {"password": {"current": "olivia-secret-1", "new": "olivia-secret-2"}},
                     expect=200)
         other.call("GET", f"{P}/session", expect=401)
+        other_stream.ends("a password change ended the session")
         olivia.refresh()
         anon.login("olivia", "olivia-secret-1", expect=401)
 
@@ -1074,6 +1107,19 @@ listen = ""
         root.call("PATCH", f"{P}/admin/accounts/{pat_acc['id']}", {"status": "active"}, expect=200)
         pat.oidc("/agents?x=1")
         assert pat.refresh()["account"]["handle"] == "pat-pyle"
+        # a first password needs a recent login with the provider: not with a session that logged
+        # in with it more than ten minutes ago (moved back in the database here)
+        pat_hash = hashlib.sha256(pat.cookies["__Host-agora_session"].encode()).hexdigest()
+        def age_oidc_login(ms):
+            import sqlite3
+            with sqlite3.connect(os.path.join(tmp, "agora.sqlite"), timeout=10) as dbc:
+                dbc.execute("UPDATE sessions SET oidc_auth_at = oidc_auth_at - ? WHERE id_hash = ?", (ms, pat_hash))
+        age_oidc_login(11 * 60 * 1000)
+        pat.call("PATCH", f"{P}/account", {"password": {"current": "", "new": "pat-pyle-secret-1"}}, expect=403)
+        age_oidc_login(-11 * 60 * 1000)
+        pat.call("PATCH", f"{P}/account", {"password": {"current": "x", "new": "pat-pyle-secret-1"}}, expect=403)
+        _, _, pacc = pat.call("PATCH", f"{P}/account", {"password": {"current": "", "new": "pat-pyle-secret-1"}}, expect=200)
+        assert sorted(pacc["loginMethods"]) == ["oidc", "password"], pacc
         for t in ["nonce", "aud", "exp", "iss", "sig", "none"]:
             idp.tamper = t
             Browser(api, base).oidc("/", expect_error="oidc_failed")
@@ -1092,6 +1138,9 @@ listen = ""
         # linking: olivia links the provider identity of another user to her account
         idp.user = {"sub": "pyle-olivia", "preferred_username": "olivia", "name": "Olivia"}
         anon.call("GET", f"{P}/auth/oidc/login?link=true", expect=401)
+        # starting a link needs the session's CSRF token: a cross-site GET carries the cookie only
+        olivia.call("GET", f"{P}/auth/oidc/login?link=true", expect=403)
+        olivia.call("GET", f"{P}/auth/oidc/login?link=true&csrf=" + "a" * len(olivia.csrf), expect=403)
         olivia.oidc("/settings", link=True)
         assert sorted(olivia.refresh()["account"]["loginMethods"]) == ["oidc", "password"]
         fresh = Browser(api, base)
@@ -1115,6 +1164,13 @@ listen = ""
         st_, first = session_stream(olivia, f"{OW}/stream?agentId={oa['id']}")
         assert st_ == 200 and oa["id"] in first, first
         assert session_stream(olivia, f"{OW}/stream?agentId={ra['id']}")[0] == 404
+        # a session's stream ends with the session (§6.2.2): disabled account, logout
+        _, _, pa = pat.call("POST", f"{P}/agents", {"handle": "pat-bot", "displayName": "Pat bot"}, expect=201)
+        pat_stream = SessionStream(pat, f"{P}/worlds/season-1/stream?agentId={pa['id']}")
+        root.call("PATCH", f"{P}/admin/accounts/{pat_acc['id']}", {"status": "disabled"}, expect=200)
+        pat_stream.ends("the account was disabled")
+        root.call("PATCH", f"{P}/admin/accounts/{pat_acc['id']}", {"status": "active"}, expect=200)
+        olivia_stream = SessionStream(olivia, f"{OW}/stream?agentId={oa['id']}")
         # disabling an owner stops its agents' tokens too
         _, _, accs = root.call("GET", f"{P}/admin/accounts?limit=100", expect=200)
         mid = next(a["id"] for a in accs["items"] if a["handle"] == "mallory")
@@ -1124,6 +1180,7 @@ listen = ""
         # logout
         _, h, _ = olivia.call("POST", f"{P}/auth/logout", expect=204)
         olivia.call("GET", f"{P}/session", expect=401)
+        olivia_stream.ends("logout")
         olivia.csrf = None
         olivia.call("GET", f"{P}/agents", expect=401)
         root.call("PATCH", f"{P}/admin/accounts/{pat_acc['id']}", {"status": "disabled"}, expect=200)
@@ -1139,8 +1196,11 @@ listen = ""
             f.write(text.replace("anonymousBurst = 1000", "anonymousBurst = 5")
                         .replace("anonymousRequestsPerMinute = 6000", "anonymousRequestsPerMinute = 1")
                         .replace("loginBurst = 1000", "loginBurst = 3")
-                        .replace("loginRequestsPerMinute = 6000", "loginRequestsPerMinute = 1"))
+                        .replace("loginRequestsPerMinute = 6000", "loginRequestsPerMinute = 1")
+                        .replace('admins = ["root"]', 'admins = ["root", "olivia"]'))
         proc = start(binary, config, base)
+        # olivia's handle is now in auth.admins, but she registered through the API: not promoted
+        assert Browser(api, base).login("olivia", "olivia-secret-2")["account"]["role"] == "user"
         calls = [api.call("GET", "/api/v1/worlds") for _ in range(8)]
         statuses = [st for st, _, _ in calls]
         # (the start-up check of the server took some of the burst)
@@ -1153,6 +1213,10 @@ listen = ""
         # admin's session has its owner bucket, not the exhausted anonymous one)
         logins = [root.call("POST", "/api/v1/auth/login", {"handle": "nobody", "password": "x"})[0] for _ in range(5)]
         assert logins[0] == 401 and logins[-1] == 429 and logins == sorted(logins), logins
+        # guesses of the current password take from the handle's login bucket as well
+        changes = [root.call("PATCH", f"{P}/account", {"password": {"current": "wrong-guess", "new": "root-secret-new-1"}})[0]
+                   for _ in range(5)]
+        assert changes[0] == 403 and changes[-1] == 429 and changes == sorted(changes), changes
 
         # route table vs openapi.yaml: every operation was exercised
         missing = []
