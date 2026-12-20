@@ -1,0 +1,21 @@
+name = "agora"
+version = "0.1.0"
+defaultTargets = ["Agora", "agora"]
+testDriver = "tests"
+
+# The game core: pure Lean, no IO (docs/design.md §4).
+[[lean_lib]]
+name = "Agora"
+
+[[lean_lib]]
+name = "AgoraTests"
+
+# The server and its administration commands.
+[[lean_exe]]
+name = "agora"
+root = "Main"
+
+# The test suite, run by `lake test`.
+[[lean_exe]]
+name = "tests"
+root = "AgoraTests.Main"
