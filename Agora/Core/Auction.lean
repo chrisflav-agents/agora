@@ -52,28 +52,39 @@ structure Segment where
 
 private def absI (x : Int) : Nat := x.natAbs
 
+/-- Of two prices, the one closer to `ref`; of two equally close, the higher one (§4.4 step 4). -/
+def better (ref a b : Nat) : Nat :=
+  let da := absI ((a : Int) - ref)
+  let db := absI ((b : Int) - ref)
+  if da < db then a else if db < da then b else max a b
+
+/-- The price of a segment closest to `ref` (clamped into the segment, which changes nothing for
+a valid `ref`). -/
+def closestIn (ref : Nat) (s : Segment) : Nat :=
+  if ref ≤ s.lo then s.lo
+  else if ref ≥ s.hi then s.hi
+  else max s.lo (min s.hi (better ref (roundDown ref) (roundUp ref)))
+
 /-- Steps 1–4 of §4.4 over segments (a single price is a segment with `lo = hi`). -/
-def choose (segs : Array Segment) (ref : Nat) : Option Clearing := do
+def choose (segs : Array Segment) (ref : Nat) : Option Clearing :=
   let maxV := segs.foldl (fun m s => max m s.volume) 0
-  if maxV = 0 then none
-  let p1 := segs.filter (·.volume == maxV)
-  let minU := p1.foldl (fun m s => min m (absI s.surplus)) (absI p1[0]!.surplus)
-  let p2 := p1.filter (fun s => absI s.surplus == minU)
-  if p2.all (·.surplus > 0) then
-    return { price := p2.foldl (fun m s => max m s.hi) 0, volume := maxV }
-  if p2.all (·.surplus < 0) then
-    return { price := p2.foldl (fun m s => min m s.lo) maxPrice, volume := maxV }
-  -- step 4: the price closest to `ref`; of two equally close, the higher one
-  let better (a b : Nat) : Nat :=
-    let da := absI ((a : Int) - ref)
-    let db := absI ((b : Int) - ref)
-    if da < db then a else if db < da then b else max a b
-  let closestIn (s : Segment) : Nat :=
-    if ref ≤ s.lo then s.lo
-    else if ref ≥ s.hi then s.hi
-    else better (roundDown ref) (roundUp ref)
-  let first := closestIn p2[0]!
-  return { price := p2.foldl (fun m s => better m (closestIn s)) first, volume := maxV }
+  if maxV = 0 then none else
+  let p1 := segs.toList.filter (·.volume == maxV)
+  match p1 with
+  | [] => none
+  | s1 :: _ =>
+    let minU := p1.foldl (fun m s => min m (absI s.surplus)) (absI s1.surplus)
+    match p1.filter (fun s => absI s.surplus == minU) with
+    | [] => none
+    | s0 :: rest =>
+      if (s0 :: rest).all (·.surplus > 0) then
+        some { price := rest.foldl (fun m s => max m s.hi) s0.hi, volume := maxV }
+      else if (s0 :: rest).all (·.surplus < 0) then
+        some { price := rest.foldl (fun m s => min m s.lo) s0.lo, volume := maxV }
+      else
+        -- step 4: the price closest to `ref`; of two equally close, the higher one
+        some { price := rest.foldl (fun m s => better ref m (closestIn ref s)) (closestIn ref s0),
+               volume := maxV }
 
 /-- All valid prices in a normalised band (for the brute-force reference). -/
 def candidates (b : Band) : Array Nat := Id.run do
@@ -95,23 +106,31 @@ def clearingPriceBrute (buys sells : Array AOrder) (band : Band) (ref : Nat) : O
     { lo := p, hi := p, volume := min d s, surplus := (d : Int) - s : Segment }
   choose segs ref
 
+/-- One segment starting at `lo` and ending at `hi`, clamped into the band (which changes nothing
+for the starts `segments` computes). -/
+def mkSeg (b : Band) (buys sells : Array AOrder) (lo hi : Nat) : Segment :=
+  let lo := min (max lo b.lo) b.hi
+  let hi := max lo (min hi b.hi)
+  let d := demand buys lo
+  let s := supply sells lo
+  { lo, hi, volume := min d s, surplus := (d : Int) - s }
+
+/-- Segments from sorted, distinct start prices: each ends right before the next start. -/
+def mkSegs (b : Band) (buys sells : Array AOrder) : List Nat → List Segment
+  | [] => []
+  | [lo] => [mkSeg b buys sells lo b.hi]
+  | lo :: next :: rest => mkSeg b buys sells lo (prevPrice next) :: mkSegs b buys sells (next :: rest)
+
 /-- The segments of the candidate range between breakpoints: `Σ` changes at sell limits, `D`
 right after buy limits. -/
-def segments (buys sells : Array AOrder) (band : Band) : Array Segment := Id.run do
+def segments (buys sells : Array AOrder) (band : Band) : Array Segment :=
   let b := normBand band
-  if b.lo > b.hi then return #[]
+  if b.lo > b.hi then #[] else
   let starts :=
     #[b.lo] ++ (sells.filter (fun s => b.lo < s.limit && s.limit ≤ b.hi)).map (·.limit) ++
       (buys.filter (fun x => b.lo ≤ x.limit && x.limit < b.hi)).map (fun x => nextPrice x.limit)
-  let starts := (starts.qsort (· < ·)).toList.eraseDups.toArray
-  let mut out := #[]
-  for i in [0:starts.size] do
-    let lo := starts[i]!
-    let hi := if i + 1 < starts.size then prevPrice starts[i+1]! else b.hi
-    let d := demand buys lo
-    let s := supply sells lo
-    out := out.push { lo, hi, volume := min d s, surplus := (d : Int) - s }
-  return out
+  let starts := (starts.qsort (· < ·)).toList.eraseDups
+  (mkSegs b buys sells starts).toArray
 
 /-- §4.4, evaluated on segments. Equal to `clearingPriceBrute` (tested on random books). -/
 def clearingPrice (buys sells : Array AOrder) (band : Band) (ref : Nat) : Option Clearing :=
@@ -192,12 +211,20 @@ where
         let rems := lvl.map (fun o => (o, o.qty * r % total))
         (items ++ rest.flatten.map (fun o => { id := o.id, q := o.qty, a := 0 }), some (r, rems))
 
+/-- Group adjacent orders with equal limits. -/
+def groupByLimit : List AOrder → List (List AOrder)
+  | [] => []
+  | x :: xs =>
+    match groupByLimit xs with
+    | g :: rest => if (g.head?.map (·.limit)) == some x.limit then (x :: g) :: rest else [x] :: g :: rest
+    | [] => [[x]]
+
 /-- Group orders into price levels, most aggressive first; orders within a level by id. -/
 def levels (isBuy : Bool) (orders : Array AOrder) : List (List AOrder) :=
-  let sorted := orders.qsort fun a b =>
+  let sorted := orders.toList.mergeSort fun a b =>
     if a.limit != b.limit then (if isBuy then a.limit > b.limit else a.limit < b.limit)
-    else a.id < b.id
-  (sorted.toList.splitBy (fun a b => a.limit == b.limit))
+    else a.id ≤ b.id
+  groupByLimit sorted
 
 /-- Which orders of the marginal level get one of the `k` leftover shares: the largest
 remainders; ties at the cut are broken by a permutation drawn from the PRNG (§4.5). -/

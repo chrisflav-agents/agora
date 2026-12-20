@@ -12,6 +12,27 @@ namespace Agora
 
 open Std
 
+namespace Holder
+
+/-- A holder's side of a fill (§4.8): a buyer pays `p·q + fee` and receives `q` shares, its
+reservation shrinks by `released`; a seller receives `p·q − fee − issueFee` and delivers `q`
+reserved shares. -/
+def applyFill (side : Side) (sym : Symbol) (p q fee issueFee released : Nat) (h : Holder) : Holder :=
+  let n : Int := p * q
+  match side with
+  | .buy =>
+    let h := { h with cash := h.cash - n - fee, reservedCash := h.reservedCash - released }
+    h.setPosition sym (h.position sym + q)
+  | .sell =>
+    let h := { h with cash := h.cash + n - fee - issueFee }
+    let h := h.setPosition sym (h.position sym - q)
+    h.setReserved sym (h.reserved sym - q)
+
+/-- Add `amount` to a holder's cash (the bank's fee income). -/
+def creditCash (amount : Nat) (h : Holder) : Holder := { h with cash := h.cash + amount }
+
+end Holder
+
 namespace WorldState
 
 private def subNat (a b : Nat) : Nat := a - b
@@ -122,17 +143,8 @@ def applyBody (s : WorldState) (time : Time) : EventBody → WorldState
     let s := { s with nextIds := { s.nextIds with trade := max s.nextIds.trade (id + 1) } }
     s.recordExecution sym { time, price := p, qty := q, tradeId := some id }
   | .fill id holder sym side p q fee issueFee released =>
-    let n : Int := p * q
-    let s := s.modifyHolder holder fun h =>
-      match side with
-      | .buy =>
-        let h := { h with cash := h.cash - n - fee, reservedCash := h.reservedCash - released }
-        h.setPosition sym (h.position sym + q)
-      | .sell =>
-        let h := { h with cash := h.cash + n - fee - issueFee }
-        let h := h.setPosition sym (h.position sym - q)
-        h.setReserved sym (h.reserved sym - q)
-    let s := s.modifyHolder HolderId.bank fun h => { h with cash := h.cash + fee + issueFee }
+    let s := s.modifyHolder holder (Holder.applyFill side sym p q fee issueFee released)
+    let s := s.modifyHolder HolderId.bank (Holder.creditCash (fee + issueFee))
     let s := if holder == HolderId.ipo && side == .sell then
         s.modifyCompany sym fun c => { c with ipoSold := c.ipoSold + q }
       else s

@@ -15,3 +15,4 @@ import Agora.Core.Step
 import Agora.Core.Invariants
 import Agora.Core.Json
 import Agora.Core.MarketData
+import Agora.Core.Proofs
