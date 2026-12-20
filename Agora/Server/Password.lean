@@ -1,6 +1,6 @@
 import Agora.Server.Native
 import Agora.Server.Crypto
-import Std.Sync.Mutex
+import Std.Sync.Semaphore
 
 /-!
 # Password hashing (docs/design.md §2.1, §6.11)
@@ -11,8 +11,11 @@ Passwords are hashed with Argon2id (RFC 9106) with the parameters of §6.11 (64 
 `libcrypto` that the Lean toolchain links into every executable: a maintained, vetted
 implementation rather than one written for this project. Verification reads the parameters from
 the stored string, so they can be raised later; `needsRehash` tells when a stored hash uses weaker
-ones. Hashing takes 64 MiB and on the order of 100 ms, so at most one runs at a time
-(`hashLock`); the login rate limits (§6.8) bound how often that happens.
+ones. Hashing takes 64 MiB and on the order of 100 ms, so at most `hashSlots` run at once and at
+most `hashQueueMax` wait or run (`gate`): beyond that, `hash` and `verify` throw (`isBusy`) instead of
+queueing, which the API answers with `503 unavailable`. The request pipeline runs the endpoints
+that hash on dedicated threads, so a queue of logins never holds the threads that serve the rest of
+the API; the login rate limits (§6.8) bound how often each client gets to hash.
 -/
 
 namespace Agora.Server.Password
@@ -28,12 +31,43 @@ def defaultParams : Params := {}
 /-- Passwords are 12–256 characters (§6.11). -/
 def acceptable (pw : String) : Bool := 12 ≤ pw.length && pw.length ≤ 256
 
-initialize hashLock : Std.BaseMutex ← Std.BaseMutex.new
+/-- How many Argon2id computations run at once. -/
+def hashSlots : Nat := 2
+/-- How many may wait or run in total; more are refused (`isBusy`). -/
+def hashQueueMax : Nat := 16
 
-private def derive (pw : String) (salt : ByteArray) (ps : Params) : IO ByteArray := do
-  hashLock.lock
-  try Native.argon2id pw.toUTF8 salt .empty .empty ps.t.toUInt32 ps.m.toUInt32 ps.p.toUInt32 32
-  finally hashLock.unlock
+deriving instance Nonempty for Std.Semaphore
+
+/-- A bounded semaphore with a cap on its waiters. -/
+structure Gate where
+  sem : Std.Semaphore
+  inUse : IO.Ref Nat
+  cap : Nat
+  deriving Nonempty
+
+def Gate.new (slots cap : Nat) : BaseIO Gate :=
+  return { sem := ← Std.Semaphore.new slots, inUse := ← IO.mkRef 0, cap }
+
+/-- The message of the error that `Gate.run` throws when the gate is full. -/
+def busyMessage : String := "password hashing is busy"
+
+def isBusy (e : IO.Error) : Bool := toString e == busyMessage
+
+/-- Run `act` with a permit of the gate; throws `busyMessage` at once if `cap` already wait or run. -/
+def Gate.run (g : Gate) (act : IO α) : IO α := do
+  let admitted ← g.inUse.modifyGet fun n => if n ≥ g.cap then (false, n) else (true, n + 1)
+  unless admitted do throw (IO.userError busyMessage)
+  try
+    let permit ← g.sem.acquire
+    let _ ← IO.wait permit.result?
+    try act finally g.sem.release
+  finally
+    g.inUse.modify (· - 1)
+
+initialize gate : Gate ← Gate.new hashSlots hashQueueMax
+
+private def derive (pw : String) (salt : ByteArray) (ps : Params) : IO ByteArray :=
+  gate.run (Native.argon2id pw.toUTF8 salt .empty .empty ps.t.toUInt32 ps.m.toUInt32 ps.p.toUInt32 32)
 
 def encode (ps : Params) (salt tag : ByteArray) : String :=
   s!"$argon2id$v=19$m={ps.m},t={ps.t},p={ps.p}${Crypto.base64 salt}${Crypto.base64 tag}"
@@ -63,9 +97,7 @@ def decode (stored : String) : Option (Params × ByteArray × ByteArray) := do
 /-- Whether `pw` matches the stored hash (constant-time comparison of the tags). -/
 def verify (pw stored : String) : IO Bool := do
   let some (ps, salt, tag) := decode stored | return false
-  hashLock.lock
-  let out ← try Native.argon2id pw.toUTF8 salt .empty .empty ps.t.toUInt32 ps.m.toUInt32 ps.p.toUInt32 tag.size.toUInt32
-    finally hashLock.unlock
+  let out ← gate.run (Native.argon2id pw.toUTF8 salt .empty .empty ps.t.toUInt32 ps.m.toUInt32 ps.p.toUInt32 tag.size.toUInt32)
   return Native.ctEqual out tag
 
 /-- Whether a stored hash uses other parameters than the current ones. -/
@@ -85,5 +117,14 @@ def dummy : IO String := do
     let h ← hash (Crypto.toHex (← IO.getRandomBytes 16))
     dummyHash.set (some h)
     return h
+
+/-- Argon2id against the test vector of RFC 9106 §5.3: run once when the server starts, so that a
+`libcrypto` whose ABI differs from the prototypes declared in `c/agora_native.c` stops the server
+instead of producing wrong hashes. -/
+def selfCheck : IO Unit := do
+  let rep (n : Nat) (b : UInt8) : ByteArray := ByteArray.mk (Array.replicate n b)
+  let out ← Native.argon2id (rep 32 1) (rep 16 2) (rep 8 3) (rep 12 4) 3 32 4 32
+  unless Crypto.toHex out == "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659" do
+    throw (IO.userError "Argon2id self-check failed: libcrypto does not compute the RFC 9106 test vector")
 
 end Agora.Server.Password

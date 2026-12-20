@@ -98,7 +98,7 @@ private partial def dechunk (b : ByteArray) (pos : Nat) (acc : ByteArray) : Opti
   let mut i := pos
   while i + 1 < b.size && !(b[i]! == 13 && b[i+1]! == 10) do i := i + 1
   guard (i + 1 < b.size)
-  let line := String.fromUTF8! (b.extract pos i)
+  let line ← String.fromUTF8? (b.extract pos i)
   let sizeStr := ((line.splitOn ";").headD "").trimAscii.toString
   let size ← hexVal? sizeStr
   guard (!sizeStr.isEmpty)
@@ -129,7 +129,7 @@ def parseResponse (raw : ByteArray) : Except String Response := do
   let some text := String.fromUTF8? body | throw "the response body is not UTF-8"
   return { status, headers, body := text }
 
-/-- Send one request (`Connection: close`) and read the response; 10 s timeout, 1 MiB at most. -/
+/-- Send one request (`Connection: close`) and read the response; 10 s for the whole exchange, 1 MiB at most. -/
 def request (caFile method url : String) (headers : List (String × String) := []) (body : String := "") :
     IO Response := do
   unless allowedUrl url do throw (IO.userError s!"refusing a non-https URL: {url}")

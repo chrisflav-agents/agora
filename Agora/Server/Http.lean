@@ -53,6 +53,12 @@ def loginRoute (method : String) (segs : List String) : Bool :=
   | "GET", ["auth", "oidc", "login"] | "GET", ["auth", "oidc", "callback"] => true
   | _, _ => false
 
+/-- The endpoints that hash passwords (Argon2id): run on a dedicated thread (`Password.gate`). -/
+def hashingRoute (method : String) (segs : List String) : Bool :=
+  match method, segs with
+  | "POST", ["auth", "login"] | "POST", ["auth", "register"] | "PATCH", ["account"] => true
+  | _, _ => false
+
 def unsafeMethod (m : String) : Bool := m == "POST" || m == "PATCH" || m == "PUT" || m == "DELETE"
 
 def dispatch (c : Ctx) : H Out := do
@@ -223,8 +229,12 @@ def handle (app : App) (r : Req) : IO Out := do
                          limit := adm.limit, orderRemaining := adm.orderRemaining }
       let res ← try dispatch ctx |>.run
         catch e =>
-          IO.eprintln s!"{requestId}: internal error: {e}"
-          pure (.error { status := 500, code := "internal", detail := "Internal error." })
+          if Password.isBusy e then
+            pure (.error { status := 503, code := "unavailable", detail := "Too many logins at once; retry shortly.",
+                           headers := #[("Retry-After", "1")] })
+          else
+            IO.eprintln s!"{requestId}: internal error: {e}"
+            pure (.error { status := 500, code := "internal", detail := "Internal error." })
       -- a session whose expiry slid gets its cookie again (unless the response sets it anyway)
       let renew := match adm.session.bind (·.renewedCookie) with
         | some ck => #[("Set-Cookie", ck)]
@@ -341,7 +351,7 @@ def respond (o : Out) : Async (Response Body.Stream) := do
   let st ← Body.fromBytes bytes
   return b.body st
 
-/-- How often an open stream checks that its token still stands (ms). -/
+/-- How often an open stream checks that its token or session still stands (ms). -/
 def authRecheckMs : Nat := 2000
 
 /-- The streaming response of `GET /worlds/{worldId}/stream`. -/
@@ -418,12 +428,19 @@ def streamResponse (app : App) (r : Req) (worldId : String) : IO (Except Out (Re
           while true do
             -- the token must still stand (§6.2.3: revocation is immediate): revoked, expired or
             -- deactivated, the stream ends; a reconnect then gets 401
-            if let some t := adm.token then
-              let tm ← (IO.monoMsNow : IO Nat)
-              if tm - lastAuth ≥ authRecheckMs then
-                lastAuth := tm
-                let now ← (wallNow : IO Nat)
+            -- the same for an owner session (§6.2.2): logged out, expired, ended by a password
+            -- change, the account disabled, or the agent no longer the account's
+            let tm ← (IO.monoMsNow : IO Nat)
+            if tm - lastAuth ≥ authRecheckMs then
+              lastAuth := tm
+              let now ← (wallNow : IO Nat)
+              match adm.token, adm.session with
+              | some t, _ =>
                 unless ← (app.db.run (Identity.stillValid · t.tokenId now) : IO Bool) do break
+              | none, some sess =>
+                let agent := sessionReader.map (·.agentId)
+                unless ← (app.db.run (Auth.sessionStillValid · sess.idHash agent now) : IO Bool) do break
+              | none, none => pure ()
             let holder ← (holderNow : IO (Option HolderId))
             let msgs ← (app.db.run (messagesAfter · w pos holder types) : IO _)
             for (p, ty, data) in msgs do
@@ -496,7 +513,12 @@ instance : Handler AppHandler where
         | .ok (builder, gen) =>
           let st ← Body.stream gen
           return builder.body st
-      | _, _ => respond (← (handle app r : IO Out))
+      | _, _ =>
+        if hashingRoute r.method r.segs then
+          -- Argon2id may wait for a permit and takes 64 MiB and ~100 ms: not on a worker thread
+          let res ← Async.ofIOTask (IO.asTask (prio := .dedicated) (handle app r))
+          respond (← IO.ofExcept res)
+        else respond (← (handle app r : IO Out))
     | _ =>
       -- the built UI (§9.1) is served by the reverse proxy or a later version; only the API here
       let nf : Out := {

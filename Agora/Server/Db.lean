@@ -274,7 +274,11 @@ def migrations : Array String := #[
      link_account_id TEXT,
      created_at INTEGER NOT NULL);
    CREATE INDEX sessions_account ON sessions (account_id);
-   CREATE INDEX oidc_account ON oidc_identities (account_id);"
+   CREATE INDEX oidc_account ON oidc_identities (account_id);",
+  -- 4: when a session last logged in with the OIDC provider (setting a first password needs a
+  -- recent one), and how an account was created (only `create-admin` accounts become admins)
+  "ALTER TABLE sessions ADD COLUMN oidc_auth_at INTEGER;
+   ALTER TABLE accounts ADD COLUMN origin TEXT NOT NULL DEFAULT 'unknown';"
 ]
 
 def bindAll (stmt : SQLite.Stmt) (ps : Array SqlVal) : IO Unit := do

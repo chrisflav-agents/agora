@@ -38,12 +38,13 @@ def ownerId? (c : SQLite) (handle : String) : IO (Option String) := do
 
 /-- Create an owner account from the command line (active, without a login method until a
 password is set or an OIDC identity linked, see `Auth`). -/
-def addOwner (c : SQLite) (handle displayName : String) (role : String) (now : Nat) : IO String := do
+def addOwner (c : SQLite) (handle displayName : String) (role : String) (now : Nat) (origin : String := "cli") :
+    IO String := do
   unless validHandle handle do throw (IO.userError s!"invalid handle '{handle}' (3–32 of [a-z0-9_-])")
   if (← ownerId? c handle).isSome then throw (IO.userError s!"handle '{handle}' is taken")
   let id := "acc_" ++ (← Crypto.randomAlnum 16)
-  Db.execP c "INSERT INTO accounts (id, handle, display_name, role, status, created_at) VALUES (?, ?, ?, ?, 'active', ?)"
-    #[.text id, .text handle, .text displayName, .text role, .int now]
+  Db.execP c "INSERT INTO accounts (id, handle, display_name, role, status, created_at, origin) VALUES (?, ?, ?, ?, 'active', ?, ?)"
+    #[.text id, .text handle, .text displayName, .text role, .int now, .text origin]
   return id
 
 def agentId? (c : SQLite) (handle : String) : IO (Option String) := do

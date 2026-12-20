@@ -37,6 +37,8 @@ structure SessionInfo where
   role : String
   csrf : String
   expiresAt : Nat
+  /-- When this session logged in with the OIDC provider (not by password). -/
+  oidcAuthAt : Option Nat := none
   /-- The cookie to send again, when the expiry slid. -/
   renewedCookie : Option String := none
   deriving Inhabited
@@ -60,11 +62,12 @@ def clearCookie (name : String) : String :=
 def sessionSetCookie (raw : String) (days : Nat) : String := setCookie sessionCookie raw (days * 86400)
 
 /-- Start a session; returns the cookie value (the raw session id), never stored. -/
-def createSession (c : SQLite) (accountId : String) (days now : Nat) : IO String := do
+def createSession (c : SQLite) (accountId : String) (days now : Nat) (oidc : Bool := false) : IO String := do
   let raw ← Crypto.randomBase32 52
   let csrf ← Crypto.randomBase32 32
-  Db.execP c "INSERT INTO sessions (id_hash, account_id, csrf, created_at, expires_at) VALUES (?, ?, ?, ?, ?)"
-    #[.text (Crypto.sha256Hex raw), .text accountId, .text csrf, .int now, .int (now + days * dayMs)]
+  Db.execP c "INSERT INTO sessions (id_hash, account_id, csrf, created_at, expires_at, oidc_auth_at) VALUES (?, ?, ?, ?, ?, ?)"
+    #[.text (Crypto.sha256Hex raw), .text accountId, .text csrf, .int now, .int (now + days * dayMs),
+      if oidc then .int now else .null]
   return raw
 
 /-- How often the sliding expiry is moved (ms). -/
@@ -74,7 +77,7 @@ def slideEveryMs : Nat := 3600000
 def lookup (c : SQLite) (raw : String) (days now : Nat) : IO (Option SessionInfo) := do
   unless raw.length == 52 && raw.all (fun ch => ch.isLower || ('2' ≤ ch && ch ≤ '7')) do return none
   let h := Crypto.sha256Hex raw
-  let some r ← Db.query1 c ("SELECT s.account_id, a.handle, a.role, s.csrf, s.expires_at FROM sessions s " ++
+  let some r ← Db.query1 c ("SELECT s.account_id, a.handle, a.role, s.csrf, s.expires_at, s.oidc_auth_at FROM sessions s " ++
       "JOIN accounts a ON a.id = s.account_id WHERE s.id_hash = ? AND s.expires_at > ? AND a.status = 'active'")
       #[.text h, .int now] | return none
   let full := now + days * dayMs
@@ -84,7 +87,17 @@ def lookup (c : SQLite) (raw : String) (days now : Nat) : IO (Option SessionInfo
       pure (full, some (sessionSetCookie raw days))
     else pure (exp, none)
   return some { idHash := h, accountId := r[0]!.str!, handle := r[1]!.str!, role := r[2]!.str!, csrf := r[3]!.str!,
-                expiresAt := exp, renewedCookie := renewed }
+                expiresAt := exp, oidcAuthAt := r[5]!.int?.map Int.toNat, renewedCookie := renewed }
+
+/-- Whether a session still stands (not ended or expired, its account active), and, if given,
+`agentId` is still one of the account's agents: re-checked by an open event stream. -/
+def sessionStillValid (c : SQLite) (idHash : String) (agentId : Option String) (now : Nat) : IO Bool := do
+  let some r ← Db.query1 c ("SELECT s.account_id FROM sessions s JOIN accounts a ON a.id = s.account_id " ++
+      "WHERE s.id_hash = ? AND s.expires_at > ? AND a.status = 'active'") #[.text idHash, .int now] | return false
+  match agentId with
+  | none => return true
+  | some aid =>
+    return (← Db.query1 c "SELECT 1 FROM agents WHERE id = ? AND owner_id = ?" #[.text aid, r[0]!]).isSome
 
 def endSession (c : SQLite) (idHash : String) : IO Unit :=
   Db.execP c "DELETE FROM sessions WHERE id_hash = ?" #[.text idHash]
@@ -123,21 +136,30 @@ def accountJson (c : SQLite) (id : String) : IO Json := do
   | some r => accountJsonOf c r
   | none => return Json.null
 
-/-- Create an account; the role is `admin` for the handles of `auth.admins` (§2.1). -/
+/-- Create an account; `origin` tells how (`api`, `oidc`). -/
 def insertAccount (c : SQLite) (handle displayName : String) (email : Option String) (role status : String)
-    (passwordHash : Option String) (now : Nat) : IO String := do
+    (passwordHash : Option String) (now : Nat) (origin : String) : IO String := do
   let id := "acc_" ++ (← Crypto.randomAlnum 16)
-  Db.execP c ("INSERT INTO accounts (id, handle, display_name, email, role, status, password_hash, created_at) " ++
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-    #[.text id, .text handle, .text displayName, (email : SqlVal), .text role, .text status, (passwordHash : SqlVal), .int now]
+  Db.execP c ("INSERT INTO accounts (id, handle, display_name, email, role, status, password_hash, created_at, origin) " ++
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    #[.text id, .text handle, .text displayName, (email : SqlVal), .text role, .text status, (passwordHash : SqlVal), .int now,
+      .text origin]
   return id
 
 /-- The handles named in `auth.admins` have role `admin` and need no approval: applied whenever
-such an account logs in. -/
+such an account logs in, but only to an account made with `agora create-admin`. An account that
+got the handle another way (registered before the handle was added to `auth.admins`, or named
+after an OIDC claim) is never promoted: it is somebody else (`strangerAdmins`). -/
 def promoteConfiguredAdmin (c : SQLite) (admins : Array String) (accountId handle : String) : IO Unit := do
   if admins.contains handle then
-    Db.execP c "UPDATE accounts SET role = 'admin', status = CASE WHEN status = 'pending' THEN 'active' ELSE status END WHERE id = ?"
-      #[.text accountId]
+    Db.execP c ("UPDATE accounts SET role = 'admin', status = CASE WHEN status = 'pending' THEN 'active' ELSE status END " ++
+      "WHERE id = ? AND origin = 'create-admin'") #[.text accountId]
+
+/-- The handles of `auth.admins` that belong to accounts not made with `agora create-admin`: they
+are not promoted, and the server says so when it starts. -/
+def strangerAdmins (c : SQLite) (admins : Array String) : IO (Array String) :=
+  admins.filterM fun h => do
+    return (← Db.query1 c "SELECT 1 FROM accounts WHERE handle = ? AND origin != 'create-admin'" #[.text h]).isSome
 
 /-! ## Validation -/
 

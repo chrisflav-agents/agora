@@ -20,6 +20,7 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 
 /* ------------------------------------------------------------------ OpenSSL declarations */
 
@@ -355,9 +356,27 @@ static int connect_to(const char *host, uint16_t port, uint32_t timeoutMs, char 
   return fd;
 }
 
+static uint64_t mono_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+/* Set the socket timeouts to what is left until `deadline`; 0 if nothing is left. */
+static int arm_until(int fd, uint64_t deadline) {
+  uint64_t now = mono_ms();
+  if (now >= deadline) return 0;
+  uint64_t left = deadline - now;
+  struct timeval tv = { .tv_sec = (time_t)(left / 1000), .tv_usec = (suseconds_t)((left % 1000) * 1000) };
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+  return 1;
+}
+
 /* Send the raw HTTP request `req` to `host:port` (over TLS with certificate and host name
  * verification if `tls`) and read the raw response until the server closes the connection, at
- * most `maxBytes`. `caFile` names the trusted certificates; empty: `SSL_CERT_FILE` or the usual
+ * most `maxBytes`, all within `timeoutMs` (a deadline for the whole exchange, not per read, so
+that a peer sending slowly cannot hold the caller). `caFile` names the trusted certificates; empty: `SSL_CERT_FILE` or the usual
  * system locations. */
 LEAN_EXPORT lean_obj_res agora_http_exchange(b_lean_obj_arg host_o, uint16_t port, uint8_t tls, b_lean_obj_arg req,
                                              b_lean_obj_arg ca_o, uint32_t timeoutMs, uint32_t maxBytes,
@@ -367,6 +386,7 @@ LEAN_EXPORT lean_obj_res agora_http_exchange(b_lean_obj_arg host_o, uint16_t por
   char err[512];
   /* a peer that resets the connection must not kill the server (SSL_write has no MSG_NOSIGNAL) */
   signal(SIGPIPE, SIG_IGN);
+  uint64_t deadline = mono_ms() + timeoutMs;
   int fd = connect_to(host, port, timeoutMs, err, sizeof err);
   if (fd < 0) return io_error(err);
   SSL_CTX *ctx = NULL;
@@ -403,7 +423,7 @@ LEAN_EXPORT lean_obj_res agora_http_exchange(b_lean_obj_arg host_o, uint16_t por
       close(fd);
       return io_openssl_error("tls: setup failed");
     }
-    if (SSL_connect(ssl) != 1) {
+    if (!arm_until(fd, deadline) || SSL_connect(ssl) != 1) {
       long vr = SSL_get_verify_result(ssl);
       snprintf(err, sizeof err, "tls: handshake with %s failed (verify result %ld)", host, vr);
       SSL_free(ssl);
@@ -417,6 +437,10 @@ LEAN_EXPORT lean_obj_res agora_http_exchange(b_lean_obj_arg host_o, uint16_t por
   size_t rlen = lean_sarray_size(req), sent = 0;
   int failed = 0;
   while (sent < rlen) {
+    if (!arm_until(fd, deadline)) {
+      failed = 3;
+      break;
+    }
     int n = tls ? SSL_write(ssl, rp + sent, (int)(rlen - sent)) : (int)send(fd, rp + sent, rlen - sent, MSG_NOSIGNAL);
     if (n <= 0) {
       failed = 1;
@@ -442,8 +466,15 @@ LEAN_EXPORT lean_obj_res agora_http_exchange(b_lean_obj_arg host_o, uint16_t por
     }
     /* the end of the stream: EOF, a TLS close (or a missing close_notify, which many servers omit;
        the caller checks that the response is complete) */
+    if (!arm_until(fd, deadline)) {
+      failed = 3;
+      break;
+    }
     int n = tls ? SSL_read(ssl, buf + len, (int)(cap - len)) : (int)recv(fd, buf + len, cap - len, 0);
-    if (n <= 0) break;
+    if (n <= 0) {
+      if (mono_ms() >= deadline) failed = 3;
+      break;
+    }
     len += (size_t)n;
   }
   if (tls) {
@@ -455,7 +486,9 @@ LEAN_EXPORT lean_obj_res agora_http_exchange(b_lean_obj_arg host_o, uint16_t por
   close(fd);
   if (failed || buf == NULL) {
     free(buf);
-    snprintf(err, sizeof err, failed == 2 ? "http: response from %s too large" : "http: exchange with %s failed", host);
+    snprintf(err, sizeof err,
+             failed == 2 ? "http: response from %s too large"
+             : failed == 3 ? "http: exchange with %s timed out" : "http: exchange with %s failed", host);
     return io_error(err);
   }
   lean_object *res = mk_byte_array(buf, len);

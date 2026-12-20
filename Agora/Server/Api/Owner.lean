@@ -19,10 +19,14 @@ password is right does a `pending` account get `403 account_pending` and a `disa
 *Clarification:* the handles named in `auth.admins` cannot be registered through the API
 (`403 forbidden`): such an account is created with `agora create-admin <handle>` and given a
 password with `agora owner password <handle>` (or an OIDC identity), so that nobody can claim an
-admin handle by registering it first. Such accounts get role `admin` when they log in.
+admin handle by registering it first. Such accounts get role `admin` when they log in; an account
+that has a handle of `auth.admins` but was made otherwise (registered before the handle was added
+to the list, or named after an OIDC claim) is never promoted, and the server warns about it when
+it starts.
 
 *Clarification:* the OIDC login also links accounts. Started with `link=true` by a logged-in
-owner (`GET /auth/oidc/login?link=true`), the callback links the provider's identity to that
+owner (`GET /auth/oidc/login?link=true&csrf=<csrfToken>`: the session's CSRF token, compared in
+constant time, `403 csrf_failed` without it), the callback links the provider's identity to that
 account instead of logging in, provided the browser still has a session of that account (refused
 if the identity belongs to another account). Logging out drops pending links. A login
 with an identity the server does not know creates an account (registration `open`: active;
@@ -35,7 +39,9 @@ login (unknown, expired or used `state`, or a browser other than the one that st
 `400 invalid_parameter`.
 
 *Clarification:* changing the password of an account that has none (OIDC only) takes
-`"current": ""`; a wrong current password answers `403 forbidden`.
+`"current": ""`, and only a session that logged in with the provider within the last ten minutes
+may do it (`403 forbidden` otherwise: log in again). A wrong current password answers
+`403 forbidden`; password changes count against the handle's login bucket (§6.8).
 
 *Clarification:* `PATCH /worlds/{worldId}` changes the adjustable fields of §3.13
 (`config.economics.tradeFeeBps`, `issueFeeBps`, `dividendTaxBps`, `orderFeeCents`, `bondRates`)
@@ -110,7 +116,7 @@ def register (c : Ctx) : H Out := do
   let status := if cfg.registration == "open" then "active" else "pending"
   let id? ← c.withDb fun db => do
     if (← Auth.accountByHandle? db handle).isSome then return none
-    some <$> Auth.insertAccount db handle displayName email "user" status (some hash) c.now
+    some <$> Auth.insertAccount db handle displayName email "user" status (some hash) c.now "api"
   let some id := id? | fail 409 "handle_taken" "The handle is taken." (some "handle")
   if status == "active" then
     let out ← c.startSession id 201
@@ -157,6 +163,9 @@ def getSession (c : Ctx) : H Out := do
   let s ← c.requireSession
   return ok (← c.withDb fun db => sessionJson c db s.accountId s.csrf s.expiresAt)
 
+/-- How recent a login with the OIDC provider must be to set a first password (ms). -/
+def recentOidcLoginMs : Nat := 600000
+
 def updateAccount (c : Ctx) : H Out := do
   let s ← c.requireSession
   let o ← objectWith (← jsonBody c.req) ["displayName", "email", "password"]
@@ -182,10 +191,17 @@ def updateAccount (c : Ctx) : H Out := do
   let newHash ← match pw with
     | none => pure none
     | some (cur, new) => do
+      -- guesses of the current password count like logins (§6.8)
+      c.limitHandle s.handle
       let some r ← c.withDb (Auth.accountRow? · s.accountId) | notFound
       let okCur ← match r[6]!.str? with
         | some h => (Password.verify cur h : IO Bool)
-        | none => pure cur.isEmpty
+        | none =>
+          -- a first password is a second way in: only right after a login with the provider, not
+          -- with any session (a stolen cookie)
+          unless s.oidcAuthAt.any (c.now < · + recentOidcLoginMs) do
+            fail 403 "forbidden" "Setting a first password needs a recent login with the login provider; log in again." (some "password.current")
+          pure cur.isEmpty
       unless okCur do fail 403 "forbidden" "The current password is wrong." (some "password.current")
       some <$> (Password.hash new : IO String)
   c.withDb fun db => db.transaction (mode := .immediate) do
@@ -225,7 +241,12 @@ def oidcLogin (c : Ctx) : H Out := do
   let link ← match c.req.param "link" with
     | none | some "false" => pure none
     | some "true" => match c.session with
-      | some s => pure (some s.accountId)
+      | some s =>
+        -- a GET can be started by any site (the cookie is `SameSite=Lax`): it carries the session's
+        -- CSRF token, so that nobody links an identity of theirs to a victim's account
+        unless (c.req.param "csrf").any (Crypto.constEq · s.csrf) do
+          fail 403 "csrf_failed" "Linking needs the session's CSRF token in 'csrf'."
+        pure (some s.accountId)
       | none => fail 401 "unauthenticated" "Linking an identity needs an owner session."
     | some _ => badParam "'link' is true or false." (some "link")
   c.withDb fun db => Db.execP db ("INSERT INTO oidc_logins (state_hash, browser_hash, nonce, verifier, return_to, " ++
@@ -319,7 +340,7 @@ def oidcCallback (c : Ctx) : H Out := do
         let handle ← freshHandle c db claims
         let name := (claims.name.filter Auth.validDisplayName).getD handle
         let email := if claims.emailVerified then claims.email.filter Auth.validEmail else none
-        let id ← Auth.insertAccount db handle name email "user" (if reg == "open" then "active" else "pending") none c.now
+        let id ← Auth.insertAccount db handle name email "user" (if reg == "open" then "active" else "pending") none c.now "oidc"
         Db.execP db "INSERT INTO oidc_identities (issuer, subject, account_id) VALUES (?, ?, ?)"
           #[.text iss, .text claims.sub, .text id]
         return id
@@ -331,7 +352,7 @@ def oidcCallback (c : Ctx) : H Out := do
   | "disabled" => refuse "account_disabled"
   | _ =>
     let days := c.app.config.sessionDays
-    let raw ← c.withDb (Auth.createSession · accountId days c.now)
+    let raw ← c.withDb (Auth.createSession · accountId days c.now (oidc := true))
     return redirect target #[clear, Auth.sessionSetCookie raw days]
 
 /-! ## Agents (§6.3.3) -/

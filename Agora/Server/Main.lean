@@ -59,7 +59,11 @@ def log (level msg : String) : IO Unit := do
   IO.eprintln (Json.mkObj [("time", jTime (← wallNow)), ("level", Json.str level), ("msg", Json.str msg)]).compress
 
 def serve (config : Config) : IO Unit := do
+  -- the OpenSSL prototypes of `c/agora_native.c` are declared by hand: check them once
+  Password.selfCheck
   let db ← Db.openMigrated config.databasePath
+  for h in ← db.run (Auth.strangerAdmins · config.admins) do
+    log "warn" s!"auth.admins names '{h}', but that account was not made with agora create-admin: it is not promoted"
   let app ← newApp config db (← readOidcSecret config)
   Std.Async.Async.block do
     -- listen first: a second server on the same database fails here, before it runs any world
@@ -199,7 +203,7 @@ def runCli (args : List String) : IO UInt32 := do
     let a := parseArgs rest
     withDb a fun _ db => do
       let [h] := a.positional | throw (IO.userError usage)
-      let id ← db.run fun c => do Identity.addOwner c h h "admin" (← wallNow)
+      let id ← db.run fun c => do Identity.addOwner c h h "admin" (← wallNow) (origin := "create-admin")
       IO.println id
       return 0
   | "owner" :: "add" :: rest =>
