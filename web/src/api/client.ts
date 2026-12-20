@@ -1,9 +1,12 @@
 // The typed fetch wrapper of docs/design.md §8.1: paths, parameters, bodies and responses are
 // typed from docs/openapi.yaml (schema.d.ts); it sends the session's CSRF token on every unsafe
 // request, turns problem details into `ApiError`, and retries 429 (and 503 for reads) after
-// `Retry-After`. Cookies are same-origin only; no credential is ever stored by the UI itself.
+// `Retry-After`. A write refused with `403 csrf_failed` (a stale token, e.g. after logging in again
+// in another tab) reads the session once more and is repeated if it is still the same account's. Cookies are same-origin only; no credential is ever stored by the UI itself.
 
-import type { paths } from "./schema";
+import type { components, paths } from "./schema";
+
+type Session = components["schemas"]["Session"];
 
 export const API_BASE = "/api/v1";
 
@@ -109,7 +112,9 @@ export interface ClientConfig {
 
 export class ApiClient {
   private csrfToken: string | null = null;
+  private accountId: string | null = null;
   private readonly unauthenticatedListeners = new Set<() => void>();
+  private readonly sessionListeners = new Set<(s: Session) => void>();
   private readonly config: ClientConfig;
 
   constructor(config: Partial<ClientConfig> = {}) {
@@ -122,15 +127,27 @@ export class ApiClient {
     };
   }
 
-  /** The CSRF token of the current session (kept in memory only), or null when logged out. */
-  setCsrfToken(token: string | null): void {
+  /** The CSRF token of the current session (kept in memory only) and its account, or null when logged out. */
+  setCsrfToken(token: string | null, accountId: string | null = null): void {
     this.csrfToken = token;
+    this.accountId = token ? accountId : null;
   }
 
   /** Called when a request answers 401 although a session was assumed. */
   onUnauthenticated(listener: () => void): () => void {
     this.unauthenticatedListeners.add(listener);
     return () => this.unauthenticatedListeners.delete(listener);
+  }
+
+  /** Called with the session the client read again after `403 csrf_failed`. */
+  onSession(listener: (s: Session) => void): () => void {
+    this.sessionListeners.add(listener);
+    return () => this.sessionListeners.delete(listener);
+  }
+
+  /** Something outside the client (e.g. the event stream) found the assumed session gone. */
+  reportUnauthenticated(): void {
+    if (this.csrfToken) this.unauthenticatedListeners.forEach((l) => l());
   }
 
   get<P extends PathFor<"get">>(p: P, o: RequestOptions<P, "get">): Promise<ApiResult<ResponseOf<Op<P, "get">>>> {
@@ -147,6 +164,22 @@ export class ApiClient {
   }
 
   private async request<T>(method: string, template: string, o: RawOptions): Promise<ApiResult<T>> {
+    try {
+      return await this.send<T>(method, template, o);
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 403 && e.code === "csrf_failed" && method !== "GET" && this.csrfToken)) throw e;
+      // the token is stale: read the session again and repeat the write once, but never on behalf
+      // of another account than the one the page was showing
+      const before = this.accountId;
+      const s = (await this.send<Session>("GET", "/session", {})).data;
+      this.setCsrfToken(s.csrfToken, s.account.id);
+      this.sessionListeners.forEach((l) => l(s));
+      if (before !== null && s.account.id !== before) throw e;
+      return await this.send<T>(method, template, o);
+    }
+  }
+
+  private async send<T>(method: string, template: string, o: RawOptions): Promise<ApiResult<T>> {
     const url = buildUrl(template, o.path, o.query);
     const headers: Record<string, string> = { Accept: "application/json" };
     if (o.body !== undefined) headers["Content-Type"] = "application/json";

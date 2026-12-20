@@ -72,6 +72,8 @@ export interface StreamOptions {
   onStatus?: (status: StreamStatus) => void;
   /** Messages may have been missed (a reconnect without a position to resume from). */
   onGap?: () => void;
+  /** The stream answered 401: the session (or token) it was opened with has ended. */
+  onUnauthenticated?: () => void;
   fetch?: typeof fetch;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   /** Abort a connection that has been silent this long (the server writes every second). */
@@ -124,6 +126,7 @@ export function openWorldStream(o: StreamOptions): () => void {
         const res = await fetchFn(url, { headers, credentials: "same-origin", signal: conn.signal, cache: "no-store" });
         if (res.status === 404 || res.status === 401 || res.status === 400) {
           o.onStatus?.("failed");
+          if (res.status === 401) o.onUnauthenticated?.();
           return;
         }
         if (!res.ok || !res.body) {
