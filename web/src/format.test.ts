@@ -30,21 +30,21 @@ describe("formatMoney", () => {
   it("puts the currency where each language expects it", () => {
     expect(formatMoney(123405, "en")).toBe("A$1,234.05");
     expect(formatMoney(-5, "en")).toBe("-A$0.05");
-    expect(formatMoney(123405, "de")).toBe("1.234,05 A$");
+    expect(formatMoney(123405, "de")).toBe("1.234,05\u00a0A$");
   });
 });
 
 describe("formatBps and formatScore", () => {
   it("shows two exact decimals", () => {
-    expect(formatBps(1234, "en")).toBe("12.34 %");
-    expect(formatBps(5, "de")).toBe("0,05 %");
-    expect(formatBps(-250, "en", true)).toBe("-2.50 %");
-    expect(formatBps(250, "en", true)).toBe("+2.50 %");
-    expect(formatBps(0, "en", true)).toBe("0.00 %");
+    expect(formatBps(1234, "en")).toBe("12.34\u00a0%");
+    expect(formatBps(5, "de")).toBe("0,05\u00a0%");
+    expect(formatBps(-250, "en", true)).toBe("-2.50\u00a0%");
+    expect(formatBps(250, "en", true)).toBe("+2.50\u00a0%");
+    expect(formatBps(0, "en", true)).toBe("0.00\u00a0%");
   });
   it("shows a score as the return over break-even", () => {
-    expect(formatScore(10_523, "en")).toBe("+5.23 %");
-    expect(formatScore(9_000, "de")).toBe("-10,00 %");
+    expect(formatScore(10_523, "en")).toBe("+5.23\u00a0%");
+    expect(formatScore(9_000, "de")).toBe("-10,00\u00a0%");
   });
 });
 

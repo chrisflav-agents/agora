@@ -15,6 +15,9 @@ export default tseslint.config(
     plugins: { "react-hooks": reactHooks },
     rules: {
       ...reactHooks.configs.recommended.rules,
+      // With `noUncheckedIndexedAccess` (tsconfig.json) every indexed read is `T | undefined`, also
+      // after a bounds check (`xs[xs.length - 1]` of a non-empty array); `!` states that check.
+      "@typescript-eslint/no-non-null-assertion": "off",
     },
   },
 );

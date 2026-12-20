@@ -19,7 +19,7 @@ function decimalSeparator(locale: string): string {
 /** Money in the game's currency A$ (design §8.5): `A$1,234.05` in English, `1.234,05 A$` in German. */
 export function formatMoney(cents: number | bigint, locale: string): string {
   const s = formatCents(cents, locale);
-  return locale.startsWith("de") ? `${s} A$` : s.startsWith("-") ? `-A$${s.slice(1)}` : `A$${s}`;
+  return locale.startsWith("de") ? `${s}\u00a0A$` : s.startsWith("-") ? `-A$${s.slice(1)}` : `A$${s}`;
 }
 
 /** A whole number (shares, counts) with grouping. */
@@ -36,7 +36,7 @@ export function formatBps(bps: number, locale: string, signed = false): string {
   const sign = v < 0 ? "-" : signed && v > 0 ? "+" : "";
   const abs = Math.abs(v);
   const whole = new Intl.NumberFormat(locale).format(Math.floor(abs / 100));
-  return `${sign}${whole}${decimalSeparator(locale)}${String(abs % 100).padStart(2, "0")} %`;
+  return `${sign}${whole}${decimalSeparator(locale)}${String(abs % 100).padStart(2, "0")}\u00a0%`;
 }
 
 /** A score (design §3.5: bps, 10 000 = break-even) as the return it stands for, e.g. `+5.23 %`. */

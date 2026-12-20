@@ -17,6 +17,8 @@ export type PathFor<M extends Method> = {
 type ParamsOf<O> = O extends { parameters: infer X } ? X : never;
 type PathParams<O> = ParamsOf<O> extends { path: infer X } ? (X extends undefined ? never : X) : never;
 type QueryParams<O> = ParamsOf<O> extends { query?: infer X } ? X : never;
+/** Query parameters may be given as `undefined` (and are then left out). */
+type Loose<Q> = { [K in keyof Q]?: Q[K] | undefined };
 type BodyOf<O> = O extends { requestBody?: infer RB }
   ? [NonNullable<RB>] extends [never]
     ? never
@@ -37,7 +39,7 @@ export type RequestOptions<P extends keyof paths, M extends Method> = {
   /** Sent as `Idempotency-Key` (design §6.5). */
   idempotencyKey?: string;
 } & ([PathParams<Op<P, M>>] extends [never] ? { path?: undefined } : { path: PathParams<Op<P, M>> }) &
-  ([QueryParams<Op<P, M>>] extends [never | undefined] ? { query?: undefined } : { query?: QueryParams<Op<P, M>> }) &
+  ([QueryParams<Op<P, M>>] extends [never | undefined] ? { query?: undefined } : { query?: Loose<QueryParams<Op<P, M>>> }) &
   ([BodyOf<Op<P, M>>] extends [never] ? { body?: undefined } : { body: BodyOf<Op<P, M>> });
 
 interface RawOptions {
