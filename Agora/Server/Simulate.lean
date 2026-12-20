@@ -33,6 +33,7 @@ structure Options where
   levers : Option String := none
   out : Option String := none
   smoke : Bool := false
+  detail : Bool := false
 
 /-- The default configuration with the levers merged in. -/
 def baseConfig (levers : Option Json) : Except String WorldConfig := do
@@ -48,21 +49,25 @@ def runAll (base : WorldConfig) (o : Options) (mixes : Array MixKind) :
   -- every (mix, seed) pair is one season
   let jobs : Array (Nat × Nat) := (Array.range mixes.size).flatMap fun m =>
     (Array.range o.seeds).map fun sd => (m, sd + 1)
-  let mut results : Array (Option SeasonResult) := jobs.map fun _ => none
-  let mut i := 0
   let start ← IO.monoMsNow
-  while i < jobs.size do
-    let batch := jobs.extract i (i + o.threads)
-    let tasks := batch.map fun (m, sd) =>
-      Task.spawn (prio := .dedicated) fun _ =>
-        runSeason base o.days sd (assignment o.kinds o.ags mixes[m]! sd)
-    for (t, j) in tasks.zipIdx do
-      match t.get with
-      | .ok r => results := results.set! (i + j) (some r)
-      | .error e => throw (IO.userError s!"season {batch[j]!}: {e}")
-    i := i + batch.size
-    let el := (← IO.monoMsNow) - start
-    IO.eprintln s!"  {i}/{jobs.size} seasons, {el / 1000} s"
+  -- `threads` workers take the seasons in order; the results do not depend on the scheduling
+  let next ← IO.mkRef 0
+  let worker : IO (Array (Nat × SeasonResult)) := do
+    let mut out := #[]
+    repeat
+      let i ← next.modifyGet fun i => (i, i + 1)
+      if i ≥ jobs.size then break
+      let (m, sd) := jobs[i]!
+      match runSeason base o.days sd (assignment o.kinds o.ags mixes[m]! sd) with
+      | .ok r => out := out.push (i, r)
+      | .error e => throw (IO.userError s!"season {sd} of {mixes[m]!.name}: {e}")
+      if (i + 1) % 50 == 0 then
+        IO.eprintln s!"  {i + 1}/{jobs.size} seasons started or done, {((← IO.monoMsNow) - start) / 1000} s"
+    return out
+  let tasks ← (List.range o.threads).mapM fun _ => IO.asTask worker .dedicated
+  let mut results : Array (Option SeasonResult) := jobs.map fun _ => none
+  for t in tasks do
+    for (i, r) in ← IO.ofExcept t.get do results := results.set! i (some r)
   return (Array.range mixes.size).map fun m =>
     let rs := ((jobs.zip results).filter (·.1.1 == m)).filterMap (·.2)
     let cells := (o.kinds.zipIdx.filterMap fun (k, ki) => cellOf rs k (m * 100 + ki))
@@ -86,11 +91,27 @@ def houseSummary (ms : Array MixResult) : String := Id.run do
     out := out ++ s!"| {h} | {formatCents f} | {formatCents (sum / n)} | {formatCents l} |\n"
   return out
 
+/-- Rejected agent commands per season, by strategy, command and error code. -/
+def rejectionSummary (ms : Array MixResult) : String := Id.run do
+  let mut tally : Std.TreeMap String Nat := {}
+  let mut seasons := 0
+  for m in ms do
+    for r in m.results do
+      seasons := seasons + 1
+      for (k, n) in r.rejections do tally := tally.insert k (tally.getD k 0 + n)
+  let mut out := "| strategy | command and code | per season |\n|---|---|---:|\n"
+  for (k, n) in tally do
+    out := out ++ s!"| {k} | {n / max 1 seasons} |\n"
+  return out
+
 def parse (args : List String) : Except String Options := do
   let mut o : Options := {}
   let mut rest := args
   while !rest.isEmpty do
     match rest with
+    | "--detail" :: tl =>
+      o := { o with detail := true }
+      rest := tl
     | "--smoke" :: tl =>
       o := { o with smoke := true, seeds := 2, days := 3, ags := 10 }
       rest := tl
@@ -141,8 +162,15 @@ def run (args : List String) : IO UInt32 := do
   let txt := s!"Seasons: {seasons} ({o.seeds} seeds, {o.ags} AGs, {o.days} days), {secs} s; " ++
     s!"{fills} fills, {rej} rejected agent commands.\n\n" ++
     "Mean final score (bps) with 95 % bootstrap interval:\n\n" ++ report o.kinds ms v ++
-    "\nHouse funds over all seasons (loss = budget − final NAV):\n\n" ++ houseSummary ms
+    "\nHouse funds over all seasons (loss = budget − final NAV):\n\n" ++ houseSummary ms ++
+    "\nRejected agent commands per season, by strategy and reason:\n\n" ++ rejectionSummary ms
   IO.println txt
+  if o.detail then
+    for m in ms do
+      IO.println s!"\n{m.mix.name}, seed 1: strategy, cash, bonds, holdings value, shares held"
+      if let some r := m.results[0]? then
+        for (k, c, b, hv, n) in r.detail do
+          IO.println s!"  {k}: {formatCents c} {formatCents b} {formatCents hv} {n}"
   if let some f := o.out then IO.FS.writeFile f txt
   if o.smoke then return 0
   return if v.pass then 0 else 2

@@ -1587,6 +1587,11 @@ export interface components {
             markWindowSeconds?: number;
             /** @default 50 */
             markMinVolumeBps?: number;
+            /**
+             * @description How far below the previous book value holdings may be valued (design §3.4.2): the valuation price is the mark, capped at BVPS and floored this many bps below it. 0 values holdings at book value, 10 000 at the mark whenever it is below book.
+             * @default 10000
+             */
+            maxMarkdownBps?: number;
             /** @default 100 */
             liquidationNavBps?: number;
             /** @default 3 */
@@ -1629,6 +1634,11 @@ export interface components {
                  * @default 200
                  */
                 priceRangeBps?: number;
+                /**
+                 * @description Budget each noise trader additionally receives for every AG founded.
+                 * @default 0
+                 */
+                cashCentsPerCompany?: number;
             };
             fundamental?: {
                 /** @default true */

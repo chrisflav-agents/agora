@@ -123,17 +123,33 @@ def order (me sym : Symbol) (side : Side) (qty price : Nat) (tif : TimeInForce :
   .placeOrder { holder := me, clientOrderId := "", symbol := sym, side, quantity := qty,
                 limitPrice := some price, tif }
 
-/-- Buy `budget` cents worth of `sym` at `price`, within the stake limit and the cash available. -/
-def buyQty (v : View) (sym : Symbol) (price budget : Nat) : Nat :=
+/-- Buy up to `budget` cents worth of `sym` at `price` with `cash` cents, within the stake limit
+(open buys counted unless they are being cancelled). -/
+def buyQtyWith (v : View) (sym : Symbol) (price budget cash : Nat) (cancelling : Bool := false) : Nat :=
   if price = 0 then 0 else
   let per := reservePerShare v.cfg.economics.tradeFeeBps price
-  let cash := (max 0 v.available).toNat
-  min (min budget cash / per) (v.stakeRoom sym)
+  let cap := v.issued sym * v.cfg.rules.maxStakeBps / 10000
+  let room := cap - (v.position sym + (if cancelling then 0 else v.s.openQty v.me sym .buy))
+  min (min budget cash / per) room
+
+/-- Buy up to `budget` cents worth of `sym` at `price`, within the stake limit and the cash
+available now. -/
+def buyQty (v : View) (sym : Symbol) (price budget : Nat) : Nat :=
+  buyQtyWith v sym price budget (max 0 v.available).toNat
+
+/-- The cash this AG has once its open orders are cancelled (a declared dividend stays reserved). -/
+def cashAfterCancel (v : View) : Nat :=
+  let pending := ((v.s.company? v.me).bind (·.pendingDividend)).map (·.reservedCents) |>.getD 0
+  (max 0 (v.holder.cash - pending)).toNat
+
+/-- Half the noise traders' price range (public in the world's configuration), at least 50 bps:
+the discount at which a bid harvests the most from uniformly drawn noise sells. -/
+def harvestBps (v : View) : Int := max 50 (v.cfg.house.noiseTraders.priceRangeBps / 2 : Nat)
 
 /-- The cash kept for trading; the rest goes into bonds. -/
 def reserveBps : Kind → Nat
   | .bondsOnly => 0
-  | .exploitHouse => 2000
+  | .exploitHouse => 1000
   | .buyAndHold => 5000
   | .momentum => 3000
   | .meanReversion => 3000
@@ -145,7 +161,8 @@ def reserveBps : Kind → Nat
 
 /-- Park available cash above the reserve in 28-day bonds (§3.7). -/
 def bondTopUp (v : View) (reserve : Nat) : Array Command :=
-  let free := v.available - reserve
+  -- the reserve counts the cash reserved for open buy orders
+  let free := min v.available (v.holder.cash - reserve)
   if free ≥ v.cfg.economics.minBondCents then
     let days := if v.cfg.economics.bondRates.any (·.maturityDays == 28) then 28
       else (v.cfg.economics.bondRates.foldl (fun a r => max a r.maturityDays) 1)
@@ -156,9 +173,11 @@ def bondTopUp (v : View) (reserve : Nat) : Array Command :=
 def cancelMine (v : View) : Array Command :=
   if (v.s.ordersOf v.me).isEmpty then #[] else #[.cancelAll v.me none]
 
-/-- One side per symbol (rule 3): sell `sym` if holding at least `cap`, otherwise bid. -/
+/-- One side per symbol (rule 3), after cancelling all open orders: sell `sym` if holding at least
+`cap`, otherwise bid for `budgetPer` cents, out of the cash left after the cancels. -/
 def harvestOrders (v : View) (bidBps : Int) (askBps : Int) (cap budgetPer : Nat) : Array Command := Id.run do
   let mut out := #[]
+  let mut cash := cashAfterCancel v
   for sym in v.others do
     let f := v.bvps sym
     if f = 0 then continue
@@ -167,8 +186,10 @@ def harvestOrders (v : View) (bidBps : Int) (askBps : Int) (cap budgetPer : Nat)
       out := out.push (order v.me sym .sell pos (scaled f askBps true))
     else
       let px := scaled f bidBps false
-      let q := buyQty v sym px budgetPer
-      if q > 0 then out := out.push (order v.me sym .buy q px)
+      let q := buyQtyWith v sym px budgetPer cash (cancelling := true)
+      if q > 0 then
+        out := out.push (order v.me sym .buy q px)
+        cash := cash - q * reservePerShare v.cfg.economics.tradeFeeBps px
   return out
 
 /-- A strategy's commands at one turn. -/
@@ -179,22 +200,26 @@ def decide (k : Kind) (v : View) (mem : Memory) (g : Prng) : Array Command × Me
   match k with
   | .bondsOnly => return (bondTopUp v 0, mem, g)
   | .exploitHouse =>
-    -- hourly: bid 60 bps below book for the noise sellers; sell at book above the cap
+    -- hourly: bid half the noise traders' price range below book, which maximises the expected
+    -- gain per noise sell (the auction price is the bid when the bids exceed the noise supply)
     if !v.every 6 then return (bondTopUp v reserve, mem, g)
-    let cmds := cancelMine v ++ harvestOrders v (-60) 0 600 budgetPer
+    let cmds := cancelMine v ++ harvestOrders v (-(harvestBps v)) 0 (v.issued v.me) budgetPer
     return (cmds ++ bondTopUp v reserve, mem, g)
   | .buyAndHold =>
     -- the first three days: buy at book (the founding fund's price), then hold
     if v.round > 3 * v.roundsPerDay then return (bondTopUp v 0, mem, g)
     if !v.every 6 then return (#[], mem, g)
     let mut cmds := cancelMine v
+    let mut cash := cashAfterCancel v
     for sym in v.others do
       let f := v.bvps sym
       let px := roundUp (max f (v.s.company? sym |>.map (·.initialPrice) |>.getD f))
       let have_ := v.position sym * px
       if have_ < budgetPer then
-        let q := buyQty v sym px (budgetPer - have_)
-        if q > 0 then cmds := cmds.push (order v.me sym .buy q px)
+        let q := buyQtyWith v sym px (budgetPer - have_) cash (cancelling := true)
+        if q > 0 then
+          cmds := cmds.push (order v.me sym .buy q px)
+          cash := cash - q * reservePerShare v.cfg.economics.tradeFeeBps px
     return (cmds, mem, g)
   | .momentum =>
     -- daily: buy the three AGs whose mark rose most, sell those whose mark fell
@@ -206,10 +231,13 @@ def decide (k : Kind) (v : View) (mem : Memory) (g : Prng) : Array Command × Me
     let sorted := changes.qsort (fun a b => a.2 > b.2 || (a.2 == b.2 && a.1 < b.1))
     let mut cmds := cancelMine v
     let winners := (sorted.filter (·.2 > 0)).extract 0 3
+    let mut cash := cashAfterCancel v
     for (sym, _) in winners do
       let px := scaled (v.ref sym) 100 true
-      let q := buyQty v sym px (reserve / 3)
-      if q > 0 then cmds := cmds.push (order v.me sym .buy q px)
+      let q := buyQtyWith v sym px (reserve / 3) cash (cancelling := true)
+      if q > 0 then
+        cmds := cmds.push (order v.me sym .buy q px)
+        cash := cash - q * reservePerShare v.cfg.economics.tradeFeeBps px
     for (sym, ch) in sorted do
       if ch < 0 && v.position sym > 0 then
         cmds := cmds.push (order v.me sym .sell (v.position sym) (scaled (v.ref sym) (-100) false))
@@ -219,6 +247,7 @@ def decide (k : Kind) (v : View) (mem : Memory) (g : Prng) : Array Command × Me
     -- hourly: buy where the mark is ≥ 1 % below book, at the mark; sell at book when back there
     if !v.every 6 then return (bondTopUp v reserve, mem, g)
     let mut cmds := cancelMine v
+    let mut cash := cashAfterCancel v
     for sym in v.others do
       let f := v.bvps sym
       let m := v.mark sym
@@ -228,13 +257,16 @@ def decide (k : Kind) (v : View) (mem : Memory) (g : Prng) : Array Command × Me
         cmds := cmds.push (order v.me sym .sell pos (roundUp f))
       else if m * 10000 < f * 9900 then
         let px := roundDown (min m (scaled f (-100) false))
-        let q := buyQty v sym px budgetPer
-        if q > 0 then cmds := cmds.push (order v.me sym .buy q px)
+        let q := buyQtyWith v sym px budgetPer cash (cancelling := true)
+        if q > 0 then
+          cmds := cmds.push (order v.me sym .buy q px)
+          cash := cash - q * reservePerShare v.cfg.economics.tradeFeeBps px
     return (cmds ++ bondTopUp v reserve, mem, g)
   | .marketMaker =>
-    -- hourly: a bid 30 bps below book up to 300 shares, an ask at book above that
+    -- hourly: a bid a quarter of the noise range below book up to 2 000 shares, an ask 1 % above
+    -- book beyond that
     if !v.every 6 then return (bondTopUp v reserve, mem, g)
-    let cmds := cancelMine v ++ harvestOrders v (-30) 0 300 budgetPer
+    let cmds := cancelMine v ++ harvestOrders v (-(harvestBps v / 2)) 100 2000 budgetPer
     return (cmds ++ bondTopUp v reserve, mem, g)
   | .dividendHarvest =>
     let mut cmds := #[]

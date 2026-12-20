@@ -13,6 +13,8 @@ after an auction, self-trade cancels, two-sided rejections, dividends, issues, r
 bond maturities and early redemptions, voluntary and forced liquidations with distributions in
 kind and cash in lieu, dividends to the bank, the final closing auction) and requires a minimum
 of each, so that a change to the generator or the engine cannot silently stop exercising them.
+The worlds run with the default house agents (§5.8), whose fills, the fundamental trader's
+purchases and the market maker's daily loss limit are counted as well.
 -/
 
 namespace AgoraTests.Property
@@ -41,7 +43,9 @@ def smallConfig (mode : MatchingMode) (sandbox : Bool) (seed : Nat) : WorldConfi
                    orderFeeCents := if seed % 3 == 0 then 5 else 0 },
     -- a high liquidation floor, so that AGs that pay out their cash are force-liquidated
     rules := { maxOrderQty := 5000, liquidationNavBps := 3000, liquidationDays := 3 },
-    house := { turnSeconds := 300 } }
+    -- a market maker small enough for the random orders to move it to its daily loss limit
+    house := { turnSeconds := 300,
+               marketMaker := { cashCentsPerCompany := 300000, dailyLossLimitBps := 50 } } }
 
 structure Gen where
   g : Prng
@@ -210,6 +214,12 @@ structure Coverage where
   cashInLieu : Nat := 0
   /-- The final closing auction of a continuous season (§3.11). -/
   finalClosingAuctions : Nat := 0
+  /-- Fills of the market maker and the noise traders (§5.8.1, §5.8.3). -/
+  houseFills : Nat := 0
+  /-- Fills of the fundamental trader (§5.8.4). -/
+  fundamentalFills : Nat := 0
+  /-- The market maker stopped at its daily loss limit (§5.8.1). -/
+  mmStops : Nat := 0
   deriving Repr, Inhabited
 
 /-- Count what the events of one step reached. A volatility interruption is classified by the
@@ -228,7 +238,11 @@ def Coverage.addEvents (c : Coverage) (es : Array Event) : Coverage := Id.run do
         c := { c with crossedExtensions := c.crossedExtensions + 1 }
       | _ => c := { c with interruptions := c.interruptions + 1 }
     | .orderCancelled _ .selfTrade .. => c := { c with selfTradeCancels := c.selfTradeCancels + 1 }
-    | .fill .. => c := { c with fills := c.fills + 1 }
+    | .fill _ h .. =>
+      c := { c with fills := c.fills + 1,
+                    houseFills := c.houseFills + (if h == HolderId.mm || h.startsWith "noise-" then 1 else 0),
+                    fundamentalFills := c.fundamentalFills + (if h == HolderId.fundamental then 1 else 0) }
+    | .marketMakerStopped _ => c := { c with mmStops := c.mmStops + 1 }
     | .bondBought .. => c := { c with bondsBought := c.bondsBought + 1 }
     | .bondRedeemed _ _ .matured _ => c := { c with bondsMatured := c.bondsMatured + 1 }
     | .bondRedeemed _ _ .early _ => c := { c with bondsRedeemedEarly := c.bondsRedeemedEarly + 1 }
@@ -301,7 +315,9 @@ def Coverage.add (a b : Coverage) : Coverage :=
     voluntaryLiquidations := a.voluntaryLiquidations + b.voluntaryLiquidations,
     forcedLiquidations := a.forcedLiquidations + b.forcedLiquidations,
     inKind := a.inKind + b.inKind, cashInLieu := a.cashInLieu + b.cashInLieu,
-    finalClosingAuctions := a.finalClosingAuctions + b.finalClosingAuctions }
+    finalClosingAuctions := a.finalClosingAuctions + b.finalClosingAuctions,
+    houseFills := a.houseFills + b.houseFills, fundamentalFills := a.fundamentalFills + b.fundamentalFills,
+    mmStops := a.mmStops + b.mmStops }
 
 /-- What all runs reached together, for the rarest paths (checked by the last test). -/
 initialize totalCoverage : IO.Ref Coverage ← IO.mkRef {}
@@ -335,16 +351,19 @@ def runs : List Test :=
         atLeast c.retirements 3 "retirements"
         atLeast (c.voluntaryLiquidations + c.forcedLiquidations) 1 "liquidations"
         atLeast c.inKind 1 "distributions in kind"
+        atLeast c.houseFills 50 "fills of the market maker and the noise traders"
 
 def tests : List Test :=
   runs ++ [
-    test "property: the rarest paths of §3.10 are reached across all runs" do
+    test "property: the rarest paths of §3.10 and §5.8 are reached across all runs" do
       let c ← totalCoverage.get
       let atLeast (n min : Nat) (what : String) :=
         expect (n ≥ min) s!"all runs reached {what} {n} times, expected at least {min}: {repr c}"
       atLeast c.voluntaryLiquidations 5 "voluntary liquidations"
       atLeast c.forcedLiquidations 5 "forced liquidations"
       atLeast c.cashInLieu 5 "cash paid in lieu of shares"
-      atLeast c.bankDividends 5 "dividends to the bank"]
+      atLeast c.bankDividends 5 "dividends to the bank"
+      atLeast c.fundamentalFills 5 "fills of the fundamental trader"
+      atLeast c.mmStops 1 "market-maker stops at the daily loss limit"]
 
 end AgoraTests.Property

@@ -34,8 +34,12 @@ def markOf (s : WorldState) (c : Company) (t : Time) : Nat :=
     let need := ceilDiv (s.outstanding c.symbol * s.config.rules.markMinVolumeBps) 10000
     if q > 0 && q ≥ need then pq / q else c.mark
 
-/-- The valuation price `v X = min(mark X, BVPS_prev X)` (§3.4.2). -/
-def valuationPrice (mark : Nat) (bvpsPrev : Int) : Nat := min mark bvpsPrev.toNat
+/-- The valuation price (§3.4.2): the mark, capped at the previous book value and floored at
+`maxMarkdownBps` below it, `v X = min(BVPS_prev X, max(mark X, ⌊BVPS_prev X · (10 000 −
+maxMarkdownBps) / 10 000⌋))`. With `maxMarkdownBps = 10 000` it is `min(mark X, BVPS_prev X)`. -/
+def valuationPrice (maxMarkdownBps : Nat) (mark : Nat) (bvpsPrev : Int) : Nat :=
+  let b := bvpsPrev.toNat
+  min (max mark (b * (10000 - min 10000 maxMarkdownBps) / 10000)) b
 
 /-- `⌊(BVPS + cumulativeDividendsPerShare) · 10 000 / P₀⌋` in bps (§3.5). -/
 def score (bvps : Int) (cumDividendsPerShare : Nat) (initialPrice : Nat) : Int :=
@@ -115,7 +119,9 @@ namespace Valuation
 /-- The valuation prices of the listed AGs at `t`: `min(new mark, BVPS_prev)`. -/
 def prices (s : WorldState) (t : Time) : TreeMap Symbol Nat :=
   s.companies.foldl (init := {}) fun m sym c =>
-    if c.status == .active then m.insert sym (valuationPrice (markOf s c t) c.bvpsPrev) else m
+    if c.status == .active then
+      m.insert sym (valuationPrice s.config.rules.maxMarkdownBps (markOf s c t) c.bvpsPrev)
+    else m
 
 /-- A valuation point at world time `t` (§3.4): one pass over the holders with the previous
 BVPS, then the leaderboard. Liquidated AGs keep the figures of their last valuation point. -/

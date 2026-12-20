@@ -23,7 +23,9 @@ namespace WorldState
 0 for liquidated AGs (§3.4.2). -/
 def lastValuationPrice (s : WorldState) (sym : Symbol) : Nat :=
   match s.company? sym with
-  | some c => if c.status == .active then Valuation.valuationPrice c.mark c.bvpsPrev else 0
+  | some c =>
+    if c.status == .active then Valuation.valuationPrice s.config.rules.maxMarkdownBps c.mark c.bvpsPrev
+    else 0
   | none => 0
 
 /-- A house fund's NAV at `t` with the prices of the last valuation point (§3.4.2). -/

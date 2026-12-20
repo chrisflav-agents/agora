@@ -59,6 +59,11 @@ structure SeasonResult where
   mmWorstDayLossBps : Int := 0
   /-- How often the market maker stopped for the day at its loss limit. -/
   mmStops : Nat := 0
+  /-- Per AG at the end: strategy, cash, bond value, holdings value, shares of other AGs held,
+  shares bought and sold. -/
+  detail : Array (Kind × Int × Nat × Int × Nat) := #[]
+  /-- Rejected agent commands by strategy and error code. -/
+  rejections : Std.TreeMap String Nat := {}
   deriving Inhabited
 
 /-- Give a placed order a client order id unique among the AG's open orders. -/
@@ -88,6 +93,7 @@ def runSeason (base : WorldConfig) (days seed : Nat) (kinds : Array Kind) (check
   let mut traded := 0
   let mut mmWorst : Int := 0
   let mut mmStops := 0
+  let mut rejections : Std.TreeMap String Nat := {}
   let mut n := 1
   while s.callRoundRuns (s.roundAt n) do
     -- one minute after the scheduled time: the round has cleared (random end ≤ randomEndSeconds)
@@ -122,7 +128,11 @@ def runSeason (base : WorldConfig) (days seed : Nat) (kinds : Array Kind) (check
         | .ok (es, s') =>
           fills := fills + es.foldl (fun a e => match e.body with | .fill .. => a + 1 | _ => a) 0
           s := s'
-        | .error _ => rejected := rejected + 1
+        | .error r =>
+          rejected := rejected + 1
+          let cmd := ((repr c).pretty.splitOn " ").head!
+          let key := s!"{kinds[i]!.name} | {cmd} {(repr r.code).pretty}"
+          rejections := rejections.insert key (rejections.getD key 0 + 1)
     if check then
       match Invariants.check s with
       | .error e => throw s!"invariant violated in round {n}: {e}"
@@ -139,9 +149,13 @@ def runSeason (base : WorldConfig) (days seed : Nat) (kinds : Array Kind) (check
   let scoreOf (sym : Symbol) : Int :=
     ((s.valuation.leaderboard.find? (·.symbol == sym)).map (·.score)).getD 0
   let scores := (Array.range kinds.size).map fun i => (kinds[i]!, scoreOf (symbolOf i))
+  let detail := (Array.range kinds.size).map fun i =>
+    let h := s.holder (symbolOf i)
+    let held := h.positions.foldl (fun a sym q => if sym == h.id then a else a + q) 0
+    (kinds[i]!, h.cash, h.bondsValue s.config.dayMs s.time, h.holdingsValue s.lastValuationPrice, held)
   let house := (s.holders.toList.filter (fun (id, h) => h.kind == .house && id != HolderId.ipo)).toArray.map
     fun (id, h) => { holder := id, funded := s.house.funded.getD id 0, nav := s.houseNav h s.time }
   return { scores, house, fills, rejected, tradedRounds := traded, rounds := n - 1,
-           mmWorstDayLossBps := mmWorst, mmStops }
+           mmWorstDayLossBps := mmWorst, mmStops, rejections, detail }
 
 end Agora.Sim
