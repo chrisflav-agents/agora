@@ -222,7 +222,7 @@ theorem go_spec : ∀ (ls : List (List AOrder)) (r : Nat),
         have h1' : ¬(lvl.map (·.qty)).sum = 0 := by omega
         simp only [baseAllocation.go, h1, ↓reduceIte]
         refine ⟨?_, ?_⟩
-        · simp [keys, okeys, h1', Function.comp_def]
+        · simp [keys, okeys, Function.comp_def]
         · simp only [Bounded, List.map_append, List.mem_append, List.mem_map, List.mem_flatten]
           rintro x (⟨a, _, rfl⟩ | ⟨l, _, rfl⟩) <;> exact Nat.zero_le _
       · simp only [baseAllocation.go, h1, h2, ↓reduceIte]
@@ -511,7 +511,7 @@ theorem holders_apply_fill (s : WorldState) (seq : Nat) (time : Time) (id : Orde
   simp only [WorldState.apply, WorldState.applyBody, WorldState.modifyHolder]
   repeat' split
   all_goals simp [WorldState.dropOrder, WorldState.modifyInstrument, WorldState.modifyCompany]
-  all_goals (try split) <;> simp [WorldState.modifyInstrument]
+  all_goals (try split) <;> simp
 
 /-- The cash a fill moves out of the players' and into the bank's hands, net: a buy fill takes
 `p·q` (its fee goes to the bank), a sell fill brings `p·q`. -/
