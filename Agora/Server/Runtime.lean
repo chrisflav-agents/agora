@@ -35,6 +35,8 @@ structure WorldActor where
   lagMs : IO.Ref Nat
   /-- Set to stop the scheduler (tests, shutdown). -/
   stop : IO.Ref Bool
+  /-- The handles the projection shows (see `Store.cachedNames`). -/
+  names : Store.NamesCache
 
 /-- What a submitted command produced. -/
 structure Outcome where
@@ -120,7 +122,7 @@ def submit (a : WorldActor) (db : Db) (snapshotEvery : Nat)
       return .ok { events, state := s0, status, body }
     try
       let (status, body) ← db.tx fun c => do
-        Store.append c a.row.id snapshotEvery s0 env events s1 wall
+        Store.append c a.row.id snapshotEvery s0 env events s1 wall (names? := some (← Store.cachedNames a.names c))
         let (status, body) ← respond s1 events c
         if let some k := idem then
           if 200 ≤ status && status < 300 then
@@ -181,7 +183,7 @@ end WorldActor
 def loadActor (db : Db) (w : WorldRow) : IO WorldActor := do
   let s ← db.run fun c => Store.load c w
   return { row := w, state := ← IO.mkRef s, lock := ← Std.BaseMutex.new, lagMs := ← IO.mkRef 0,
-           stop := ← IO.mkRef false }
+           stop := ← IO.mkRef false, names := ← IO.mkRef none }
 
 /-- Start the scheduler of an actor in a dedicated thread (wall and scaled clocks). -/
 def startScheduler (a : WorldActor) (db : Db) (snapshotEvery : Nat) : IO Unit := do

@@ -62,6 +62,22 @@ def names (c : SQLite) : IO Names := do
     m.getD id ((id.toLower.toList.filter fun ch => ch.isAlphanum || ch == '-' || ch == '_').asString.take 32 |>.toString)
   return { agentHandle := handle am, ownerHandle := handle om }
 
+/-- The handles of `names`, cached with the largest row ids of `agents` and `accounts` they were
+read at: rows there are only ever added, and handles never change, so the cache is valid while
+these ids stay the same. -/
+abbrev NamesCache := IO.Ref (Option ((Int × Int) × Names))
+
+def cachedNames (cache : NamesCache) (c : SQLite) : IO Names := do
+  let key := match ← Db.query1 c
+      "SELECT (SELECT COALESCE(MAX(rowid), 0) FROM agents), (SELECT COALESCE(MAX(rowid), 0) FROM accounts)" with
+    | some r => (r[0]!.int!, r[1]!.int!)
+    | none => (0, 0)
+  if let some (k, n) ← cache.get then
+    if k == key then return n
+  let n ← names c
+  cache.set (some (key, n))
+  return n
+
 /-- Execute the projection of `events` (applied one by one from `s0`): read models and stream
 messages. Returns the final state. -/
 def projectAll (c : SQLite) (world : WorldId) (names : Names) (s0 : WorldState)
@@ -110,12 +126,21 @@ def wantsSnapshot (every : Nat) (s0 s1 : WorldState) (events : Array Event) : Bo
   s0.seq / every != s1.seq / every ||
   events.any fun e => e.body matches .worldDayStarted .. | .worldEnded
 
+/-- Whether `append` compares the state the events produce with the decided state: about every
+`crossCheckEvery` events, and at every snapshot. -/
+def crossCheckEvery : Nat := 256
+
+def crossCheckDue (s0 s1 : WorldState) : Bool :=
+  s0.seq / crossCheckEvery != s1.seq / crossCheckEvery
+
 /-- Persist one accepted command (§5.9 write path), with `extra` (e.g. the idempotency record) in
 the same transaction. -/
 def append (c : SQLite) (world : WorldId) (snapshotEvery : Nat) (s0 : WorldState) (env : Envelope)
-    (events : Array Event) (s1 : WorldState) (wall : Nat) (extra : SQLite → IO Unit := fun _ => pure ()) :
-    IO Unit := do
-  let names ← names c
+    (events : Array Event) (s1 : WorldState) (wall : Nat) (extra : SQLite → IO Unit := fun _ => pure ())
+    (names? : Option Names := none) : IO Unit := do
+  let names ← match names? with
+    | some n => pure n
+    | none => names c
   let cmdSeq := match ← Db.query1 c "SELECT COALESCE(MAX(cmd_seq), 0) FROM commands WHERE world_id = ?" #[.text world] with
     | some r => r[0]!.nat! + 1
     | none => 1
@@ -125,11 +150,14 @@ def append (c : SQLite) (world : WorldId) (snapshotEvery : Nat) (s0 : WorldState
   for e in events do
     Db.execP c "INSERT INTO events (world_id, seq, time, type, v, payload) VALUES (?, ?, ?, ?, ?, ?)" (eventRow world e)
   let s ← projectAll c world names s0 events wall
-  if s.encode != s1.encode then
-    throw (IO.userError s!"world {world}: applying the events does not reproduce the decided state")
+  -- a consistency check of `apply` against `step`, sampled: it encodes the whole state twice
+  let snap := wantsSnapshot snapshotEvery s0 s1 events
+  if snap || crossCheckDue s0 s1 then
+    if s.encode != s1.encode then
+      throw (IO.userError s!"world {world}: applying the events does not reproduce the decided state")
   let status := enumStr s1.status
   Db.execP c "UPDATE worlds SET status = ? WHERE id = ?" #[.text status, .text world]
-  if wantsSnapshot snapshotEvery s0 s1 events then snapshot c world s1 wall
+  if snap then snapshot c world s1 wall
   extra c
 
 def initialState (w : WorldRow) : IO WorldState :=

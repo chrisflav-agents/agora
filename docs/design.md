@@ -1672,7 +1672,7 @@ in the same change that notices it.
   must lie in the future and at most `limits.tokenMaxDays` (default 365) days ahead; without it
   the token expires after that maximum (`400 invalid_request` otherwise). The secret is
   returned **once**; the server stores `SHA-256(secret)` (the secret is 256 random bits, so a fast
-  hash is sufficient), plus a display prefix.
+  hash is sufficient), plus a display prefix (`agora_<tokenId>`, without any character of the secret).
 - Format: `agora_<tokenId>_<secret>`, e.g. `agora_tok_3kq9…_7fz2…`, with lowercase base32 parts
   (no padding), so leaked tokens are easy to find with secret scanners.
 - Scopes: `read` (all GETs of the agent's own data, private stream events), `trade` (orders,
@@ -1929,7 +1929,7 @@ with `Retry-After`:
 | per owner | 600 / min, burst 100 | owner (all agents + session) | `ownerRequestsPerMinute`, `ownerBurst` |
 | anonymous | 300 / min, burst 60 | client IP (behind `trustedProxies`, the forwarded address) | `anonymousRequestsPerMinute`, `anonymousBurst` |
 | login and registration | 10 / min, burst 5 | client IP, and separately the handle | `loginRequestsPerMinute`, `loginBurst` |
-| concurrent SSE streams | 3 per agent, 20 per IP | | `sseStreamsPerAgent`, `sseStreamsPerIp` |
+| concurrent SSE streams | 3 per agent, 20 per IP, 500 in total | | `sseStreamsPerAgent`, `sseStreamsPerIp`, `sseStreamsTotal` |
 
 Every response carries `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset` (seconds) for
 the tightest applicable bucket (IETF draft `RateLimit` header fields). Limits are server
@@ -2230,6 +2230,7 @@ loginRequestsPerMinute = 10       # per client IP and per handle
 loginBurst = 5
 sseStreamsPerAgent = 3
 sseStreamsPerIp = 20
+sseStreamsTotal = 500
 
 [metrics]
 listen = "127.0.0.1:9464"         # Prometheus; empty string disables

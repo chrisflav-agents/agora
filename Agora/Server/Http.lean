@@ -87,9 +87,11 @@ structure Admitted where
   limit : Limit
   orderRemaining : Nat
 
+/-- The credentials of an `Authorization: Bearer …` header (the scheme is case-insensitive,
+RFC 7235). -/
 def bearer (r : Req) : Option String := do
   let h ← r.header "authorization"
-  if h.startsWith "Bearer " then some (h.drop 7).toString.trimAscii.toString else none
+  if (h.take 7).toString.toLower == "bearer " then some (h.drop 7).toString.trimAscii.toString else none
 
 def admit (app : App) (r : Req) (now : Nat) : IO (Except ApiError Admitted) := do
   let token ← match bearer r with
@@ -134,8 +136,11 @@ def logActivity (app : App) (t : Identity.TokenInfo) (r : Req) (status : Nat) (c
       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
       #[.text t.agentId, .text t.tokenId, .int now, .text r.method, .text (template r.segs), (world : SqlVal), .int status,
         (code : SqlVal), (detail : SqlVal), .int latency, .text requestId]
-    -- retained 30 days (§5.9)
-    Db.execP c "DELETE FROM activity WHERE time < ?" #[.int ((now : Int) - 30 * 86400000)]
+
+/-- Delete the activity log older than 30 days (§5.9); the server does this every few minutes,
+not per request. -/
+def pruneActivity (app : App) (now : Nat) : IO Unit :=
+  app.db.run fun c => Db.execP c "DELETE FROM activity WHERE time < ?" #[.int ((now : Int) - 30 * 86400000)]
 
 /-- Run the pipeline for one API request. -/
 def handle (app : App) (r : Req) : IO Out := do
@@ -260,6 +265,9 @@ def respond (o : Out) : Async (Response Body.Stream) := do
   let st ← Body.fromBytes bytes
   return b.body st
 
+/-- How often an open stream checks that its token still stands (ms). -/
+def authRecheckMs : Nat := 2000
+
 /-- The streaming response of `GET /worlds/{worldId}/stream`. -/
 def streamResponse (app : App) (r : Req) (worldId : String) : IO (Except Out (Response.Builder × (Body.Stream → Async Unit))) := do
   let requestId := "req_" ++ (← Crypto.randomAlnum 20)
@@ -274,15 +282,16 @@ def streamResponse (app : App) (r : Req) (worldId : String) : IO (Except Out (Re
     match ← (ctx.actor worldId).run with
     | .error e => return .error (fail e)
     | .ok w =>
-      -- concurrent streams per agent and per IP (§6.8)
+      -- concurrent streams in total, per agent and per IP (§6.8), checked and taken in one step
       let l := app.config.limits
-      let keys := [(s!"ip:{r.client}", l.sseStreamsPerIp)] ++
+      let keys := [("all", l.sseStreamsTotal), (s!"ip:{r.client}", l.sseStreamsPerIp)] ++
         (match adm.token with | some t => [(s!"agent:{t.agentId}", l.sseStreamsPerAgent)] | none => [])
-      let m ← app.streams.get
-      if keys.any (fun (k, n) => m.getD k 0 ≥ n) then
+      let taken ← app.streams.modifyGet fun m =>
+        if keys.any (fun (k, n) => m.getD k 0 ≥ n) then (false, m)
+        else (true, keys.foldl (fun m (k, _) => m.insert k (m.getD k 0 + 1)) m)
+      if !taken then
         return .error (fail { status := 429, code := "rate_limited", detail := "Too many open streams.",
                               headers := #[("Retry-After", "5")] })
-      app.streams.modify fun m => keys.foldl (fun m (k, _) => m.insert k (m.getD k 0 + 1)) m
       app.metrics.modify fun m => { m with sseOpen := m.sseOpen + 1 }
       let types := (r.param "types").map fun v => (v.splitOn ",").map (·.trimAscii.toString)
       let reader := adm.token.filter (·.has "read")
@@ -318,9 +327,18 @@ def streamResponse (app : App) (r : Req) (worldId : String) : IO (Except Out (Re
           let mut pos := start
           let mut lastBeat ← (IO.monoMsNow : IO Nat)
           let mut lastPing := lastBeat
+          let mut lastAuth := lastBeat
           let mut books : Std.HashMap Symbol String := {}
           let wantsBook := (types.map (·.contains "book")).getD true
           while true do
+            -- the token must still stand (§6.2.3: revocation is immediate): revoked, expired or
+            -- deactivated, the stream ends; a reconnect then gets 401
+            if let some t := adm.token then
+              let tm ← (IO.monoMsNow : IO Nat)
+              if tm - lastAuth ≥ authRecheckMs then
+                lastAuth := tm
+                let now ← (wallNow : IO Nat)
+                unless ← (app.db.run (Identity.stillValid · t.tokenId now) : IO Bool) do break
             let holder ← (holderNow : IO (Option HolderId))
             let msgs ← (app.db.run (messagesAfter · w pos holder types) : IO _)
             for (p, ty, data) in msgs do

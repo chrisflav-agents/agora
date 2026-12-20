@@ -211,12 +211,15 @@ def page (items : Array (Nat × Json)) (limit : Nat) : Json :=
 the requests remaining, and the seconds until the bucket is full. -/
 def takeBucket (app : App) (key : String) (perMinute burst : Nat) (now : Nat) : IO (Bool × Nat × Nat) := do
   let cap := burst * 1000
-  let m ← app.buckets.get
-  let b := m.getD key { milli := cap, at_ := now }
-  let refill := (now - b.at_) * perMinute / 60
-  let level := min cap (b.milli + refill)
-  let (ok, level') := if level ≥ 1000 then (true, level - 1000) else (false, level)
-  app.buckets.set (m.insert key { milli := level', at_ := now })
+  -- read and update in one step, so that concurrent requests cannot both take the last token
+  let (ok, level') ← app.buckets.modifyGet fun m =>
+    let b := m.getD key { milli := cap, at_ := now }
+    -- `max`: a request that read the clock earlier may come second
+    let at_ := max b.at_ now
+    let refill := (now - b.at_) * perMinute / 60
+    let level := min cap (b.milli + refill)
+    let (ok, level') := if level ≥ 1000 then (true, level - 1000) else (false, level)
+    ((ok, level'), m.insert key { milli := level', at_ })
   let reset := if perMinute == 0 then 0 else ((cap - level') * 60 + perMinute * 1000 - 1) / (perMinute * 1000)
   return (ok, level' / 1000, reset)
 

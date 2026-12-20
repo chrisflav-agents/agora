@@ -260,7 +260,10 @@ def migrations : Array String := #[
      status INTEGER NOT NULL,
      response TEXT NOT NULL,
      created_at INTEGER NOT NULL);
-   CREATE UNIQUE INDEX idempotency_key ON idempotency (world_id, principal, key);"
+   CREATE UNIQUE INDEX idempotency_key ON idempotency (world_id, principal, key);",
+  -- 2: pruning the activity log by time, candles by time range
+  "CREATE INDEX activity_time ON activity (time);
+   CREATE INDEX executions_time ON executions (world_id, symbol, time);"
 ]
 
 def bindAll (stmt : SQLite.Stmt) (ps : Array SqlVal) : IO Unit := do

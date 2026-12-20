@@ -53,11 +53,17 @@ def serve (config : Config) : IO Unit := do
     -- listen first: a second server on the same database fails here, before it runs any world
     let server ← serveHttp app
     (startWorlds app : IO Unit)
-    -- worlds created by `agora world create` while the server runs
+    -- worlds created by `agora world create` while the server runs, and pruning the activity
+    -- log every five minutes
     let _ ← (IO.asTask (prio := .dedicated) do
+      let mut lastPrune : Option Nat := none
       while true do
         IO.sleep 2000
-        try startWorlds app catch e => log "error" s!"loading worlds: {e}" : IO _)
+        try startWorlds app catch e => log "error" s!"loading worlds: {e}"
+        let t ← IO.monoMsNow
+        if lastPrune.all (t - · ≥ 300000) then
+          lastPrune := some t
+          try pruneActivity app (← wallNow) catch e => log "error" s!"pruning the activity log: {e}" : IO _)
     (log "info" s!"agora {Agora.version} listening on {config.listen}" : IO Unit)
     server.waitShutdown
 

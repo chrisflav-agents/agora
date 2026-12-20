@@ -6,7 +6,7 @@ import Agora.Server.Crypto
 
 Identity is not game state and not event-sourced: plain rows in `accounts`, `agents` and
 `tokens`. A token is `agora_<tokenId>_<secret>` with lower-case base32 parts; only
-`SHA-256(secret)` and a display prefix are stored, and the secret is shown once, when it is
+`SHA-256(secret)` and a display prefix (`agora_<tokenId>`, no character of the secret) are stored, and the secret is shown once, when it is
 created.
 
 *Clarification:* until the owner-facing endpoints exist, owners, agents and tokens are created with
@@ -77,7 +77,7 @@ def createToken (c : SQLite) (agentHandle name : String) (scopes : List String) 
   let token := s!"agora_{id}_{secret}"
   Db.execP c "INSERT INTO tokens (id, agent_id, name, scopes, hash, prefix, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
     #[.text id, .text agent, .text name, .text (",".intercalate scopes), .text (Crypto.sha256Hex secret),
-      .text (token.take (id.length + 10)).toString, .int now, .int (now + days * 86400000)]
+      .text s!"agora_{id}", .int now, .int (now + days * 86400000)]
   return (id, token)
 
 /-- Revoke a token at once (§6.2.3). Returns false if there is no such active token. -/
@@ -90,6 +90,9 @@ def revokeToken (c : SQLite) (tokenId : String) (now : Nat) : IO Bool := do
     return true
   | none => return false
 
+/-- How stale `tokens.last_used_at` may get (ms). -/
+def lastUsedResolutionMs : Int := 60000
+
 /-- Resolve a bearer token (`agora_tok_…_…`): unknown, revoked, expired tokens and tokens of
 deactivated agents give `none`. -/
 def authenticate (c : SQLite) (token : String) (now : Nat) : IO (Option TokenInfo) := do
@@ -98,12 +101,25 @@ def authenticate (c : SQLite) (token : String) (now : Nat) : IO (Option TokenInf
   unless parts.length == 4 && parts[0]! == "agora" && parts[1]! == "tok" do return none
   let id := "tok_" ++ parts[2]!
   let secret := parts[3]!
-  let some r ← Db.query1 c ("SELECT t.hash, t.agent_id, a.handle, a.owner_id, t.scopes FROM tokens t " ++
+  let some r ← Db.query1 c ("SELECT t.hash, t.agent_id, a.handle, a.owner_id, t.scopes, t.last_used_at FROM tokens t " ++
       "JOIN agents a ON a.id = t.agent_id WHERE t.id = ? AND t.revoked_at IS NULL AND t.expires_at > ? AND a.active = 1")
       #[.text id, .int now] | return none
   unless Crypto.constEq r[0]!.str! (Crypto.sha256Hex secret) do return none
-  Db.execP c "UPDATE tokens SET last_used_at = ? WHERE id = ?" #[.int now, .text id]
+  -- `last_used_at` is kept to the minute: no write (and fsync) on every request
+  let stale := match r[5]! with
+    | .int t => decide (t + lastUsedResolutionMs ≤ (now : Int))
+    | _ => true
+  if stale then
+    Db.execP c "UPDATE tokens SET last_used_at = ? WHERE id = ?" #[.int now, .text id]
   return some { tokenId := id, agentId := r[1]!.str!, agentHandle := r[2]!.str!, ownerId := r[3]!.str!,
                 scopes := (r[4]!.str!.splitOn ",").filter (· ≠ "") }
+
+/-- Whether an authenticated token still stands: not revoked, not expired, and its agent active.
+An open event stream checks this every few seconds, so that revocation is immediate there too
+(§6.2.3). -/
+def stillValid (c : SQLite) (tokenId : String) (now : Nat) : IO Bool := do
+  return (← Db.query1 c ("SELECT 1 FROM tokens t JOIN agents a ON a.id = t.agent_id " ++
+      "WHERE t.id = ? AND t.revoked_at IS NULL AND t.expires_at > ? AND a.active = 1")
+      #[.text tokenId, .int now]).isSome
 
 end Agora.Server.Identity

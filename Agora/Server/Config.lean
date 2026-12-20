@@ -32,6 +32,7 @@ structure Limits where
   loginBurst : Nat := 5
   sseStreamsPerAgent : Nat := 3
   sseStreamsPerIp : Nat := 20
+  sseStreamsTotal : Nat := 500
   deriving Repr, Inhabited
 
 structure OidcConfig where
@@ -134,7 +135,7 @@ def ofJson (j : Json) : Except String Config := do
   limits.check ["agentsPerOwner", "sandboxesPerOwner", "tokenMaxDays", "agentRequestsPerMinute",
     "agentBurst", "agentOrderRequestsPerMinute", "agentOrderBurst", "ownerRequestsPerMinute",
     "ownerBurst", "anonymousRequestsPerMinute", "anonymousBurst", "loginRequestsPerMinute",
-    "loginBurst", "sseStreamsPerAgent", "sseStreamsPerIp"]
+    "loginBurst", "sseStreamsPerAgent", "sseStreamsPerIp", "sseStreamsTotal"]
   let metrics ← root.sub "metrics"
   metrics.check ["listen"]
   let log ← root.sub "log"
@@ -185,7 +186,8 @@ def ofJson (j : Json) : Except String Config := do
     loginRequestsPerMinute := ← limits.nat "loginRequestsPerMinute" dl.loginRequestsPerMinute 1 big
     loginBurst := ← limits.nat "loginBurst" dl.loginBurst 1 big
     sseStreamsPerAgent := ← limits.nat "sseStreamsPerAgent" dl.sseStreamsPerAgent 0 1000
-    sseStreamsPerIp := ← limits.nat "sseStreamsPerIp" dl.sseStreamsPerIp 0 100000 }
+    sseStreamsPerIp := ← limits.nat "sseStreamsPerIp" dl.sseStreamsPerIp 0 100000
+    sseStreamsTotal := ← limits.nat "sseStreamsTotal" dl.sseStreamsTotal 0 100000 }
   return {
     listen, publicUrl
     uiDir := ← server.str "uiDir" d.uiDir

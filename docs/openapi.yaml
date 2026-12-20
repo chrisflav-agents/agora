@@ -2541,7 +2541,7 @@ components:
           type: array
           items: { $ref: "#/components/schemas/Scope" }
         prefix:
-          description: The beginning of the token, for recognising it (`agora_<tokenId>_ab12…`).
+          description: The beginning of the token, for recognising it (`agora_<tokenId>`; no character of the secret).
           type: string
         createdAt: { $ref: "#/components/schemas/Timestamp" }
         expiresAt: { $ref: "#/components/schemas/Timestamp" }
