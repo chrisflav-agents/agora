@@ -160,6 +160,10 @@ private def b64Decode (alpha : Array Char) (s : String) : Option ByteArray := Id
 /-- Standard base64 without padding (as in PHC strings). -/
 def base64 (bytes : ByteArray) : String := b64Encode b64Std bytes
 def unbase64 (s : String) : Option ByteArray := b64Decode b64Std s
+/-- Standard base64 with `=` padding (HTTP Basic authentication). -/
+def base64Padded (bytes : ByteArray) : String :=
+  let s := base64 bytes
+  s ++ String.ofList (List.replicate ((4 - s.length % 4) % 4) '=')
 /-- URL-safe base64 without padding (JWS, PKCE). -/
 def base64url (bytes : ByteArray) : String := b64Encode b64Url bytes
 def unbase64url (s : String) : Option ByteArray := b64Decode b64Url s

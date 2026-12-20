@@ -252,7 +252,7 @@ def exchangeCode (cfg : OidcConfig) (secret : String) (p : Provider) (publicUrl 
   let (form, auth) := if usePost then
       (base ++ [("client_id", cfg.clientId), ("client_secret", secret)], [])
     else
-      (base, [("Authorization", "Basic " ++ Crypto.base64 (urlEncode cfg.clientId ++ ":" ++ urlEncode secret).toUTF8)])
+      (base, [("Authorization", "Basic " ++ Crypto.base64Padded (urlEncode cfg.clientId ++ ":" ++ urlEncode secret).toUTF8)])
   let r ← request cfg.caFile "POST" p.tokenEndpoint (auth ++ [("Content-Type", "application/x-www-form-urlencoded")])
     (formEncode form)
   let j := (Json.parse r.body).toOption.getD Json.null

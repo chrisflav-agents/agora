@@ -253,16 +253,21 @@ def oidcCallback (c : Ctx) : H Out := do
   let refuse (code : String) : H Out := return redirect s!"{base}/login?error={code}" #[clear]
   let some state := c.req.param "state" | badParam "'state' is required." (some "state")
   if state.length > 512 then badParam "'state' is too long." (some "state")
-  -- the pending login, used once
+  -- the pending login, used once, and only by the browser that started it
+  let browser := (Auth.cookie? (c.req.header "cookie") Auth.oidcCookie).getD ""
   let row ← c.withDb fun db => db.transaction (mode := .immediate) do
     let r ← Db.query1 db ("SELECT browser_hash, nonce, verifier, return_to, link_account_id FROM oidc_logins " ++
       "WHERE state_hash = ? AND created_at > ?") #[.text (Crypto.sha256Hex state), .int ((c.now : Int) - 600000)]
-    Db.execP db "DELETE FROM oidc_logins WHERE state_hash = ?" #[.text (Crypto.sha256Hex state)]
-    return r
-  let some r := row | badParam "Unknown or expired login; start again." (some "state")
-  let browser := (Auth.cookie? (c.req.header "cookie") Auth.oidcCookie).getD ""
-  unless Crypto.constEq (Crypto.sha256Hex browser) r[0]!.str! do
-    badParam "The login was started in another browser; start again." (some "state")
+    match r with
+    | none => return Except.error "Unknown or expired login; start again."
+    | some r =>
+      unless Crypto.constEq (Crypto.sha256Hex browser) r[0]!.str! do
+        return .error "The login was started in another browser; start again."
+      Db.execP db "DELETE FROM oidc_logins WHERE state_hash = ?" #[.text (Crypto.sha256Hex state)]
+      return .ok r
+  let r ← match row with
+    | .ok r => pure r
+    | .error why => badParam why (some "state")
   let (nonce, verifier, returnTo, linkTo) := (r[1]!.str!, r[2]!.str!, r[3]!.str!, r[4]!.str?)
   if (c.req.param "error").isSome then return ← refuse "oidc_denied"
   let some code := c.req.param "code" | badParam "'code' is required." (some "code")
