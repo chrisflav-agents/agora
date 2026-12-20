@@ -1,3 +1,5 @@
+import AgoraTests.Basics
+import AgoraTests.Rules
 import AgoraTests.Property
 
 /-!
@@ -10,7 +12,7 @@ there was one.
 open AgoraTests
 
 def allTests : List Test :=
-  Property.tests
+  Basics.tests ++ Rules.tests ++ Property.tests
 
 def main : IO UInt32 := do
   let mut failures := 0
