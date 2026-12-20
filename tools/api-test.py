@@ -304,8 +304,9 @@ def check_ui(base):
     assert st == 200 and body == b"" and h.get("Cache-Control") == "public, max-age=31536000, immutable", (st, body)
     assert h.get("Content-Length") == str(len("console.log('agora')\n")), h.get("Content-Length")
     # a missing hashed asset is a 404, not HTML
-    st, h, _ = raw_get(base, "/assets/app-old.js")
+    st, h, body = raw_get(base, "/assets/app-old.js")
     assert st == 404 and h.get("Content-Type") == "application/problem+json", st
+    assert json.loads(body)["requestId"] == h.get("Request-Id") != "req_0", (body, h.get("Request-Id"))
     # nothing outside uiDir, however the path is spelled
     for path in ["/%2e%2e/%2e%2e/etc/passwd", "/../../etc/passwd", "/assets/..%2f..%2fagora.toml",
                  "/..%2fagora.toml", "/%2e%2e%2fagora.toml", "/.%2e/agora.toml", "/assets/%2e%2e/%2e%2e/agora.toml",
@@ -322,7 +323,10 @@ def check_ui(base):
         assert st == 404, (method, path, st)
         assert h.get("Content-Type") == "application/problem+json", (method, path, h.get("Content-Type"))
         if method != "HEAD":
-            assert json.loads(body)["code"] == "not_found", (method, path, body)
+            problem = json.loads(body)
+            assert problem["code"] == "not_found", (method, path, body)
+            # a real request id, the same as in the header
+            assert problem["requestId"] == h.get("Request-Id") != "req_0", (method, path, problem, h.get("Request-Id"))
 
 
 def sse(base, path, token=None, last_event_id=None, seconds=2.0):
@@ -1274,6 +1278,18 @@ listen = ""
         _, _, ids = quinn.call("GET", f"{P}/account/identities", expect=200)
         assert len(ids["items"]) == 1, ids
         quinn.call("DELETE", f"{P}/account/identities/{ids['items'][0]['id']}", expect=409)
+        # an identity of another issuer (a provider configured before) is no way in: it neither
+        # counts for the check nor is kept by it
+        import sqlite3
+        with sqlite3.connect(os.path.join(tmp, "agora.sqlite"), timeout=10) as dbc:
+            dbc.execute("INSERT INTO oidc_identities (issuer, subject, account_id) VALUES (?, ?, ?)",
+                        ("https://old-idp.example", "quinn-old", qid))
+        _, _, ids = quinn.call("GET", f"{P}/account/identities", expect=200)
+        assert len(ids["items"]) == 2, ids
+        old_id = next(x["id"] for x in ids["items"] if x["issuer"] == "https://old-idp.example")
+        cur_id = next(x["id"] for x in ids["items"] if x["issuer"] != "https://old-idp.example")
+        quinn.call("DELETE", f"{P}/account/identities/{cur_id}", expect=409)
+        quinn.call("DELETE", f"{P}/account/identities/{old_id}", expect=204)
 
         # an owner session's stream names one of its own agents (§6.9); another owner's is 404
         def session_stream(b, path):

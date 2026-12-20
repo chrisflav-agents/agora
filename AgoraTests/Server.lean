@@ -241,6 +241,16 @@ def hashThreadsTest : IO Unit := do
 
 def tests : List Test := [
   test "password hashing: the threads of hashing requests are bounded" hashThreadsTest,
+  test "password hashing: which requests take a thread slot" do
+    let req (m : String) (segs : List String) (body : String) : Api.Req :=
+      { method := m, segs, query := [], header := fun _ => none, body, client := "test" }
+    expect (Api.hashingRequest (req "POST" ["auth", "login"] "{}")) "login"
+    expect (Api.hashingRequest (req "POST" ["auth", "register"] "")) "register"
+    expect (Api.hashingRequest (req "PATCH" ["account"] "{\"password\":{\"current\":\"a\",\"new\":\"b\"}}")) "password change"
+    expect (!Api.hashingRequest (req "PATCH" ["account"] "{\"displayName\":\"x\"}")) "display name only"
+    expect (Api.hashingRequest (req "POST" ["auth", "oidc", "link"] "{\"password\":\"p\"}")) "link with the password"
+    expect (!Api.hashingRequest (req "POST" ["auth", "oidc", "link"] "{\"returnTo\":\"/\"}")) "link after a provider login"
+    expect (!Api.hashingRequest (req "POST" ["auth", "logout"] "{\"password\":\"p\"}")) "logout",
   test "owner accounts: only create-admin accounts become admins" adminPromotionTest,
   test "owner sessions: what an open stream re-checks" sessionStreamCheckTest,
   test "§9.1 the built UI: files, fallback, client configuration" uiServeTest,

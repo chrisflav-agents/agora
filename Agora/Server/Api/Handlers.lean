@@ -27,6 +27,9 @@ structure Ctx where
   limit : Limit
   /-- Remaining requests of the agent's order bucket (for the snapshot's `limits`). -/
   orderRemaining : Nat := 0
+  /-- Frees the request's thread slot for password hashing (`Password.takeThread`) once it has
+  hashed, so that what follows (e.g. a lookup at the login provider) does not hold it. -/
+  hashingDone : IO Unit := pure ()
 
 def Ctx.db (c : Ctx) : Db := c.app.db
 
