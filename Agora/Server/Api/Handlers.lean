@@ -237,19 +237,32 @@ def listCandles (c : Ctx) (id : WorldId) (sym : Symbol) : H Out := do
   let to_ ← qTime c.req "to"
   let s ← a.state.get
   let _ ← symbolOf s sym
+  -- the latest `limit` intervals of [from, to], `to` defaulting to the world's time: one read of a
+  -- bounded range, however long the world has run
+  let hi := to_.getD s.time
+  let lo := max (from_.getD (-1000000000000000)) (hi - hi % (iv : Int) - ((limit - 1 : Nat) : Int) * iv)
   let rows ← c.withDb fun db => Db.queryP db
     "SELECT time, price, quantity FROM executions WHERE world_id = ? AND symbol = ? AND time >= ? AND time <= ? ORDER BY seq"
-    #[.text id, .text sym, .int (from_.getD (-1000000000000000)), .int (to_.getD 1000000000000000)]
-  let execs : Array Execution := rows.map fun r => { time := r[0]!.int!, price := r[1]!.nat!, qty := r[2]!.nat! }
-  let cs := MarketData.candles execs iv
-  let cs := cs.extract (cs.size - min cs.size limit) cs.size
-  -- VWAP per candle
-  let items := cs.map fun cd =>
-    let inside := execs.filter fun e => cd.start ≤ e.time && e.time < cd.start + (iv : Int)
-    let vol := inside.foldl (fun acc e => acc + e.qty) 0
-    let notional := inside.foldl (fun acc e => acc + e.price * e.qty) 0
+    #[.text id, .text sym, .int lo, .int hi]
+  -- one pass: the candle of each execution's interval, with its notional for the VWAP
+  let mut cs : Array (MarketData.Candle × Nat) := #[]
+  for r in rows do
+    let e : Execution := { time := r[0]!.int!, price := r[1]!.nat!, qty := r[2]!.nat! }
+    let start := e.time - e.time % (iv : Int)
+    match cs.back? with
+    | some (cd, n) =>
+      if cd.start == start then
+        cs := cs.pop.push ({ cd with high := max cd.high e.price, low := min cd.low e.price, close := e.price,
+                                     volume := cd.volume + e.qty }, n + e.price * e.qty)
+        continue
+    | none => pure ()
+    cs := cs.push ({ start, open_ := e.price, high := e.price, low := e.price, close := e.price, volume := e.qty },
+                   e.price * e.qty)
+  let shown := cs.extract (cs.size - min cs.size limit) cs.size
+  let items := shown.map fun (cd, notional) =>
     Json.mkObj [("start", jTime cd.start), ("open", jNat cd.open_), ("high", jNat cd.high), ("low", jNat cd.low),
-      ("close", jNat cd.close), ("volume", jNat cd.volume), ("vwap", jNat (max 1 (if vol == 0 then cd.close else notional / vol)))]
+      ("close", jNat cd.close), ("volume", jNat cd.volume),
+      ("vwap", jNat (max 1 (if cd.volume == 0 then cd.close else notional / cd.volume)))]
   return withSeq s (ok (Json.mkObj [("items", Json.arr items)]))
 
 def auctionSummary (detail : Json) : Json :=

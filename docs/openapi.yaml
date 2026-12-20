@@ -893,7 +893,9 @@ paths:
           schema: { type: integer, minimum: 1, maximum: 1000, default: 500 }
       responses:
         "200":
-          description: Oldest first; intervals without executions are omitted.
+          description: >-
+            The latest `limit` intervals of [`from`, `to`] (`to` defaults to the world's current
+            time), oldest first; intervals without executions are omitted.
           headers:
             Request-Id: { $ref: "#/components/headers/RequestId" }
             RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }

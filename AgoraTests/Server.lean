@@ -42,6 +42,9 @@ def tableDump (c : SQLite) (world : String) : IO String := do
                    ("valuations", "seq")] do
     let rows ← Db.queryP c s!"SELECT * FROM {t} WHERE world_id = ? ORDER BY {key}" #[.text world]
     out := out ++ s!"{t}:{repr rows}\n"
+  -- stream messages, without the wall time they were written at
+  let rows ← Db.queryP c "SELECT seq, k, holder, type, data FROM stream WHERE world_id = ? ORDER BY seq, k" #[.text world]
+  out := out ++ s!"stream:{repr rows}\n"
   return out
 
 def restartTest : IO Unit := do
@@ -101,6 +104,52 @@ def restartTest : IO Unit := do
   let _ ← db.tx fun conn => Store.rebuildReadModels conn w now
   expectEq (← db.run (tableDump · w.id)) dump "read models after a rebuild"
 
+/-- Stop the scheduler of an actor and wait until its loop has seen it (it sleeps at most 1 s). -/
+def stopScheduler (a : WorldActor) : IO Unit := do
+  a.stop.set true
+  IO.sleep 1500
+
+/-- A world with a running clock (§5.10): its scheduler processes the deadlines; stopped and
+reloaded in the middle, it resumes from the same state, and its scheduler goes on from there. -/
+def schedulerRestartTest (mode : ClockMode) : IO Unit := do
+  let path ← tmpDb s!"restart-{enumStr mode}.sqlite"
+  let db ← Db.openMigrated path
+  let now ← wallNow
+  -- scaled: an hour of world time per wall second, the world opening an hour after it is created;
+  -- wall: the world opened two hours ago, so the scheduler first catches up on what it missed
+  let (cfg, createdAt) : WorldConfig × Time := match mode with
+    | .scaled => ({ callConfig 7 with kind := .sandbox, clock := { mode := .scaled, scale := 3600 }, sandbox := some {} },
+                  (callConfig 7).startsAt - hour)
+    | _ =>
+      let start : Time := (now : Int) - 2 * hour
+      ({ callConfig 7 with startsAt := start, joinUntil := start + 30 * day, endsAt := start + 56 * day,
+                           clock := { mode := .wall } }, start - hour)
+  let w : WorldRow := { id := s!"restart-{enumStr mode}", name := "Restart", description := "", kind := cfg.kind,
+                        ownerId := none, config := cfg, createdAt, createdWall := now }
+  db.run (Store.insertWorld · w)
+  let a ← loadActor db w
+  let s0 ← a.state.get
+  startScheduler a db 7
+  IO.sleep 2500
+  stopScheduler a
+  let before ← a.state.get
+  expect (before.seq > s0.seq && before.time ≥ cfg.startsAt) s!"the scheduler did not run the world (seq {before.seq})"
+  -- restart: the state is reproduced, and the new scheduler goes on from it
+  let b ← loadActor db w
+  expectEq (← b.state.get).encode before.encode "state after restart"
+  startScheduler b db 7
+  IO.sleep 2500
+  stopScheduler b
+  let after ← b.state.get
+  match mode with
+  | .scaled => expect (after.seq > before.seq && after.time > before.time) s!"no progress after restart (seq {after.seq})"
+  | _ => expect (after.time ≥ before.time) "the world went back in time"
+  let c ← loadActor db w
+  expectEq (← c.state.get).encode after.encode "state after the second restart"
+  match ← db.run (Store.verify · w) with
+  | .ok _ => pure ()
+  | .error e => throw (IO.userError s!"verify-world: {e}")
+
 def tests : List Test := [
   test "API timestamps: RFC 3339 with milliseconds, both ways" do
     expectEq (fmtTime 0) "1970-01-01T00:00:00.000Z" "epoch"
@@ -140,7 +189,9 @@ def tests : List Test := [
       match ← Toml.parse bad with
       | .ok j => expect (Config.ofJson j).toOption.isNone s!"accepted a bad {what}"
       | .error _ => pure (),
-  test "§5.9 a world restarted in the middle resumes identically" restartTest
+  test "§5.9 a world restarted in the middle resumes identically" restartTest,
+  test "§5.10 a scaled-clock world resumes its scheduler after a restart" (schedulerRestartTest .scaled),
+  test "§5.10 a wall-clock world catches up and resumes its scheduler after a restart" (schedulerRestartTest .wall)
 ]
 
 end AgoraTests.ServerTests
