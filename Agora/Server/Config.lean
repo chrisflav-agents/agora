@@ -12,7 +12,8 @@ the provider's TLS; without it the server uses `SSL_CERT_FILE` or the usual syst
 issuer must be an `https://` URL; `http://` is accepted only on the loopback interface (a provider
 on the same host, and tests).
 
-`server.uiDir` may name a directory that does not exist yet; the server then serves the API only.
+`server.uiDir` may name a directory that does not exist yet (or lack `index.html`); the server then
+serves the API only (`Agora.Server.Ui`).
 -/
 
 open Lean

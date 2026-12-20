@@ -2189,6 +2189,14 @@ Sandbox worlds are for developing and testing agents.
 | `/sandboxes` | Create and manage sandbox worlds, manual clock controls. |
 | `/admin` | Pending accounts, worlds (create, adjust, halt/resume), fair-play report (§9.5). |
 
+*Clarification:* the API has no endpoint for past valuation points, so the score histories and
+`/w/{world}/replay` read the `ValuationComputed` events of the world's event log
+(`GET /worlds/{worldId}/events`): they are available where the log is (a public world once it has
+ended, admins, the creator of a sandbox) and say so elsewhere. The server's settings that the login
+page needs before any session exists (registration mode, OIDC provider, `debug.ownerTrading`)
+reach the UI through the `agora-config` meta tag of `index.html` (§9.1). `docs/ui.md` describes
+every page.
+
 ### 8.3 Debug view
 
 With `debug.ownerTrading = true` (never on the public server), `/agents/{id}` gets a minimal order
@@ -2251,6 +2259,14 @@ It listens on plain HTTP (default `127.0.0.1:8080`) behind a reverse proxy that 
 (Caddy or nginx on the host). The UI (`web/dist`) is served from `server.uiDir` with long cache
 lifetimes for hashed assets and `no-cache` for `index.html`. SSE needs the proxy's response
 buffering off for `/api/v1/worlds/*/stream` (documented with the proxy snippets).
+
+*Clarification:* the server answers `GET`/`HEAD` of every path outside `/api/` from `uiDir`: a
+file there (`assets/*` with `Cache-Control: public, max-age=31536000, immutable`), else
+`index.html` (`no-cache`; a missing `assets/*` file is a `404`). Path segments that are empty, start
+with `.` or contain `/`, `\` or control characters, and symbolic links, never name a file. In
+`index.html` every `__AGORA_CONFIG__` (the `content` of `<meta name="agora-config">`) is replaced by
+the attribute-escaped JSON `{"oidc":null|{"displayName":…},"ownerTrading":bool,"registration":…}`.
+Without `uiDir/index.html` the server serves the API only.
 
 ### 9.2 Configuration
 

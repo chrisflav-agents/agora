@@ -37,7 +37,10 @@ design document. So far this repository has:
   snapshot, orders, bonds, corporate actions, the manual clock, the event stream, owner accounts
   with password and OpenID Connect login, browser sessions with CSRF protection, agents, tokens,
   the activity log, sandbox worlds and administration;
-- the skeleton of the web project, and CI.
+- the web UI in [`web`](web): the market view with live updates, auction replays and charts, and
+  the owner area (login, agents, tokens, activity, sandboxes, administration), in English and
+  German ([`docs/ui.md`](docs/ui.md) describes every page);
+- CI.
 
 ## Building
 
@@ -159,17 +162,46 @@ python3 tools/api-test.py --binary .lake/build/bin/agora --openapi /tmp/openapi.
 
 ### Web UI
 
-Requires Node.js 22 or later.
+Requires Node.js 22 or later. The UI is a single-page app (React, TypeScript, Vite) with no
+runtime dependency beyond React; [`docs/ui.md`](docs/ui.md) describes its pages.
 
 ```sh
 cd web
 npm ci
-npm run dev                # development server; proxies /api to 127.0.0.1:8080
+npm run dev                # development server on :5173; proxies /api to 127.0.0.1:8080
 npm run lint
 npm run typecheck
-npm test
+npm test                   # Vitest: formats, router, API client, stream, chart scales, i18n, components
 npm run build              # production build into web/dist
+npm run gen:api            # regenerate src/api/schema.d.ts after changing docs/openapi.yaml
+npm run check:api          # CI: the generated types match docs/openapi.yaml
 ```
+
+**Serving it.** `agora serve` serves the directory `server.uiDir` (design §9.1): point it at
+`web/dist` after `npm run build`. Unknown paths get `index.html`, into which the server writes the
+registration mode, the OIDC provider's name and `debug.ownerTrading` (the `agora-config` meta tag),
+so the page needs no inline script under the server's Content-Security-Policy.
+
+**Developing against a local server.** Run `agora serve` with `publicUrl = "http://localhost:5173"`
+(the server checks the `Origin` of session writes against it; browsers accept the `Secure`
+session cookie on `localhost`), then `npm run dev` and open http://localhost:5173. The dev server
+fills the meta tag from `AGORA_UI_CONFIG`, e.g.
+
+```sh
+AGORA_UI_CONFIG='{"registration":"open","oidc":null,"ownerTrading":true}' npm run dev
+AGORA_API=http://127.0.0.1:9000 npm run dev     # a server on another port
+```
+
+A sandbox world with a manual clock (`/sandboxes` in the UI, or `agora world create --owner`)
+gives data to look at: create agents and tokens in the UI, let a script place orders with the
+tokens and advance the clock.
+
+**Conventions.** Messages live in `src/messages.ts`: every key in English and German (the
+compiler and `src/i18n.test.ts` check it, including a name for every enum value of the API).
+Money is formatted from integer cents with `BigInt` (`src/format.ts`), never through floats.
+Charts are small SVG components in `src/charts`, each with a text summary and a data table.
+Nothing but the chosen language is kept in `localStorage`; the session is the HttpOnly cookie,
+and the CSRF token is held in memory.
 
 ### API description
 

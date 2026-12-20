@@ -16,7 +16,9 @@ with a key generated here).
 import argparse
 import base64
 import hashlib
+import http.client
 import http.server
+import html
 import json
 import random
 import threading
@@ -257,6 +259,70 @@ def stop(proc):
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
+
+
+def raw_get(base, path, method="GET"):
+    """A request with the path sent exactly as given (no normalisation): status, headers, body."""
+    u = urllib.parse.urlsplit(base)
+    conn = http.client.HTTPConnection(u.hostname, u.port, timeout=30)
+    try:
+        conn.request(method, path)
+        r = conn.getresponse()
+        return r.status, r.headers, r.read()
+    finally:
+        conn.close()
+
+
+UI_INDEX = '<!doctype html><html><head><meta name="agora-config" content="__AGORA_CONFIG__" />' \
+    '<script type="module" src="/assets/app-abc123.js"></script></head><body></body></html>'
+UI_CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+          "font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+
+
+def check_ui(base):
+    """The built UI (§8.1, §9.1, §6.11): files, SPA fallback, client configuration, path safety."""
+    config = {"oidc": {"displayName": "pyle"}, "ownerTrading": False, "registration": "approval"}
+    index = UI_INDEX.replace("__AGORA_CONFIG__", html.escape(json.dumps(config, separators=(",", ":")), quote=True)
+                             .replace("&#x27;", "&#39;"))
+    for path in ["/", "/index.html", "/w/some-world/c/ABC", "/login?error=x"]:
+        st, h, body = raw_get(base, path)
+        assert st == 200, (path, st, body[:200])
+        assert h.get("Content-Type") == "text/html; charset=utf-8", (path, h.get("Content-Type"))
+        assert body.decode() == index, (path, body[:300])
+        assert h.get("Cache-Control") == "no-cache", (path, h.get("Cache-Control"))
+        assert h.get("Content-Security-Policy") == UI_CSP, (path, h.get("Content-Security-Policy"))
+        for k, v in [("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "same-origin"),
+                     ("X-Frame-Options", "DENY")]:
+            assert h.get(k) == v, (path, k, h.get(k))
+    st, h, body = raw_get(base, "/assets/app-abc123.js")
+    assert st == 200 and body == b"console.log('agora')\n", (st, body)
+    assert h.get("Content-Type") == "text/javascript; charset=utf-8", h.get("Content-Type")
+    assert h.get("Cache-Control") == "public, max-age=31536000, immutable", h.get("Cache-Control")
+    assert h.get("Content-Security-Policy") == UI_CSP
+    # HEAD: the same headers, no body
+    st, h, body = raw_get(base, "/assets/app-abc123.js", "HEAD")
+    assert st == 200 and body == b"" and h.get("Cache-Control") == "public, max-age=31536000, immutable", (st, body)
+    assert h.get("Content-Length") == str(len("console.log('agora')\n")), h.get("Content-Length")
+    # a missing hashed asset is a 404, not HTML
+    st, h, _ = raw_get(base, "/assets/app-old.js")
+    assert st == 404 and h.get("Content-Type") == "application/problem+json", st
+    # nothing outside uiDir, however the path is spelled
+    for path in ["/%2e%2e/%2e%2e/etc/passwd", "/../../etc/passwd", "/assets/..%2f..%2fagora.toml",
+                 "/..%2fagora.toml", "/%2e%2e%2fagora.toml", "/.%2e/agora.toml", "/assets/%2e%2e/%2e%2e/agora.toml",
+                 "/ui/..%5c..%5cagora.toml", "/oidc-secret", "/%2e%2e/oidc-secret", "/index.html%00.js"]:
+        st, h, body = raw_get(base, path)
+        assert st in (200, 400, 404), (path, st)
+        assert b"[server]" not in body and b"client-secret-for-tests" not in body and b"root:" not in body, (path, body[:200])
+        if st == 200:
+            assert body.decode() == index, (path, body[:200])
+    # other methods on UI paths, and unknown API paths: 404 problems
+    for method, path in [("POST", "/"), ("DELETE", "/index.html"), ("GET", "/api/v2/x"), ("GET", "/api"),
+                         ("GET", "/api/v1/nope"), ("HEAD", "/api/v2/x")]:
+        st, h, body = raw_get(base, path, method)
+        assert st == 404, (method, path, st)
+        assert h.get("Content-Type") == "application/problem+json", (method, path, h.get("Content-Type"))
+        if method != "HEAD":
+            assert json.loads(body)["code"] == "not_found", (method, path, body)
 
 
 def sse(base, path, token=None, last_event_id=None, seconds=2.0):
@@ -664,12 +730,20 @@ listen = ""
             "seed": "00000000000000000000000000000000000000000000000000000000000000aa"}}, f)
     wid = cli(binary, config, "world", "create", "--file", world_file, "--owner", "alice")
     assert wid.startswith("sbx-"), wid
+    # a built UI (§9.1)
+    os.makedirs(os.path.join(tmp, "ui", "assets"))
+    with open(os.path.join(tmp, "ui", "index.html"), "w") as f:
+        f.write(UI_INDEX)
+    with open(os.path.join(tmp, "ui", "assets", "app-abc123.js"), "w") as f:
+        f.write("console.log('agora')\n")
 
     proc = start(binary, config, base)
     api = Api(base, spec)
     W = f"/api/v1/worlds/{wid}"
     me = f"{W}/agents/me"
     try:
+        check_ui(base)
+
         # system, identity, visibility (§6.2.4)
         api.call("GET", "/api/v1/health", expect=200)
         _, _, body = api.call("GET", "/api/v1/me", token=tok, expect=200)
@@ -789,7 +863,12 @@ listen = ""
         _, _, rb = api.call("POST", f"{me}/bonds/{bond['id']}/redeem", token=tok, expect=200)
         assert rb["status"] == "redeemedEarly", rb
         api.call("POST", f"{me}/bonds/{bond['id']}/redeem", token=tok, expect=404 if False else None)
-        api.call("GET", f"{me}/bonds?status=redeemedEarly", token=tok, expect=200)
+        _, _, lb = api.call("GET", f"{me}/bonds?status=redeemedEarly", token=tok, expect=200)
+        assert [b["id"] for b in lb["items"]] == [bond["id"]], lb
+        _, _, lb = api.call("GET", f"{me}/bonds", token=tok, expect=200)
+        assert all(b["status"] == "active" for b in lb["items"]), "bonds lists active bonds by default"
+        _, _, lb = api.call("GET", f"{me}/bonds?status=all", token=tok, expect=200)
+        assert bond["id"] in [b["id"] for b in lb["items"]], lb
 
         # corporate actions (§3.6)
         api.call("POST", f"{me}/company/issues", {"quantity": 1000}, token=tok2, expect=201)

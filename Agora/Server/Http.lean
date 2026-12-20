@@ -1,5 +1,6 @@
 import Std.Http
 import Agora.Server.Api.Owner
+import Agora.Server.Ui
 
 /-!
 # HTTP (docs/design.md §6, §9.1, §9.3)
@@ -9,6 +10,11 @@ checks, rate limits, problem details, security and CORS headers, the activity lo
 requests, metrics),
 the event stream (§6.9) and the wiring into `Std.Http`'s HTTP/1.1 server: the HTTP server that ships
 with the Lean toolchain, so the binary needs no other dependency (§6).
+
+Paths under `/api/v1` are the API; other paths under `/api/` are `404` problems. Every other path
+belongs to the built UI (§8.1, §9.1), served from `server.uiDir` by `Agora.Server.Ui` for `GET` and
+`HEAD` (static files, `index.html` with the client configuration as the fallback of the app's
+routes); other methods there, or a server without a UI, get a `404` problem.
 -/
 
 open Std.Http Std.Http.Server Std.Async Std.Net Lean
@@ -547,11 +553,21 @@ instance : Handler AppHandler where
           respond o
         else respond (← (handle app r : IO Out))
     | _ =>
-      -- the built UI (§9.1) is served by the reverse proxy or a later version; only the API here
       let nf : Out := {
         status := 404, contentType := "application/problem+json"
         body := problem app { status := 404, code := "not_found", detail := "Not found." } "req_0" }
-      respond nf
+      let isApi := match segs with
+        | "api" :: _ => true
+        | _ => false
+      -- the built UI (§9.1): `GET` and `HEAD` only, by the decoded segments as sent (an empty one
+      -- names no file); `Std.Http` sends no body for `HEAD`, with the length `GET` would have
+      if isApi || !(req.line.method == .get || req.line.method == .head) then return ← respond nf
+      match ← (Ui.serve app.config req.line.uri.path.toDecodedSegments.toList : IO _) with
+      | none => respond nf
+      | some u =>
+        let b := (Response.withStatus .ok).header! "Content-Type" u.contentType
+        let b := u.headers.foldl (fun b (k, v) => b.header! k v) b
+        return b.body (← Body.fromBytes u.body)
   onFailure _ err := do
     IO.eprintln s!"connection error: {err}"
 

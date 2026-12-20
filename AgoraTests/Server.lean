@@ -2,12 +2,12 @@ import AgoraTests.Harness
 import Agora.Server
 
 /-!
-# Server tests (docs/design.md §5.9, §5.10, §9.2)
+# Server tests (docs/design.md §5.9, §5.10, §9.1, §9.2)
 
 Timestamps and identifiers of the API, the configuration file, and the persistence of worlds: a
 world played through its actor survives a restart in the middle identically (latest snapshot plus
 later events), keeps going after it, passes `verify-world`, and rebuilding its read models from the
-event log reproduces them.
+event log reproduces them. The built UI (§9.1) is served from `uiDir` without reading outside it.
 -/
 
 namespace AgoraTests.ServerTests
@@ -196,6 +196,34 @@ def sessionStreamCheckTest : IO Unit := do
     Auth.endSession c s.idHash
     expect (!(← Auth.sessionStillValid c s.idHash none now)) "logged out"
 
+/-- The built UI (§9.1): static files, the SPA fallback and the client configuration in
+`index.html`, and nothing outside `uiDir`. -/
+def uiServeTest : IO Unit := do
+  let dir : System.FilePath := ".lake/test-tmp/ui-test"
+  if ← dir.pathExists then IO.FS.removeDirAll dir
+  let ui := dir / "ui"
+  IO.FS.createDirAll (ui / "assets")
+  IO.FS.writeFile (ui / "index.html") "<meta name=\"agora-config\" content=\"__AGORA_CONFIG__\" />"
+  IO.FS.writeFile (ui / "assets" / "app-1.js") "console.log(1)"
+  IO.FS.writeFile (dir / "secret.txt") "secret"
+  let _ ← IO.Process.run { cmd := "ln", args := #["-s", "../secret.txt", (ui / "link.txt").toString] }
+  let c : Config := { uiDir := ui.toString, registration := "open" }
+  let body (r : Option Ui.Reply) : String := (r.map fun r => String.fromUTF8! r.body).getD "<404>"
+  let idx := "<meta name=\"agora-config\" content=\"{&quot;oidc&quot;:null,&quot;ownerTrading&quot;:false,&quot;registration&quot;:&quot;open&quot;}\" />"
+  expectEq (body (← Ui.serve c [])) idx "root"
+  expectEq (body (← Ui.serve c ["w", "x", "c", "ABC"])) idx "route"
+  expectEq (body (← Ui.serve c ["index.html"])) idx "index.html by name"
+  let some js ← Ui.serve c ["assets", "app-1.js"] | throw (IO.userError "asset")
+  expectEq (String.fromUTF8! js.body) "console.log(1)" "asset body"
+  expectEq js.contentType "text/javascript; charset=utf-8" "asset type"
+  expect (js.headers.contains ("Cache-Control", "public, max-age=31536000, immutable")) "asset cache"
+  expectEq (body (← Ui.serve c ["assets", "missing.js"])) "<404>" "missing asset"
+  expectEq (body (← Ui.serve c ["assets", "../../secret.txt"])) "<404>" "encoded slash"
+  expectEq (body (← Ui.serve c ["..", "secret.txt"])) idx "dot-dot"
+  expectEq (body (← Ui.serve c ["link.txt"])) idx "symbolic link"
+  expectEq (body (← Ui.serve c ["assets"])) "<404>" "directory"
+  expectEq (body (← Ui.serve { c with uiDir := (dir / "none").toString } [])) "<404>" "no UI"
+
 /-- Requests that may hash take a thread slot first: at most `threadsMax`, and none while the gate
 is full. -/
 def hashThreadsTest : IO Unit := do
@@ -215,6 +243,24 @@ def tests : List Test := [
   test "password hashing: the threads of hashing requests are bounded" hashThreadsTest,
   test "owner accounts: only create-admin accounts become admins" adminPromotionTest,
   test "owner sessions: what an open stream re-checks" sessionStreamCheckTest,
+  test "§9.1 the built UI: files, fallback, client configuration" uiServeTest,
+  test "§9.1 the built UI: path segments, content types, escaping" do
+    for s in ["index.html", "app-abc123.js", "a b", "ä"] do
+      expect (Ui.safeSegment s) s!"safe {s}"
+    for s in ["", ".", "..", ".env", "a/b", "a\\b", "a\x00b", "a\nb", "a\x7fb"] do
+      expect (!Ui.safeSegment s) s!"unsafe {s.quote}"
+    expectEq (Ui.contentType "index.html") "text/html; charset=utf-8" "html"
+    expectEq (Ui.contentType "x.MJS") "text/javascript; charset=utf-8" "mjs"
+    expectEq (Ui.contentType "x.js.map") "application/json" "map"
+    expectEq (Ui.contentType "site.webmanifest") "application/manifest+json" "webmanifest"
+    expectEq (Ui.contentType "LICENSE") "application/octet-stream" "none"
+    expectEq (Ui.escapeAttr "<a href=\"x\">'&'</a>") "&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt;" "escape"
+    let c : Config := { oidc := some { issuer := "https://i", clientId := "c", clientSecretFile := "f",
+                                       displayName := "pyle \"&\"" }, ownerTrading := true }
+    expectEq (Ui.clientConfig c).compress
+      "{\"oidc\":{\"displayName\":\"pyle \\\"&\\\"\"},\"ownerTrading\":true,\"registration\":\"approval\"}" "config"
+    expectEq (Ui.injectConfig c "a __AGORA_CONFIG__ b __AGORA_CONFIG__")
+      ("a " ++ Ui.escapeAttr (Ui.clientConfig c).compress ++ " b " ++ Ui.escapeAttr (Ui.clientConfig c).compress) "every occurrence",
   test "API timestamps: RFC 3339 with milliseconds, both ways" do
     expectEq (fmtTime 0) "1970-01-01T00:00:00.000Z" "epoch"
     expectEq (fmtTime t0) "2027-01-04T00:00:00.000Z" "t0"
