@@ -7,8 +7,11 @@ import Agora.Server.Toml
 The TOML file of §9.2, decoded with strict validation: unknown sections and keys are errors, every
 value is checked for its type and range, and a missing key takes the default shown in §9.2.
 
-*Clarification:* the `[auth]` and `[auth.oidc]` sections are accepted and validated already, but
-only the owner-facing part of the API (browser sessions, password and OIDC login) uses them.
+*Clarification:* `auth.oidc.caFile` (optional) names the PEM file of the certificates trusted for
+the provider's TLS; without it the server uses `SSL_CERT_FILE` or the usual system locations. The
+issuer must be an `https://` URL; `http://` is accepted only on the loopback interface (a provider
+on the same host, and tests).
+
 `server.uiDir` may name a directory that does not exist yet; the server then serves the API only.
 -/
 
@@ -40,6 +43,8 @@ structure OidcConfig where
   clientId : String
   clientSecretFile : String
   displayName : String := "pyle"
+  /-- Trusted certificates (PEM) for the provider's TLS; empty: `SSL_CERT_FILE` or the system's. -/
+  caFile : String := ""
   deriving Repr, Inhabited
 
 structure Config where
@@ -121,6 +126,11 @@ def parseListen (s : String) : Option (String × UInt16) := do
   guard (octets.length == 4 && octets.all fun o => (o.toNat?.map fun n => decide (n < 256)).getD false)
   return (host, port.toUInt16)
 
+/-- Whether a URL is `http://` on the loopback interface (`127.0.0.1`, `localhost`, `[::1]`). -/
+def isLoopbackUrl (u : String) : Bool :=
+  ["http://127.0.0.1:", "http://127.0.0.1/", "http://localhost:", "http://localhost/", "http://[::1]:", "http://[::1]/"].any
+    (u.startsWith ·) || u == "http://127.0.0.1" || u == "http://localhost"
+
 /-- Decode and validate the configuration document. -/
 def ofJson (j : Json) : Except String Config := do
   let root ← Table.of "" j
@@ -156,13 +166,16 @@ def ofJson (j : Json) : Except String Config := do
     | none => pure none
     | some _ => do
       let o ← auth.sub "oidc"
-      o.check ["issuer", "clientId", "clientSecretFile", "displayName"]
+      o.check ["issuer", "clientId", "clientSecretFile", "displayName", "caFile"]
       let issuer ← o.str "issuer" ""
       let clientId ← o.str "clientId" ""
       let clientSecretFile ← o.str "clientSecretFile" ""
       if issuer.isEmpty || clientId.isEmpty || clientSecretFile.isEmpty then
         throw "'auth.oidc' needs issuer, clientId and clientSecretFile"
-      pure (some { issuer, clientId, clientSecretFile, displayName := ← o.str "displayName" "pyle" })
+      unless issuer.startsWith "https://" || isLoopbackUrl issuer do
+        throw "'auth.oidc.issuer' must be an https:// URL (http:// only on the loopback interface)"
+      pure (some { issuer, clientId, clientSecretFile, displayName := ← o.str "displayName" "pyle",
+                   caFile := ← o.str "caFile" "" })
   let metricsListen ← metrics.str "listen" d.metricsListen
   if !metricsListen.isEmpty && (parseListen metricsListen).isNone then
     throw s!"'metrics.listen' must be empty or <IPv4 address>:<port>, got '{metricsListen}'"

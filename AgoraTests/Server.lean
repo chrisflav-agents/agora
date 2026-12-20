@@ -150,7 +150,47 @@ def schedulerRestartTest (mode : ClockMode) : IO Unit := do
   | .ok _ => pure ()
   | .error e => throw (IO.userError s!"verify-world: {e}")
 
+def adminPromotionTest : IO Unit := do
+  let db ← Db.openMigrated (← tmpDb "admins.sqlite")
+  let now ← wallNow
+  db.run fun c => do
+    -- a stranger registered "boss" before it was named in auth.admins; "root" was made with
+    -- create-admin (and demoted since)
+    let stranger ← Auth.insertAccount c "boss" "Boss" none "user" "pending" none now "api"
+    let root ← Identity.addOwner c "root" "root" "admin" now (origin := "create-admin")
+    Db.execP c "UPDATE accounts SET role = 'user' WHERE id = ?" #[.text root]
+    let admins := #["boss", "root", "nobody"]
+    expectEq (← Auth.strangerAdmins c admins) #["boss"] "configured admin handles held by others"
+    Auth.promoteConfiguredAdmin c admins stranger "boss"
+    Auth.promoteConfiguredAdmin c admins root "root"
+    let roleOf (id : String) : IO String := do
+      return ((← Auth.accountRow? c id).map (fun r => r[4]!.str! ++ "/" ++ r[5]!.str!)).getD "-"
+    expectEq (← roleOf stranger) "user/pending" "a stranger with an admin handle is not promoted"
+    expectEq (← roleOf root) "admin/active" "a create-admin account is"
+
+def sessionStreamCheckTest : IO Unit := do
+  let db ← Db.openMigrated (← tmpDb "sessions.sqlite")
+  let now ← wallNow
+  db.run fun c => do
+    let o ← Identity.addOwner c "carol" "Carol" "user" now
+    let _ ← Identity.addOwner c "dave" "Dave" "user" now
+    let a ← Identity.addAgent c "carol" "carol-bot" "C" "" "" 10 now
+    let raw ← Auth.createSession c o 30 now
+    let some s ← Auth.lookup c raw 30 now | throw (IO.userError "session")
+    expect (← Auth.sessionStillValid c s.idHash (some a) now) "valid"
+    expect (!(← Auth.sessionStillValid c s.idHash (some a) (now + 31 * Auth.dayMs))) "expired"
+    Db.execP c "UPDATE agents SET owner_id = (SELECT id FROM accounts WHERE handle = 'dave') WHERE id = ?" #[.text a]
+    expect (!(← Auth.sessionStillValid c s.idHash (some a) now)) "another owner's agent"
+    expect (← Auth.sessionStillValid c s.idHash none now) "without an agent"
+    Db.execP c "UPDATE accounts SET status = 'disabled' WHERE id = ?" #[.text o]
+    expect (!(← Auth.sessionStillValid c s.idHash none now)) "disabled account"
+    Db.execP c "UPDATE accounts SET status = 'active' WHERE id = ?" #[.text o]
+    Auth.endSession c s.idHash
+    expect (!(← Auth.sessionStillValid c s.idHash none now)) "logged out"
+
 def tests : List Test := [
+  test "owner accounts: only create-admin accounts become admins" adminPromotionTest,
+  test "owner sessions: what an open stream re-checks" sessionStreamCheckTest,
   test "API timestamps: RFC 3339 with milliseconds, both ways" do
     expectEq (fmtTime 0) "1970-01-01T00:00:00.000Z" "epoch"
     expectEq (fmtTime t0) "2027-01-04T00:00:00.000Z" "t0"

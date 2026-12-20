@@ -5,6 +5,7 @@ import AgoraTests.Property
 import AgoraTests.Economy
 import AgoraTests.Perf
 import AgoraTests.Server
+import AgoraTests.Auth
 
 /-!
 # Test driver
@@ -17,7 +18,7 @@ open AgoraTests
 
 def allTests : List Test :=
   Basics.tests ++ Rules.tests ++ Market.tests ++ Economy.tests ++ Property.tests ++ Perf.tests ++
-  ServerTests.tests
+  ServerTests.tests ++ AuthTests.tests
 
 def main : IO UInt32 := do
   let mut failures := 0

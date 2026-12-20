@@ -7,9 +7,9 @@ Public market data, the agent-scoped endpoints, the manual clock, the raw event 
 `/health`. Reads come from the latest committed state of the world actor and from the read models;
 commands go through the actor (`WorldActor.submit`).
 
-*Clarification:* the owner-facing endpoints (sessions, accounts, agent and token management, world
-creation and administration) are not served yet; their paths answer `404 not_found`. Requests
-with a session cookie are treated as anonymous until then.
+An owner session may read the agent-scoped resources of its own agents (by id, not `me`);
+changing them answers `403 owner_cannot_trade` unless `debug.ownerTrading` is set (§6.2.4). The
+owner-facing endpoints are in `Api.Owner`.
 -/
 
 namespace Agora.Server.Api
@@ -20,6 +20,8 @@ structure Ctx where
   app : App
   req : Req
   token : Option Identity.TokenInfo
+  /-- The owner session of the request (none when a bearer token authenticates it). -/
+  session : Option Auth.SessionInfo := none
   now : Nat
   requestId : String
   limit : Limit
@@ -35,6 +37,9 @@ def ok (body : Json) (status : Nat := 200) : Out := { status, body }
 def Ctx.mayView (c : Ctx) (w : WorldRow) : Bool :=
   w.kind == .public || (match c.token, w.ownerId with
     | some t, some o => t.ownerId == o
+    | _, _ => false) || (match c.session, w.ownerId with
+    | some s, some o => s.accountId == o || s.isAdmin
+    | some s, none => s.isAdmin
     | _, _ => false)
 
 def Ctx.actor (c : Ctx) (id : WorldId) : H WorldActor := do
@@ -306,11 +311,12 @@ def listEvents (c : Ctx) (id : WorldId) : H Out := do
   let afterSeq ← qNat c.req "afterSeq" 0 1000000000000 0
   let limit ← qNat c.req "limit" 1 5000 1000
   let s ← a.state.get
+  -- a session that sees a sandbox is its creator's or an admin's (`mayView`)
   if a.row.kind == .sandbox then
-    unless (c.token.map (·.has "read")).getD false do
+    unless (c.token.map (·.has "read")).getD c.session.isSome do
       if c.token.isSome then fail 403 "insufficient_scope" "The event log needs a token with scope read."
       else notFound
-  else if s.status != .ended then
+  else if s.status != .ended && !(c.token.isNone && c.session.any (·.isAdmin)) then
     fail 403 "forbidden" "The event log of a public world is published when the world has ended."
   let rows ← c.withDb fun db => Db.queryP db "SELECT payload FROM events WHERE world_id = ? AND seq > ? ORDER BY seq LIMIT ?"
     #[.text id, .int afterSeq, .int limit]
@@ -333,8 +339,19 @@ def Ctx.requireToken (c : Ctx) : H Identity.TokenInfo := do
 def Ctx.requireScope (c : Ctx) (t : Identity.TokenInfo) (scope : String) : H Unit := do
   unless t.has scope do fail 403 "insufficient_scope" s!"The token lacks the scope {scope}."
 
-/-- The agent of an agent-scoped path: `me` or the token's own agent; anything else is 404. -/
+/-- The agent of an agent-scoped path: `me` or the token's own agent; anything else is 404. With
+an owner session: one of the owner's agents, read-only unless `debug.ownerTrading` (§6.2.4); the
+result then has an empty `tokenId`. -/
 def Ctx.agent (c : Ctx) (agentId : String) (scope : String) : H Identity.TokenInfo := do
+  if c.token.isNone then
+    if let some s := c.session then
+      if agentId == "me" then notFound
+      let some r ← c.withDb (Db.query1 · "SELECT handle, active FROM agents WHERE id = ? AND owner_id = ?"
+          #[.text agentId, .text s.accountId]) | notFound
+      if scope != "read" && !c.app.config.ownerTrading then
+        fail 403 "owner_cannot_trade" "An owner session cannot act for its agents; use the agent's token."
+      if scope != "read" && r[1]!.int! != 1 then fail 403 "forbidden" "The agent is deactivated."
+      return { tokenId := "", agentId, agentHandle := r[0]!.str!, ownerId := s.accountId, scopes := ["read", "trade"] }
   let t ← c.requireToken
   unless agentId == "me" || agentId == t.agentId do notFound
   c.requireScope t scope
@@ -372,7 +389,9 @@ def Ctx.idemKey (c : Ctx) (t : Identity.TokenInfo) (path : String) : H (Option I
   | some k =>
     unless 1 ≤ k.length && k.length ≤ 64 && k.all (fun (ch : Char) => ch.isAlphanum || ch == '.' || ch == '-' || ch == '_' || ch == ':') do
       badParam "Idempotency-Key: 1–64 characters of [A-Za-z0-9._:-]." (some "Idempotency-Key")
-    return some { principal := t.agentId, key := k, method := c.req.method, path, bodyHash := bodyHash c.req }
+    -- the agent for token requests, the account for session requests (§6.5)
+    let principal := if t.tokenId.isEmpty then t.ownerId else t.agentId
+    return some { principal, key := k, method := c.req.method, path, bodyHash := bodyHash c.req }
 
 def Ctx.path (c : Ctx) : String := "/api/v1/" ++ "/".intercalate c.req.segs
 
@@ -568,11 +587,23 @@ def liquidateCompany (c : Ctx) (id agentId : String) : H Out := do
 
 /-- `POST /worlds/{worldId}/clock` with an agent token of scope `clock` (§7). -/
 def advanceClock (c : Ctx) (id : String) : H Out := do
-  let t ← c.requireToken
+  let (t, actor) ← match c.token, c.session with
+    | none, some s =>
+      -- the creator's session (§7)
+      let a ← c.actor id
+      unless a.row.kind == .sandbox && a.row.ownerId == some s.accountId do
+        if a.row.kind == .sandbox then fail 403 "forbidden" "Only the creator of a sandbox advances its clock."
+        notFound
+      pure (({ tokenId := "", agentId := "", agentHandle := "", ownerId := s.accountId, scopes := [] } : Identity.TokenInfo),
+            Actor.admin s.accountId)
+    | _, _ =>
+      let t ← c.requireToken
+      let a ← c.actor id
+      -- the clock scope works only on sandboxes created by the agent's owner
+      unless a.row.kind == .sandbox && a.row.ownerId == some t.ownerId do notFound
+      c.requireScope t "clock"
+      pure (t, actorOf t)
   let a ← c.actor id
-  -- the clock scope works only on sandboxes created by the agent's owner
-  unless a.row.kind == .sandbox && a.row.ownerId == some t.ownerId do notFound
-  c.requireScope t "clock"
   let o ← objectWith (← jsonBody c.req) ["advanceSeconds", "to"]
   let adv ← natField o "advanceSeconds" 1 31536000
   let to_ ← strField o "to"
@@ -584,7 +615,7 @@ def advanceClock (c : Ctx) (id : String) : H Out := do
       | none => badRequest "'to' must be an RFC 3339 timestamp." (some "to")
     | _, _ => badRequest "Give exactly one of advanceSeconds and to."
   c.run a (fun s _ => if target < s.time then reject .invalidRequest "'to' lies in the past." (some "to")
-      else .ok { time := s.time, actor := actorOf t, command := .advanceClock target })
+      else .ok { time := s.time, actor, command := .advanceClock target })
     (fun s _ db => do return (200, ← worldJson c a s (some db)))
     (← c.idemKey t c.path)
 
@@ -777,9 +808,10 @@ def health (c : Ctx) : H Out := do
     if s.status == .ended then continue
     let lag ← a.currentLag
     if lag > 5000 then failing := true
-    if a.row.kind == .public then
+    -- sandboxes only in the aggregate, except for admins (§9.3)
+    if a.row.kind == .public || (c.token.isNone && c.session.any (·.isAdmin)) then
       worlds := worlds.push (Json.mkObj [("id", Json.str id), ("seq", jNat s.seq), ("lagMs", jNat lag)])
-    else
+    if a.row.kind == .sandbox then
       open_ := open_ + 1
       maxLag := max maxLag lag
   let body := Json.mkObj [("status", Json.str (if failing then "failing" else "ok")), ("version", Json.str c.app.version),

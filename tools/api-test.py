@@ -1,16 +1,26 @@
 #!/usr/bin/env python3
-"""API integration test of the agent-facing API (docs/design.md §10).
+"""API integration test (docs/design.md §10).
 
 Drives a real `agora serve` with a temporary database over HTTP, using only the Python standard
 library. Every response is validated against docs/openapi.yaml (bundled to JSON first, e.g. with
 `redocly bundle docs/openapi.yaml --ext json -o openapi.json`): status declared, body valid against
-the declared schema, `Request-Id` and `RateLimit-*` headers present.
+the declared schema, `Request-Id` and `RateLimit-*` headers present. Every operation of the
+document is exercised: the agent-facing API with tokens, the owner-facing API with browser sessions
+(CSRF, same-origin CORS, cross-owner isolation) and the OIDC login against a fake provider that
+this script runs (discovery, JWKS, authorization with PKCE, token endpoint, RS256 ID tokens signed
+with a key generated here).
 
     tools/api-test.py --binary .lake/build/bin/agora --openapi openapi.json
 """
 
 import argparse
+import base64
+import hashlib
+import http.server
 import json
+import random
+import threading
+import urllib.parse
 import os
 import re
 import signal
@@ -129,6 +139,13 @@ class Validator:
 
 # ------------------------------------------------------------------ the API client
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
 class Failure(Exception):
     pass
 
@@ -165,7 +182,7 @@ class Api:
         hs.update(headers or {})
         req = urllib.request.Request(url, data=data, method=method, headers=hs)
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with OPENER.open(req, timeout=30) as r:
                 status, rh, text = r.status, r.headers, r.read().decode()
         except urllib.error.HTTPError as e:
             status, rh, text = e.code, e.headers, e.read().decode()
@@ -326,6 +343,250 @@ class Stream:
         self.r.close()
 
 
+# ------------------------------------------------------------------ a fake OpenID Connect provider
+
+def b64url(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+def is_probable_prime(n, rounds=24):
+    if n < 4:
+        return n in (2, 3)
+    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
+        if n % p == 0:
+            return n == p
+    d, r = n - 1, 0
+    while d % 2 == 0:
+        d //= 2
+        r += 1
+    for _ in range(rounds):
+        x = pow(random.randrange(2, n - 2), d, n)
+        if x in (1, n - 1):
+            continue
+        for _ in range(r - 1):
+            x = pow(x, 2, n)
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def rsa_keypair(bits=2048):
+    """An RSA key (e = 65537) generated with the standard library only (test use)."""
+    e = 65537
+    while True:
+        ps = []
+        while len(ps) < 2:
+            c = random.getrandbits(bits // 2) | (1 << (bits // 2 - 1)) | (1 << (bits // 2 - 2)) | 1
+            if is_probable_prime(c) and (c - 1) % e != 0:
+                ps.append(c)
+        p, q = ps
+        n = p * q
+        if n.bit_length() == bits and p != q:
+            return n, e, pow(e, -1, (p - 1) * (q - 1))
+
+
+def rs256(n, d, msg):
+    """RSASSA-PKCS1-v1_5 with SHA-256 (RFC 8017 §8.2)."""
+    k = (n.bit_length() + 7) // 8
+    t = bytes.fromhex("3031300d060960864801650304020105000420") + hashlib.sha256(msg).digest()
+    em = b"\x00\x01" + b"\xff" * (k - len(t) - 3) + b"\x00" + t
+    return pow(int.from_bytes(em, "big"), d, n).to_bytes(k, "big")
+
+
+class FakeIdp:
+    """Discovery, JWKS, an authorization endpoint that logs in `self.user` at once, and a token
+    endpoint that checks the client, the code, the redirect URI and the PKCE verifier."""
+
+    def __init__(self, client_id, secret):
+        self.client_id, self.secret = client_id, secret
+        self.n, self.e, self.d = rsa_keypair()
+        self.port = free_port()
+        self.issuer = f"http://127.0.0.1:{self.port}"
+        self.codes = {}
+        self.user = {"sub": "pyle-1", "preferred_username": "Pat.Pyle", "name": "Pat Pyle",
+                     "email": "pat@example.org", "email_verified": True}
+        self.tamper = None
+        self.token_requests = 0
+        idp = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def send_json(self, code, obj):
+                data = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                u = urllib.parse.urlparse(self.path)
+                q = dict(urllib.parse.parse_qsl(u.query))
+                if u.path == "/.well-known/openid-configuration":
+                    self.send_json(200, {"issuer": idp.issuer, "authorization_endpoint": idp.issuer + "/authorize",
+                                         "token_endpoint": idp.issuer + "/token", "jwks_uri": idp.issuer + "/jwks",
+                                         "response_types_supported": ["code"],
+                                         "id_token_signing_alg_values_supported": ["RS256"],
+                                         "token_endpoint_auth_methods_supported": ["client_secret_basic"]})
+                elif u.path == "/jwks":
+                    self.send_json(200, {"keys": [{"kty": "RSA", "kid": "k1", "use": "sig", "alg": "RS256",
+                                                   "n": b64url(idp.n.to_bytes(256, "big")),
+                                                   "e": b64url(idp.e.to_bytes(3, "big"))}]})
+                elif u.path == "/authorize":
+                    assert q["response_type"] == "code" and q["client_id"] == idp.client_id, q
+                    assert q["code_challenge_method"] == "S256" and "openid" in q["scope"].split(), q
+                    code = b64url(os.urandom(16))
+                    idp.codes[code] = dict(q, user=dict(idp.user))
+                    self.send_response(302)
+                    self.send_header("Location", q["redirect_uri"] + "?" + urllib.parse.urlencode(
+                        {"code": code, "state": q["state"]}))
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                else:
+                    self.send_json(404, {})
+
+            def do_POST(self):
+                idp.token_requests += 1
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
+                f = dict(urllib.parse.parse_qsl(body))
+                auth = self.headers.get("Authorization", "")
+                expected = "Basic " + base64.b64encode(f"{idp.client_id}:{idp.secret}".encode()).decode()
+                if auth != expected:
+                    return self.send_json(401, {"error": "invalid_client"})
+                req = idp.codes.pop(f.get("code"), None)
+                if req is None or f.get("grant_type") != "authorization_code" or f.get("redirect_uri") != req["redirect_uri"]:
+                    return self.send_json(400, {"error": "invalid_grant"})
+                if b64url(hashlib.sha256(f.get("code_verifier", "").encode()).digest()) != req["code_challenge"]:
+                    return self.send_json(400, {"error": "invalid_grant", "error_description": "PKCE"})
+                now = int(time.time())
+                claims = dict(req["user"], iss=idp.issuer, aud=idp.client_id, nonce=req["nonce"], iat=now, exp=now + 300)
+                t = idp.tamper
+                if t == "nonce":
+                    claims["nonce"] = "x" + claims["nonce"]
+                elif t == "aud":
+                    claims["aud"] = "someone-else"
+                elif t == "exp":
+                    claims["exp"] = now - 3600
+                elif t == "iss":
+                    claims["iss"] = idp.issuer + "/other"
+                header = {"alg": "RS256", "kid": "k1", "typ": "JWT"}
+                if t == "none":
+                    header["alg"] = "none"
+                signing = b64url(json.dumps(header).encode()) + "." + b64url(json.dumps(claims).encode())
+                sig = rs256(idp.n, idp.d, signing.encode())
+                if t == "sig":
+                    sig = bytes([sig[0] ^ 1]) + sig[1:]
+                self.send_json(200, {"access_token": "at", "token_type": "Bearer", "expires_in": 300,
+                                     "id_token": signing + "." + b64url(sig)})
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+# ------------------------------------------------------------------ a browser with a session
+
+class SessionStream(Stream):
+    """An event stream opened with a browser's session cookie."""
+
+    def __init__(self, browser, path):
+        import threading
+        hs = {"Accept": "text/event-stream",
+              "Cookie": "; ".join(f"{k}={v}" for k, v in browser.cookies.items())}
+        # streams closed just before free their slots once the server notices (within a second)
+        for attempt in range(20):
+            try:
+                self.r = OPENER.open(urllib.request.Request(browser.base + path, headers=hs), timeout=60)
+                break
+            except urllib.error.HTTPError as e:
+                if e.code != 429 or attempt == 19:
+                    raise Failure(f"stream: {e.code}")
+                time.sleep(0.5)
+        if self.r.status != 200:
+            raise Failure(f"stream: {self.r.status}")
+        self.msgs = []
+        self.thread = threading.Thread(target=self.read, daemon=True)
+        self.thread.start()
+
+    def ends(self, what, seconds=8.0):
+        """The server ends the stream (EOF) within `seconds` (it re-checks every 2 s)."""
+        self.thread.join(seconds)
+        if not self.closed():
+            self.close()
+            raise Failure(f"the session stream stayed open after {what}")
+
+
+class Browser:
+    """Cookies, `Origin` and the session's CSRF token, as the web UI sends them (§6.2.2)."""
+
+    def __init__(self, api, base):
+        self.api, self.base, self.cookies, self.csrf = api, base, {}, None
+
+    def absorb(self, headers):
+        for sc in headers.get_all("Set-Cookie") or []:
+            name, value = sc.split(";")[0].split("=", 1)
+            attrs = [a.strip() for a in sc.split(";")[1:]]
+            for a in ("HttpOnly", "Secure", "SameSite=Lax", "Path=/"):
+                if a not in attrs:
+                    raise Failure(f"cookie {name} without {a}: {sc}")
+            if not name.startswith("__Host-"):
+                raise Failure(f"cookie without the __Host- prefix: {sc}")
+            if "Max-Age=0" in attrs:
+                self.cookies.pop(name, None)
+            else:
+                self.cookies[name] = value
+
+    def call(self, method, path, body=None, expect=None, csrf=True, origin=None, headers=None):
+        hs = dict(headers or {})
+        if self.cookies:
+            hs["Cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
+        if method not in ("GET", "HEAD"):
+            hs["Origin"] = origin or self.base
+            if csrf and self.csrf:
+                hs["X-CSRF-Token"] = self.csrf
+        status, h, js = self.api.call(method, path, body, headers=hs, expect=expect)
+        self.absorb(h)
+        return status, h, js
+
+    def login(self, handle, password, expect=200):
+        status, _, js = self.call("POST", "/api/v1/auth/login", {"handle": handle, "password": password}, expect=expect)
+        if status == 200:
+            self.csrf = js["csrfToken"]
+        return js
+
+    def refresh(self):
+        _, _, js = self.call("GET", "/api/v1/session", expect=200)
+        self.csrf = js["csrfToken"]
+        return js
+
+    def oidc(self, return_to="/", expect_error=None, link=False):
+        """The whole OIDC login: the server's redirect, the provider's redirect, the callback."""
+        q = {"returnTo": return_to}
+        if link:
+            q["link"] = "true"
+            q["csrf"] = self.csrf
+        _, h, _ = self.call("GET", "/api/v1/auth/oidc/login?" + urllib.parse.urlencode(q), expect=302)
+        loc = h["Location"]
+        try:
+            OPENER.open(urllib.request.Request(loc), timeout=10)
+            raise Failure("the provider did not redirect")
+        except urllib.error.HTTPError as e:
+            if e.code != 302:
+                raise Failure(f"provider: {e.code}")
+            back = e.headers["Location"]
+        assert back.startswith(self.base + "/api/v1/auth/oidc/callback?"), back
+        _, h, _ = self.call("GET", back[len(self.base):], expect=302)
+        target = h["Location"]
+        if expect_error:
+            assert target == f"{self.base}/login?error={expect_error}", target
+        else:
+            assert target == self.base + return_to, target
+        return target
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", default=".lake/build/bin/agora")
@@ -339,6 +600,9 @@ def main():
     port = free_port()
     base = f"http://127.0.0.1:{port}"
     config = os.path.join(tmp, "agora.toml")
+    idp = FakeIdp("agora", "client-secret-for-tests")
+    with open(os.path.join(tmp, "oidc-secret"), "w") as f:
+        f.write("client-secret-for-tests\n")
     with open(config, "w") as f:
         f.write(f"""[server]
 listen = "127.0.0.1:{port}"
@@ -358,6 +622,17 @@ agentOrderRequestsPerMinute = 6000
 agentOrderBurst = 1000
 ownerRequestsPerMinute = 12000
 ownerBurst = 2000
+loginRequestsPerMinute = 6000
+loginBurst = 1000
+
+[auth]
+registration = "approval"
+admins = ["root"]
+
+[auth.oidc]
+issuer = "{idp.issuer}"
+clientId = "agora"
+clientSecretFile = "{tmp}/oidc-secret"
 
 [metrics]
 listen = ""
@@ -607,6 +882,310 @@ listen = ""
         except urllib.error.HTTPError as e:
             assert e.code == 401, e.code
 
+        # ---------------------------------------------------------- owners (§2.1, §6.2, §6.3.2–§6.3.3)
+        P = "/api/v1"
+        anon = Browser(api, base)
+        # registration (approval mode): pending until an admin approves
+        _, h, acc = anon.call("POST", f"{P}/auth/register", {"handle": "olivia", "displayName": "Olivia",
+                              "email": "olivia@example.org", "password": "olivia-secret-1"}, expect=201)
+        assert acc["status"] == "pending" and h.get("Set-Cookie") is None, acc
+        anon.call("POST", f"{P}/auth/register", {"handle": "olivia", "displayName": "O",
+                  "password": "another-secret-1"}, expect=409)
+        anon.call("POST", f"{P}/auth/register", {"handle": "shorty", "displayName": "S", "password": "short"}, expect=400)
+        anon.call("POST", f"{P}/auth/register", {"handle": "root", "displayName": "R",
+                  "password": "a-long-password"}, expect=403)
+        anon.call("POST", f"{P}/auth/register", {"handle": "eve1", "displayName": "E", "password": "x" * 12,
+                  "extra": 1}, expect=400)
+        anon.call("POST", f"{P}/auth/register", {"handle": "eve2", "displayName": "E", "password": "x" * 12},
+                  origin="https://evil.example", expect=403)
+        anon.login("olivia", "olivia-secret-1", expect=403)
+        anon.login("olivia", "wrong-password", expect=401)
+        anon.login("nobody", "wrong-password", expect=401)
+        anon.call("GET", f"{P}/session", expect=401)
+        anon.call("POST", f"{P}/auth/logout", expect=401)
+        api.call("GET", f"{P}/session", token=tok, expect=401)
+
+        # the admin of the configuration, bootstrapped on the command line
+        cli(binary, config, "create-admin", "root")
+        out = subprocess.run([binary, "owner", "password", "root", "--config", config], input="root-secret-pw\n",
+                             capture_output=True, text=True)
+        assert out.returncode == 0, out.stderr
+        root = Browser(api, base)
+        sess = root.login("root", "root-secret-pw")
+        assert sess["account"]["role"] == "admin" and sess["account"]["loginMethods"] == ["password"], sess
+        _, _, pend = root.call("GET", f"{P}/admin/accounts?status=pending&limit=10", expect=200)
+        oid = next(a["id"] for a in pend["items"] if a["handle"] == "olivia")
+        root.call("GET", f"{P}/admin/accounts?status=bogus", expect=400)
+        root.call("PATCH", f"{P}/admin/accounts/{oid}", {"status": "active"}, csrf=False, expect=403)
+        _, _, a = root.call("PATCH", f"{P}/admin/accounts/{oid}", {"status": "active"}, expect=200)
+        assert a["status"] == "active"
+        root.call("PATCH", f"{P}/admin/accounts/acc_doesnotexist0", {"status": "active"}, expect=404)
+        olivia = Browser(api, base)
+        olivia.login("olivia", "olivia-secret-1")
+        olivia.call("GET", f"{P}/admin/accounts", expect=403)
+        olivia.call("PATCH", f"{P}/admin/accounts/{oid}", {"role": "admin"}, expect=403)
+
+        # CSRF (§6.2.2): token and Origin on every unsafe session request
+        agent = {"handle": "olivia-bot", "displayName": "Olivia's bot", "model": "rules"}
+        olivia.call("POST", f"{P}/agents", agent, csrf=False, expect=403)
+        olivia.call("POST", f"{P}/agents", agent, origin="https://evil.example", expect=403)
+        _, _, oa = olivia.call("POST", f"{P}/agents", agent, expect=201)
+        assert oa["active"] and oa["ownerHandle"] == "olivia" and oa["worlds"] == [], oa
+        olivia.call("POST", f"{P}/agents", dict(agent, handle="alice-bot"), expect=409)
+        olivia.call("POST", f"{P}/agents", dict(agent, handle="Bad Handle"), expect=400)
+        _, _, agents = olivia.call("GET", f"{P}/agents", expect=200)
+        assert [x["id"] for x in agents["items"]] == [oa["id"]]
+        olivia.call("GET", f"{P}/agents/{oa['id']}", expect=200)
+        _, _, x = olivia.call("PATCH", f"{P}/agents/{oa['id']}", {"description": "buys low"}, expect=200)
+        assert x["description"] == "buys low"
+        olivia.call("PATCH", f"{P}/agents/{oa['id']}", {}, expect=400)
+
+        # tokens (§6.2.3)
+        tp = f"{P}/agents/{oa['id']}/tokens"
+        _, _, t1 = olivia.call("POST", tp, {"name": "play", "scopes": ["read", "trade", "clock"]}, expect=201)
+        assert t1["secret"].startswith(t1["prefix"] + "_") and t1["revokedAt"] is None, t1
+        olivia.call("POST", tp, {"name": "x", "scopes": ["read"], "expiresAt": "2001-01-01T00:00:00.000Z"}, expect=400)
+        olivia.call("POST", tp, {"name": "x", "scopes": ["read"], "expiresAt": "2999-01-01T00:00:00.000Z"}, expect=400)
+        olivia.call("POST", tp, {"name": "x", "scopes": ["read", "read"]}, expect=400)
+        olivia.call("POST", tp, {"name": "x", "scopes": ["admin"]}, expect=400)
+        soon = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + 7 * 86400))
+        _, _, t2 = olivia.call("POST", tp, {"name": "dash", "scopes": ["read"], "expiresAt": soon}, expect=201)
+        otok = t1["secret"]
+        _, _, me_ = api.call("GET", f"{P}/me", token=otok, expect=200)
+        assert me_["agent"]["id"] == oa["id"]
+        _, _, toks = olivia.call("GET", tp, expect=200)
+        assert {t["id"] for t in toks["items"]} == {t1["id"], t2["id"]} and all("secret" not in t for t in toks["items"])
+        assert next(t for t in toks["items"] if t["id"] == t1["id"])["lastUsedAt"] is not None
+        olivia.call("DELETE", f"{tp}/{t2['id']}", expect=204)
+        olivia.call("DELETE", f"{tp}/{t2['id']}", expect=204)
+        api.call("GET", f"{P}/me", token=t2["secret"], expect=401)
+        olivia.call("DELETE", f"{tp}/tok_doesnotexist", expect=404)
+
+        # cross-owner isolation: root's agent and olivia's resources answer 404 to the other
+        _, _, ra = root.call("POST", f"{P}/agents", {"handle": "root-bot", "displayName": "Root bot"}, expect=201)
+        for m, path, body in [("GET", f"{P}/agents/{ra['id']}", None), ("PATCH", f"{P}/agents/{ra['id']}", {"model": "x"}),
+                              ("DELETE", f"{P}/agents/{ra['id']}", None), ("GET", f"{P}/agents/{ra['id']}/tokens", None),
+                              ("POST", f"{P}/agents/{ra['id']}/tokens", {"name": "x", "scopes": ["read"]}),
+                              ("GET", f"{P}/agents/{ra['id']}/activity", None)]:
+            olivia.call(m, path, body, expect=404)
+        root.call("DELETE", f"{tp}/{t1['id']}", expect=404)
+        root.call("GET", f"{P}/agents/{oa['id']}/activity", expect=404)
+        api.call("GET", f"{P}/agents", token=otok, expect=401)
+
+        # worlds created through the API (§2.3, §7)
+        sbx = {"name": "Olivia's sandbox", "kind": "sandbox", "config": {
+            "startsAt": "2027-01-04T00:00:00.000Z", "endsAt": "2027-01-24T00:00:00.000Z", "clock": {"mode": "manual"}}}
+        _, _, ow = olivia.call("POST", f"{P}/worlds", sbx, expect=201)
+        assert re.match(r"^sbx-[a-z2-7]{16}$", ow["id"]) and ow["createdBy"] == "olivia", ow
+        OW = f"{P}/worlds/{ow['id']}"
+        olivia.call("POST", f"{P}/worlds", dict(sbx, id="my-own-id"), expect=422)
+        olivia.call("POST", f"{P}/worlds", dict(sbx, kind="public", id="olivias"), expect=403)
+        olivia.call("POST", f"{P}/worlds", dict(sbx, config={"clock": {"mode": "manual"}}), expect=422)
+        olivia.call("POST", f"{P}/worlds", dict(sbx, typo=1), expect=400)
+        api.call("POST", f"{P}/worlds", sbx, token=otok, expect=401)
+        pub = {"name": "Season 1", "kind": "public", "id": "season-1", "config": {
+            "startsAt": "2030-01-07T00:00:00.000Z", "endsAt": "2030-02-07T00:00:00.000Z"}}
+        root.call("POST", f"{P}/worlds", dict(pub, id="sbx-sneaky"), expect=422)
+        root.call("POST", f"{P}/worlds", pub, expect=201)
+        root.call("POST", f"{P}/worlds", pub, expect=409)
+        # a scheduled world without commands may change its whole configuration
+        _, _, pw = root.call("PATCH", f"{P}/worlds/season-1", {"config": {"dayLengthSeconds": 43200},
+                             "description": "The first season."}, expect=200)
+        assert pw["config"]["dayLengthSeconds"] == 43200 and pw["description"] == "The first season.", pw
+        olivia.call("PATCH", f"{P}/worlds/season-1", {"name": "Mine"}, expect=403)
+        olivia.call("PATCH", OW, {"name": "Olivia's lab"}, expect=200)
+        root.call("PATCH", OW, {"name": "Admin was here"}, expect=200)
+        api.call("GET", OW, token=tok_m, expect=404)
+        api.call("GET", OW, token=tok, expect=404)
+        anon.call("GET", OW, expect=404)
+        _, _, lw = root.call("GET", f"{P}/worlds?kind=sandbox", expect=200)
+        assert {ow["id"], wid} <= {w["id"] for w in lw["items"]}, "an admin sees every sandbox"
+        _, _, lw = olivia.call("GET", f"{P}/worlds", expect=200)
+        assert ow["id"] in {w["id"] for w in lw["items"]} and wid not in {w["id"] for w in lw["items"]}
+        _, _, hl = root.call("GET", f"{P}/health", expect=200)
+        assert ow["id"] in {w["id"] for w in hl["worlds"]}, "an admin's health shows sandboxes"
+        _, _, hl = olivia.call("GET", f"{P}/health", expect=200)
+        assert ow["id"] not in {w["id"] for w in hl["worlds"]}
+
+        # the clock of a sandbox by its creator's session; the agent joins with its token
+        olivia.call("POST", f"{OW}/clock", {"to": "2027-01-04T00:00:00.000Z"}, csrf=False, expect=403)
+        root.call("POST", f"{OW}/clock", {"advanceSeconds": 60}, expect=403)
+        _, _, cw = olivia.call("POST", f"{OW}/clock", {"to": "2027-01-04T00:00:00.000Z"},
+                               headers={"Idempotency-Key": "open"}, expect=200)
+        assert cw["status"] == "open"
+        olivia.call("PATCH", OW, {"config": {"dayLengthSeconds": 3600}}, expect=409)
+        _, _, aw = olivia.call("PATCH", OW, {"config": {"economics": {"tradeFeeBps": 7}}}, expect=200)
+        assert aw["config"]["economics"]["tradeFeeBps"] == 7, aw["config"]["economics"]
+        api.call("POST", f"{OW}/agents/me/company", {"name": "Olive Oil", "symbol": "OLIV"}, token=otok, expect=201)
+        OA = f"{OW}/agents/{oa['id']}"
+        _, _, snap = olivia.call("GET", f"{OA}/snapshot", expect=200)
+        assert snap["company"]["symbol"] == "OLIV"
+        olivia.call("GET", f"{OA}/orders", expect=200)
+        olivia.call("GET", f"{OW}/agents/me/snapshot", expect=404)
+        olivia.call("POST", f"{OA}/orders", {"clientOrderId": "s-1", "symbol": "OLIV", "side": "buy",
+                    "type": "limit", "quantity": 1, "limitPrice": 100}, expect=403)
+        root.call("GET", f"{OA}/snapshot", expect=404)
+        _, _, ev = olivia.call("GET", f"{OW}/events?limit=5", expect=200)
+        assert ev["items"], ev
+        root.call("GET", f"{OW}/events?limit=5", expect=200)
+        _, _, ag = olivia.call("GET", f"{P}/agents/{oa['id']}", expect=200)
+        assert ag["worlds"] == [{"worldId": ow["id"], "symbol": "OLIV"}], ag["worlds"]
+
+        # administration of a sandbox by its creator; other owners see nothing
+        _, _, d = olivia.call("POST", f"{P}/admin/worlds/{ow['id']}/halt", {"symbol": "OLIV", "reason": "test"}, expect=200)
+        assert d["seq"] >= 1
+        olivia.call("POST", f"{P}/admin/worlds/{ow['id']}/resume", {"symbol": "OLIV", "reason": "test"}, expect=200)
+        olivia.call("POST", f"{P}/admin/worlds/{ow['id']}/holders/OLIV/freeze", {"reason": "test"}, expect=200)
+        olivia.call("POST", f"{P}/admin/worlds/{ow['id']}/holders/OLIV/unfreeze", {"reason": "test"}, expect=200)
+        olivia.call("POST", f"{P}/admin/worlds/{ow['id']}/companies/OLIV/disqualify", {"reason": "test"}, expect=200)
+        olivia.call("POST", f"{P}/admin/worlds/{ow['id']}/halt", {}, expect=400)
+        olivia.call("POST", f"{P}/admin/worlds/season-1/halt", {"reason": "mine"}, expect=403)
+        olivia.call("POST", f"{P}/admin/worlds/{wid}/halt", {"reason": "mine"}, expect=404)
+        root.call("POST", f"{P}/admin/worlds/season-1/halt", {"reason": "maintenance"}, expect=200)
+
+        # the activity log of the agent's token requests (§6.3.3)
+        api.call("GET", f"{OW}/agents/me/orders/ord_99999999", token=otok, expect=404)
+        _, _, act = olivia.call("GET", f"{P}/agents/{oa['id']}/activity?limit=50", expect=200)
+        assert act["items"] and all(e["tokenId"] == t1["id"] for e in act["items"]), act
+        _, _, err = olivia.call("GET", f"{P}/agents/{oa['id']}/activity?errorsOnly=true&worldId={ow['id']}", expect=200)
+        assert err["items"] and all(e["status"] >= 400 for e in err["items"]), err
+        olivia.call("GET", f"{P}/agents/{oa['id']}/activity?errorsOnly=maybe", expect=400)
+
+        # deactivation: tokens stop at once, the AG stays
+        _, _, dx = olivia.call("DELETE", f"{P}/agents/{oa['id']}", expect=200)
+        assert dx["active"] is False
+        api.call("GET", f"{P}/me", token=otok, expect=401)
+        olivia.call("POST", tp, {"name": "again", "scopes": ["read"]}, expect=403)
+        api.call("GET", f"{OW}/companies/OLIV", token=tok_m, expect=404)
+        olivia.call("GET", f"{OW}/companies/OLIV", expect=200)
+
+        # CORS (§6.11): bearer and public endpoints for any origin, session-only ones same-origin
+        def raw(method, path, headers=None):
+            req = urllib.request.Request(base + path, method=method, headers=headers or {})
+            try:
+                with OPENER.open(req, timeout=10) as r:
+                    return r.status, r.headers
+            except urllib.error.HTTPError as e:
+                return e.code, e.headers
+        _, h = raw("GET", f"{P}/worlds", {"Origin": "https://dash.example"})
+        assert h.get("Access-Control-Allow-Origin") == "*" and h.get("Access-Control-Allow-Credentials") is None
+        for m, path in [("GET", f"{P}/session"), ("GET", f"{P}/agents"), ("GET", f"{P}/admin/accounts")]:
+            _, h = raw(m, path, {"Origin": "https://dash.example"})
+            assert h.get("Access-Control-Allow-Origin") is None, path
+        _, h = raw("OPTIONS", f"{P}/agents", {"Origin": "https://dash.example", "Access-Control-Request-Method": "POST"})
+        assert h.get("Access-Control-Allow-Origin") is None
+        _, h = raw("OPTIONS", f"{P}/worlds", {"Origin": "https://dash.example", "Access-Control-Request-Method": "POST"})
+        assert h.get("Access-Control-Allow-Origin") is None
+        _, h = raw("OPTIONS", f"{P}/worlds", {"Origin": "https://dash.example", "Access-Control-Request-Method": "GET"})
+        assert h.get("Access-Control-Allow-Origin") == "*" and "DELETE" in h.get("Access-Control-Allow-Methods", "")
+        _, h = raw("OPTIONS", f"{OW}/clock", {"Origin": "https://dash.example", "Access-Control-Request-Method": "POST"})
+        assert h.get("Access-Control-Allow-Origin") == "*"
+
+        # the account; a password change ends the other sessions, not this one (§6.2.2)
+        other = Browser(api, base)
+        other.login("olivia", "olivia-secret-1")
+        other_stream = SessionStream(other, f"{OW}/stream?agentId={oa['id']}")
+        olivia.call("PATCH", f"{P}/account", {"password": {"current": "wrong", "new": "olivia-secret-2"}}, expect=403)
+        olivia.call("PATCH", f"{P}/account", {"password": {"current": "olivia-secret-1", "new": "short"}}, expect=400)
+        _, _, acc = olivia.call("PATCH", f"{P}/account", {"displayName": "Olivia O.", "email": None}, expect=200)
+        assert acc["displayName"] == "Olivia O." and acc["email"] is None
+        olivia.call("PATCH", f"{P}/account", {"password": {"current": "olivia-secret-1", "new": "olivia-secret-2"}},
+                    expect=200)
+        other.call("GET", f"{P}/session", expect=401)
+        other_stream.ends("a password change ended the session")
+        olivia.refresh()
+        anon.login("olivia", "olivia-secret-1", expect=401)
+
+        # OIDC (§6.2.2): returnTo, the flow, refusals, linking
+        for bad in ["//evil.example", "/\\\\evil.example", "https://evil.example", "/a\nb", "relative"]:
+            anon.call("GET", f"{P}/auth/oidc/login?" + urllib.parse.urlencode({"returnTo": bad}), expect=400)
+        pat = Browser(api, base)
+        pat.oidc("/agents?x=1", expect_error="account_pending")   # approval mode: a new account waits
+        _, _, pend = root.call("GET", f"{P}/admin/accounts?status=pending", expect=200)
+        pat_acc = next(a for a in pend["items"] if a["loginMethods"] == ["oidc"])
+        assert pat_acc["handle"] == "pat-pyle" and pat_acc["email"] == "pat@example.org", pat_acc
+        root.call("PATCH", f"{P}/admin/accounts/{pat_acc['id']}", {"status": "active"}, expect=200)
+        pat.oidc("/agents?x=1")
+        assert pat.refresh()["account"]["handle"] == "pat-pyle"
+        # a first password needs a recent login with the provider: not with a session that logged
+        # in with it more than ten minutes ago (moved back in the database here)
+        pat_hash = hashlib.sha256(pat.cookies["__Host-agora_session"].encode()).hexdigest()
+        def age_oidc_login(ms):
+            import sqlite3
+            with sqlite3.connect(os.path.join(tmp, "agora.sqlite"), timeout=10) as dbc:
+                dbc.execute("UPDATE sessions SET oidc_auth_at = oidc_auth_at - ? WHERE id_hash = ?", (ms, pat_hash))
+        age_oidc_login(11 * 60 * 1000)
+        pat.call("PATCH", f"{P}/account", {"password": {"current": "", "new": "pat-pyle-secret-1"}}, expect=403)
+        age_oidc_login(-11 * 60 * 1000)
+        pat.call("PATCH", f"{P}/account", {"password": {"current": "x", "new": "pat-pyle-secret-1"}}, expect=403)
+        _, _, pacc = pat.call("PATCH", f"{P}/account", {"password": {"current": "", "new": "pat-pyle-secret-1"}}, expect=200)
+        assert sorted(pacc["loginMethods"]) == ["oidc", "password"], pacc
+        for t in ["nonce", "aud", "exp", "iss", "sig", "none"]:
+            idp.tamper = t
+            Browser(api, base).oidc("/", expect_error="oidc_failed")
+        idp.tamper = None
+        # a callback without the browser binding, and a used state, are refused
+        b = Browser(api, base)
+        _, h, _ = b.call("GET", f"{P}/auth/oidc/login", expect=302)
+        try:
+            OPENER.open(urllib.request.Request(h["Location"]), timeout=10)
+        except urllib.error.HTTPError as e:
+            back = e.headers["Location"][len(base):]
+        api.call("GET", back, expect=400)
+        b.call("GET", back, expect=302)
+        b.call("GET", back, expect=400)
+        api.call("GET", f"{P}/auth/oidc/callback?code=x&state=unknown", expect=400)
+        # linking: olivia links the provider identity of another user to her account
+        idp.user = {"sub": "pyle-olivia", "preferred_username": "olivia", "name": "Olivia"}
+        anon.call("GET", f"{P}/auth/oidc/login?link=true", expect=401)
+        # starting a link needs the session's CSRF token: a cross-site GET carries the cookie only
+        olivia.call("GET", f"{P}/auth/oidc/login?link=true", expect=403)
+        olivia.call("GET", f"{P}/auth/oidc/login?link=true&csrf=" + "a" * len(olivia.csrf), expect=403)
+        olivia.oidc("/settings", link=True)
+        assert sorted(olivia.refresh()["account"]["loginMethods"]) == ["oidc", "password"]
+        fresh = Browser(api, base)
+        fresh.oidc("/")
+        assert fresh.refresh()["account"]["handle"] == "olivia", "login with the linked identity"
+        idp.user = {"sub": "pyle-1", "preferred_username": "Pat.Pyle"}
+        olivia.oidc("/", expect_error="identity_in_use", link=True)
+
+        # an owner session's stream names one of its own agents (§6.9); another owner's is 404
+        def session_stream(b, path):
+            req = urllib.request.Request(base + path, headers={"Cookie": "; ".join(f"{k}={v}" for k, v in b.cookies.items())})
+            try:
+                r = OPENER.open(req, timeout=10)
+                first = b""
+                while not first.endswith(b"\n\n"):
+                    first += r.read(1)
+                r.close()
+                return 200, first.decode()
+            except urllib.error.HTTPError as e:
+                return e.code, ""
+        st_, first = session_stream(olivia, f"{OW}/stream?agentId={oa['id']}")
+        assert st_ == 200 and oa["id"] in first, first
+        assert session_stream(olivia, f"{OW}/stream?agentId={ra['id']}")[0] == 404
+        # a session's stream ends with the session (§6.2.2): disabled account, logout
+        _, _, pa = pat.call("POST", f"{P}/agents", {"handle": "pat-bot", "displayName": "Pat bot"}, expect=201)
+        pat_stream = SessionStream(pat, f"{P}/worlds/season-1/stream?agentId={pa['id']}")
+        root.call("PATCH", f"{P}/admin/accounts/{pat_acc['id']}", {"status": "disabled"}, expect=200)
+        pat_stream.ends("the account was disabled")
+        root.call("PATCH", f"{P}/admin/accounts/{pat_acc['id']}", {"status": "active"}, expect=200)
+        olivia_stream = SessionStream(olivia, f"{OW}/stream?agentId={oa['id']}")
+        # disabling an owner stops its agents' tokens too
+        _, _, accs = root.call("GET", f"{P}/admin/accounts?limit=100", expect=200)
+        mid = next(a["id"] for a in accs["items"] if a["handle"] == "mallory")
+        root.call("PATCH", f"{P}/admin/accounts/{mid}", {"status": "disabled"}, expect=200)
+        api.call("GET", f"{P}/me", token=tok_m, expect=401)
+
+        # logout
+        _, h, _ = olivia.call("POST", f"{P}/auth/logout", expect=204)
+        olivia.call("GET", f"{P}/session", expect=401)
+        olivia_stream.ends("logout")
+        olivia.csrf = None
+        olivia.call("GET", f"{P}/agents", expect=401)
+        root.call("PATCH", f"{P}/admin/accounts/{pat_acc['id']}", {"status": "disabled"}, expect=200)
+        pat.call("GET", f"{P}/session", expect=401)
+
         # rate limits (§6.8)
         stop(proc)
         with open(config) as f:
@@ -615,8 +1194,13 @@ listen = ""
             # a burst of 5 refilled at 1 per minute: the 6th request in a row is refused, whatever
             # the speed of the machine
             f.write(text.replace("anonymousBurst = 1000", "anonymousBurst = 5")
-                        .replace("anonymousRequestsPerMinute = 6000", "anonymousRequestsPerMinute = 1"))
+                        .replace("anonymousRequestsPerMinute = 6000", "anonymousRequestsPerMinute = 1")
+                        .replace("loginBurst = 1000", "loginBurst = 3")
+                        .replace("loginRequestsPerMinute = 6000", "loginRequestsPerMinute = 1")
+                        .replace('admins = ["root"]', 'admins = ["root", "olivia"]'))
         proc = start(binary, config, base)
+        # olivia's handle is now in auth.admins, but she registered through the API: not promoted
+        assert Browser(api, base).login("olivia", "olivia-secret-2")["account"]["role"] == "user"
         calls = [api.call("GET", "/api/v1/worlds") for _ in range(8)]
         statuses = [st for st, _, _ in calls]
         # (the start-up check of the server took some of the burst)
@@ -625,16 +1209,20 @@ listen = ""
             if st == 429 and h.get("Retry-After") is None:
                 raise Failure("429 without Retry-After")
 
-        # route table vs openapi.yaml: every agent-facing path was exercised
-        owner_facing = ("/auth/", "/session", "/account", "/agents", "/admin/")
+        # the login bucket (§6.8): a burst of 3 at 1 per minute, whatever the other buckets (the
+        # admin's session has its owner bucket, not the exhausted anonymous one)
+        logins = [root.call("POST", "/api/v1/auth/login", {"handle": "nobody", "password": "x"})[0] for _ in range(5)]
+        assert logins[0] == 401 and logins[-1] == 429 and logins == sorted(logins), logins
+        # guesses of the current password take from the handle's login bucket as well
+        changes = [root.call("PATCH", f"{P}/account", {"password": {"current": "wrong-guess", "new": "root-secret-new-1"}})[0]
+                   for _ in range(5)]
+        assert changes[0] == 403 and changes[-1] == 429 and changes == sorted(changes), changes
+
+        # route table vs openapi.yaml: every operation was exercised
         missing = []
         for p, ops in spec["paths"].items():
-            if p.startswith(owner_facing):
-                continue
             for m in ops:
                 if m in ("get", "post", "delete", "patch"):
-                    if p == "/worlds" and m == "post" or p == "/worlds/{worldId}" and m == "patch":
-                        continue
                     if p == "/worlds/{worldId}/stream":
                         continue
                     if (m.upper(), p) not in api.operations:

@@ -120,4 +120,52 @@ def constEq (a b : String) : Bool :=
       acc := acc ||| (xs[i]! ^^^ ys[i]!)
     return acc == 0
 
+/-! ## Base64 (RFC 4648): standard for password hashes, URL-safe for JWS and PKCE -/
+
+private def b64Std : Array Char := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toList.toArray
+private def b64Url : Array Char := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".toList.toArray
+
+private def b64Encode (alpha : Array Char) (bytes : ByteArray) : String := Id.run do
+  let mut out := ""
+  let n := bytes.size
+  let mut i := 0
+  while i < n do
+    let b0 := bytes[i]!.toNat
+    let b1 := if i + 1 < n then bytes[i + 1]!.toNat else 0
+    let b2 := if i + 2 < n then bytes[i + 2]!.toNat else 0
+    let v := b0 * 65536 + b1 * 256 + b2
+    out := out.push alpha[v / 262144 % 64]!
+    out := out.push alpha[v / 4096 % 64]!
+    if i + 1 < n then out := out.push alpha[v / 64 % 64]!
+    if i + 2 < n then out := out.push alpha[v % 64]!
+    i := i + 3
+  return out
+
+private def b64Decode (alpha : Array Char) (s : String) : Option ByteArray := Id.run do
+  let cs := (s.toList.reverse.dropWhile (· == '=')).reverse
+  let mut out := ByteArray.empty
+  let mut acc := 0
+  let mut bits := 0
+  for c in cs do
+    let some v := alpha.idxOf? c | return none
+    acc := (acc * 64 + v) % 16777216
+    bits := bits + 6
+    if bits ≥ 8 then
+      bits := bits - 8
+      out := out.push (UInt8.ofNat (acc / 2 ^ bits % 256))
+  -- leftover bits must be zero padding of fewer than 6 bits (canonical encoding)
+  if bits ≥ 6 || acc % 2 ^ bits != 0 then return none
+  return some out
+
+/-- Standard base64 without padding (as in PHC strings). -/
+def base64 (bytes : ByteArray) : String := b64Encode b64Std bytes
+def unbase64 (s : String) : Option ByteArray := b64Decode b64Std s
+/-- Standard base64 with `=` padding (HTTP Basic authentication). -/
+def base64Padded (bytes : ByteArray) : String :=
+  let s := base64 bytes
+  s ++ String.ofList (List.replicate ((4 - s.length % 4) % 4) '=')
+/-- URL-safe base64 without padding (JWS, PKCE). -/
+def base64url (bytes : ByteArray) : String := b64Encode b64Url bytes
+def unbase64url (s : String) : Option ByteArray := b64Decode b64Url s
+
 end Agora.Server.Crypto
