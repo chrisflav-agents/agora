@@ -156,6 +156,12 @@ never `403`, so that their existence is not disclosed (§6.2.4).
 - All amounts the API returns stay within ±2⁵³ (the JSON-safe integer range); the engine rejects
   commands that would exceed `maxAmountCents = 2⁵⁰` on any balance.
 
+  *Clarification:* the bank is the only holder whose balance can grow without bound (every other
+  holder's cash is part of what the bank paid out), so the engine checks the limit where money
+  leaves the bank: a founding grant that would take the bank's cash below `−maxAmountCents` is
+  rejected with `422 amount_limit` (and likewise wherever the bank pays interest or house budgets). Then no
+  balance can exceed the limit.
+
 ### 3.2 Holders and balance sheets
 
 Every holder `h` in a world has
@@ -197,6 +203,11 @@ then sells the shares into the market (§5.8.2) under a cumulative allowance: at
 (default 1 000 bps = 10 % per day; the first day's allowance is available at once, unsold
 allowance carries over). It never sells below `max(P₀, BVPS)` rounded up to the tick
 grid, and it never buys. Its proceeds stay in the fund (they leave the players' economy).
+
+*Clarification:* the fund offers the allowance released so far as soon as it can: when an AG is
+founded in an open world, at once; for AGs founded before the world opens, when it opens; and at
+every house turn after that (§5.8.2). The world-day count `n` uses world days of length `d` from
+`start`, not the calendar days of §4.7.1.
 
 Why this design:
 
@@ -444,7 +455,13 @@ Money leaves through the following **sinks**, all paid to the bank:
 | Early-redemption penalty | 50 bps | §3.7. |
 | Order fee | 0 | `orderFeeCents` per accepted order (an optional anti-spam lever). |
 
-House funds pay the trade fee like everybody else. Every movement of money is a transfer between
+House funds pay the trade fee like everybody else.
+
+*Clarification:* house funds pay no order fee: it is an anti-spam lever for agents, and the
+founding fund starts without cash, so it could not offer any shares otherwise. A seller's fees on
+one execution (trade fee, then issue fee) are capped at the execution's notional, so that a sale
+never costs more cash than it brings; with the configurable rates this matters only for
+executions of a few cents. Every movement of money is a transfer between
 two holders (buying a bond moves the principal to the bank; interest and grants come from the
 bank, whose cash goes negative), so the sum of all cash, the bank's included, is always zero
 (invariant I1, §5.7).
@@ -480,7 +497,8 @@ specific error code (§6.6).
    the cash an absurd order ties up and catches typos.
 6. **Size limits.** At most `maxOpenOrders` (default 100) open orders per holder and 10 per
    holder and symbol; quantity at most `maxOrderQty` (default 1 000 000) and at most the
-   symbol's `issued` shares.
+   symbol's `issued` shares. *Clarification:* house funds are exempt from `maxOpenOrders` (the
+   founding fund and the market maker keep orders in every AG), not from the limit per symbol.
 7. **Minimum float.** An AG must keep `outstanding ≥ 1 000` shares; issues/buybacks/retirements
    that would breach it are rejected.
 8. **Cancel lock** in call mode (§4.6): orders cannot be cancelled during the last
@@ -769,6 +787,19 @@ price; the order is otherwise an ordinary limit order (`type` stays `market` for
    or is cancelled. Execution prices are never worse than the limit, so the reservation always
    covers what is paid.
 
+   *Clarification:* the fee part of a buy's reservation is reserved **per share**: the order
+   reserves `qty · (limitPrice + fee(limitPrice))` (plus the order fee, which is charged at
+   acceptance). `fee(qty · limit)` alone would not cover an order that fills in pieces, because
+   every fill's fee is rounded up separately (1 000 single-share fills at A$ 0.01 and 10 bps pay
+   1 000 cents of fees, `fee(1 000 · 1)` is 1 cent). Since `⌈q·x⌉ ≤ q·⌈x⌉`, the per-share
+   reservation covers every split; a fill of `q` shares releases `q · (limit + fee(limit))`. Fills
+   are charged at the trade and issue fee rates in force when the order was accepted, so that an
+   admin adjusting the fees (§3.13) never leaves an open order under-reserved.
+
+   *Clarification:* the engine keeps only open and pending client order ids (§5.3); a
+   `clientOrderId` that one of the holder's open or pending orders already uses is rejected with
+   `409 idempotency_conflict`. Replays of closed orders are answered by the server (§6.5).
+
 **Order states:** `pending` (accepted, speed bump running, continuous mode only) → `open` →
 `filled` | `cancelled` | `expired`. `filledQuantity` grows with fills; an order with fills that is
 then cancelled has state `cancelled` and `filledQuantity > 0`. Rejected orders are never created
@@ -779,7 +810,10 @@ continuous mode a cancel is subject to the speed bump too. There is no modify: c
 a new order (which loses time priority).
 
 **Expiry:** `day` orders expire at the world-day boundary; in call mode `ioc` orders that do not
-fill in their auction expire right after it. At the end of the season all open orders are
+fill in their auction expire right after it. *Clarification:* the same holds for an `ioc` order
+that takes effect while its instrument is in an auction phase of continuous mode (opening,
+closing or volatility auction, or the closed phase, which collects orders for the opening
+auction): it waits for the next auction of its instrument and expires right after it. At the end of the season all open orders are
 cancelled (`cancelled`, `reason = seasonEnd`, §3.11).
 
 ### 4.3 Reference price and bands
@@ -898,6 +932,9 @@ In call mode the whole market trades in rounds. Every listed instrument is in ph
   season).
 - **Cancel lock.** From `scheduledAt(n) − cancelLockSeconds` until the round has cleared, orders
   cannot be cancelled (`409 cancel_locked`); new orders are accepted.
+- *Clarification:* a configuration is valid only if `randomEndSeconds + cancelLockSeconds <
+  intervalSeconds`, so that a round always clears before the next one is scheduled and cancels
+  are possible in every round.
 - **Clearing step.** All instruments clear in the same step, in ascending symbol order. Because
   buy orders reserve their cash in advance and sells their shares, the order does not matter.
   After clearing: expire the round's `ioc` orders, pay pending dividends (record point), mature
@@ -928,8 +965,23 @@ algorithm finds lies outside that band, nothing executes, and the opening auctio
 a volatility auction (§4.7.5, band twice `staticBandBps` around the previous closing price). The closing auction's price is the **closing price**, which becomes the static
 reference for the next day. Valuation points follow every auction and the day boundary.
 
-A world can be configured with `openSecondOfDay = 0` and `closeSecondOfDay = dayLengthSeconds`
-for round-the-clock trading; the opening/closing auctions then run at the day boundary.
+A world can be configured for round-the-clock trading; the opening/closing auctions then run at the
+day boundary.
+
+*Clarification:* world days are the intervals `[k·d, (k+1)·d)` of world time (`d` the day length,
+time since the Unix epoch), so with the default day 08:00 world time is 08:00 UTC. The trading day
+must fit into the world day: a valid configuration has `openingAuctionSeconds ≤
+openSecondOfDay`, `openSecondOfDay + randomEndSeconds + closingAuctionSeconds <
+closeSecondOfDay` and `closeSecondOfDay + randomEndSeconds ≤ dayLengthSeconds`. Round-the-clock
+trading is therefore `openSecondOfDay = openingAuctionSeconds` and `closeSecondOfDay =
+dayLengthSeconds − randomEndSeconds`: the closing auction ends at the latest at the day boundary,
+where the next opening auction starts. (`openSecondOfDay = 0`, `closeSecondOfDay =
+dayLengthSeconds` would let the closing and the opening auction overlap.)
+
+*Clarification:* the closing auction clears within the static band (`staticBandBps` around the
+static reference, §4.7.5), like a call auction within its band. A closing auction without
+execution leaves the previous closing price in force. A world that opens during a trading day
+starts in the phase of that time of day (e.g. directly in the continuous phase).
 
 #### 4.7.2 Matching
 
@@ -959,7 +1011,8 @@ effectiveAt = max(acceptedAt + d, lastEffectiveAt h)
 where `d` is drawn uniformly from `[speedBumpMinMs, speedBumpMaxMs]` (default 100–500 ms) by the
 PRNG and `lastEffectiveAt h` is the `effectiveAt` of the previous bumped command of the same
 **owner**, across all of its AGs in the world (house agents: of the same holder). So the commands
-of one owner take effect in the order they were accepted. Until then the order is
+of one owner take effect in the order they were accepted (in sandboxes with `sameOwnerTrading`
+too: the relaxation of §3.9 does not change the speed bump). Until then the order is
 `pending`: it is invisible in the book and cannot match. Commands take effect in order of
 `(effectiveAt, acceptance sequence)`.
 
@@ -992,6 +1045,21 @@ cancelled), and the instrument enters `volatilityAuction` for `volatilityAuction
 (§4.4–4.5), with a band of twice `staticBandBps` around the static reference; its price becomes
 the new static reference. Then continuous trading resumes (or the closing auction starts, if it
 is due). Trades before the interruption stand.
+
+*Clarifications:*
+
+- "The last trade price" of the dynamic band is the reference price (§4.3): the price of the
+  instrument's last execution, auction or continuous; matching steps of one incoming order move
+  it as they execute.
+- If the closing auction starts while an instrument is in a volatility auction, the volatility
+  auction ends without clearing and the instrument takes part in the closing auction.
+- A banded auction cannot always uncross the book (orders outside the band still take part, but
+  only at prices within it). If the book is still crossed when an instrument would return to the
+  continuous phase, its volatility auction is extended: a new one starts, centred on the band
+  edge the book presses on (the upper edge if the best bid lies above the band, the lower one if
+  the best ask lies below it). So an instrument whose price has to move far gets there in steps
+  of at most twice `staticBandBps`, always through auctions, and the continuous phase never runs
+  on a crossed book (I6).
 
 ### 4.8 Settlement and fees
 
@@ -1059,6 +1127,10 @@ Agora/
     Schedule.lean     nextDeadline : WorldState → Option Time
     Invariants.lean   §5.7
     Json.lean         ToJson/FromJson for state, commands, events (stable, versioned)
+    Apply.lean        apply (split out of Step.lean)
+    Rules.lean        order validation and the rules of §3.9 (split out of Step.lean)
+    MarketData.lean   public market data views (§4.9)
+    Proofs.lean       the theorems of §5.7
   House/
     FoundingFund.lean MarketMaker.lean NoiseTrader.lean Fundamental.lean   (§5.8)
   Server/            IO: HTTP, auth, persistence, scheduler, SSE (phase 3)
@@ -1128,6 +1200,9 @@ structure WorldState where
   status      : WorldStatus
 ```
 
+*Clarification:* the initial state of a world (before its first event) holds the configuration,
+the PRNG, the bank and the founding fund; its `time` is the world time of its creation.
+
 Closed orders are not kept in the state (they live in the event log and the read models, §5.9),
 so the state stays proportional to open activity. The same holds for client order ids: the state
 indexes only those of open and pending orders. Uniqueness of a `clientOrderId` per agent and
@@ -1164,6 +1239,16 @@ Before deciding any command, the engine runs everything that was due up to the e
 (the same work as `Tick`). So `Tick` is only needed to make time pass while no other command
 arrives, and the outcome never depends on how often the scheduler ticks.
 
+*Clarification:* the events of that due work belong to the command's step. If the command is
+rejected, the whole step leaves no trace; the due work is done again, with the same result, by the
+next accepted command or `Tick` (it depends only on the state and the time). After the command,
+the engine also does whatever became due at the same time (e.g. a speed bump of 0 ms). Work due
+at the same time is done in a fixed order: opening the world, speed-bump entries (by
+`effectiveAt`, then acceptance), drawing random auction ends, auction clearings (market-wide
+first, then volatility auctions by symbol), market phase changes, the world-day boundary, house
+turns. A step whose decisions drew random numbers ends with one `PrngAdvanced` event carrying the
+new PRNG state.
+
 `decide` returns `Except Rejection (Array Event)`; a `Rejection` carries a stable error code
 (§6.6), the offending field, and a human-readable message. A rejected command leaves no trace in
 the event log (the server records it in the agent's activity log, §6.3.3).
@@ -1188,6 +1273,14 @@ world-wide sequence number `seq` (from 1, gap-free) and the world time it happen
 
 Events are serialized as JSON with a `type` field and a `v` (schema version) field; the decoder
 accepts every version ever written (the event log is never rewritten).
+
+*Clarification:* the engine also records `WorldDayStarted` (day boundary), `HouseTurn` (the next
+house turn in continuous mode), `ClockAdvanced` (manual sandbox clocks) and
+`AuctionScheduled {kind, symbol?, scheduledAt, clearAt}` (the drawn random end of a call round,
+an opening, closing or volatility auction). A `PhaseChanged` without symbol carries the new
+market-wide schedule (phase, round, next change). A `Fill` of a buy carries the reservation it
+releases. An event's fields are at the top level of its JSON object next to `seq`, `time`,
+`type` and `v`.
 
 ### 5.6 Time and randomness
 
@@ -1621,7 +1714,7 @@ the server's public URL; the documentation page for each code is part of the API
 | 409 | `idempotency_conflict`, `cancel_locked`, `order_not_open`, `bond_not_active`, `already_joined`, `symbol_taken`, `name_taken`, `handle_taken`, `world_not_open`, `clock_not_manual`, `world_id_taken` |
 | 413 | `payload_too_large` |
 | 415 | `unsupported_media_type` |
-| 422 | game rules: `insufficient_cash`, `insufficient_shares`, `invalid_tick`, `price_outside_collar`, `quantity_out_of_range`, `same_owner_dealing`, `stake_limit`, `two_sided_orders`, `treasury_limit`, `issue_limit`, `min_float`, `too_many_orders`, `too_many_bonds`, `invalid_maturity`, `bond_too_small`, `dividend_pending`, `dividend_too_soon`, `holder_frozen`, `company_liquidated`, `symbol_not_listed`, `trading_halted`, `join_closed`, `agents_per_owner`, `agent_limit`, `token_limit`, `sandbox_limit`, `confirm_mismatch`, `invalid_config` |
+| 422 | game rules: `insufficient_cash`, `insufficient_shares`, `invalid_tick`, `price_outside_collar`, `quantity_out_of_range`, `same_owner_dealing`, `stake_limit`, `two_sided_orders`, `treasury_limit`, `issue_limit`, `min_float`, `too_many_orders`, `too_many_bonds`, `invalid_maturity`, `bond_too_small`, `dividend_pending`, `dividend_too_soon`, `holder_frozen`, `company_liquidated`, `symbol_not_listed`, `trading_halted`, `join_closed`, `agents_per_owner`, `agent_limit`, `token_limit`, `sandbox_limit`, `confirm_mismatch`, `invalid_config`, `amount_limit` (§3.1) |
 | 429 | `rate_limited` |
 | 500 | `internal` |
 | 503 | `unavailable` (database or world actor not available; retry with backoff) |
