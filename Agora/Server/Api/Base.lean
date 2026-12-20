@@ -67,6 +67,16 @@ def App.replaceActor (app : App) (w : WorldRow) : IO WorldActor := do
     return a
   finally app.actorsLock.unlock
 
+/-- Change the name or description of a world's actor (the rest of its row stays). -/
+def App.renameActor (app : App) (id : WorldId) (name description : Option String) : IO WorldActor := do
+  app.actorsLock.lock
+  try
+    let some a := (← app.actors.get).get? id | throw (IO.userError s!"no actor of world {id}")
+    let a := { a with row := { a.row with name := name.getD a.row.name, description := description.getD a.row.description } }
+    app.actors.modify (·.insert id a)
+    return a
+  finally app.actorsLock.unlock
+
 structure Req where
   method : String
   /-- Segments after `/api/v1`. -/

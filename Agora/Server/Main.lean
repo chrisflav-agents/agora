@@ -146,7 +146,7 @@ def createWorld (config : Config) (db : Db) (doc : Json) (ownerHandle : Option S
     | none => pure none
   let res ← (do
     let w ← prepareWorld config db doc owner (← wallNow)
-    insertWorld db w
+    insertWorld config db w
     return w.id : H String).run
   match res with
   | .ok id => return id

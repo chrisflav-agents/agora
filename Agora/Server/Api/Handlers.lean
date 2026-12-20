@@ -346,10 +346,11 @@ def Ctx.agent (c : Ctx) (agentId : String) (scope : String) : H Identity.TokenIn
   if c.token.isNone then
     if let some s := c.session then
       if agentId == "me" then notFound
-      let some r ← c.withDb (Db.query1 · "SELECT handle FROM agents WHERE id = ? AND owner_id = ?"
+      let some r ← c.withDb (Db.query1 · "SELECT handle, active FROM agents WHERE id = ? AND owner_id = ?"
           #[.text agentId, .text s.accountId]) | notFound
       if scope != "read" && !c.app.config.ownerTrading then
         fail 403 "owner_cannot_trade" "An owner session cannot act for its agents; use the agent's token."
+      if scope != "read" && r[1]!.int! != 1 then fail 403 "forbidden" "The agent is deactivated."
       return { tokenId := "", agentId, agentHandle := r[0]!.str!, ownerId := s.accountId, scopes := ["read", "trade"] }
   let t ← c.requireToken
   unless agentId == "me" || agentId == t.agentId do notFound

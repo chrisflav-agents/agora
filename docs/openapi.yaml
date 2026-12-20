@@ -177,8 +177,8 @@ paths:
       summary: Start an OpenID Connect login
       description: |
         Redirects to the configured provider (authorization code flow with PKCE) and sets the
-        short-lived cookie `__Host-agora_oidc` that binds the login to this browser. Started with a
-        valid session, the login links the provider's identity to the session's account. `404`
+        short-lived cookie `__Host-agora_oidc` that binds the login to this browser. With
+        `link=true`, the login links the provider's identity to the session's account. `404`
         when no provider is configured, `503` when its discovery document cannot be fetched.
       parameters:
         - name: returnTo
@@ -189,6 +189,13 @@ paths:
             (`400 invalid_parameter` otherwise) and builds the final redirect as its public URL
             plus this path.
           schema: { type: string, maxLength: 512, pattern: "^/(?![/\\\\])[^\\u0000-\\u001f\\u007f]*$" }
+        - name: link
+          in: query
+          description: |
+            `true`: link the provider's identity to the account of the current session instead of
+            logging in (needs a session, `401` otherwise). The callback links only if the browser
+            still has a session of that account.
+          schema: { type: boolean, default: false }
       responses:
         "302":
           description: Redirect to the provider.
@@ -199,6 +206,7 @@ paths:
             RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Location: { schema: { type: string } }
         "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
         "404":
           $ref: "#/components/responses/NotFound"
         "429": { $ref: "#/components/responses/RateLimited" }

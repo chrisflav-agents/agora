@@ -532,10 +532,12 @@ class Browser:
         self.csrf = js["csrfToken"]
         return js
 
-    def oidc(self, return_to="/", expect_error=None):
+    def oidc(self, return_to="/", expect_error=None, link=False):
         """The whole OIDC login: the server's redirect, the provider's redirect, the callback."""
-        _, h, _ = self.call("GET", "/api/v1/auth/oidc/login?" + urllib.parse.urlencode({"returnTo": return_to}),
-                            expect=302)
+        q = {"returnTo": return_to}
+        if link:
+            q["link"] = "true"
+        _, h, _ = self.call("GET", "/api/v1/auth/oidc/login?" + urllib.parse.urlencode(q), expect=302)
         loc = h["Location"]
         try:
             OPENER.open(urllib.request.Request(loc), timeout=10)
@@ -1089,13 +1091,35 @@ listen = ""
         api.call("GET", f"{P}/auth/oidc/callback?code=x&state=unknown", expect=400)
         # linking: olivia links the provider identity of another user to her account
         idp.user = {"sub": "pyle-olivia", "preferred_username": "olivia", "name": "Olivia"}
-        olivia.oidc("/settings")
+        anon.call("GET", f"{P}/auth/oidc/login?link=true", expect=401)
+        olivia.oidc("/settings", link=True)
         assert sorted(olivia.refresh()["account"]["loginMethods"]) == ["oidc", "password"]
         fresh = Browser(api, base)
         fresh.oidc("/")
         assert fresh.refresh()["account"]["handle"] == "olivia", "login with the linked identity"
         idp.user = {"sub": "pyle-1", "preferred_username": "Pat.Pyle"}
-        olivia.oidc("/", expect_error="identity_in_use")
+        olivia.oidc("/", expect_error="identity_in_use", link=True)
+
+        # an owner session's stream names one of its own agents (§6.9); another owner's is 404
+        def session_stream(b, path):
+            req = urllib.request.Request(base + path, headers={"Cookie": "; ".join(f"{k}={v}" for k, v in b.cookies.items())})
+            try:
+                r = OPENER.open(req, timeout=10)
+                first = b""
+                while not first.endswith(b"\n\n"):
+                    first += r.read(1)
+                r.close()
+                return 200, first.decode()
+            except urllib.error.HTTPError as e:
+                return e.code, ""
+        st_, first = session_stream(olivia, f"{OW}/stream?agentId={oa['id']}")
+        assert st_ == 200 and oa["id"] in first, first
+        assert session_stream(olivia, f"{OW}/stream?agentId={ra['id']}")[0] == 404
+        # disabling an owner stops its agents' tokens too
+        _, _, accs = root.call("GET", f"{P}/admin/accounts?limit=100", expect=200)
+        mid = next(a["id"] for a in accs["items"] if a["handle"] == "mallory")
+        root.call("PATCH", f"{P}/admin/accounts/{mid}", {"status": "disabled"}, expect=200)
+        api.call("GET", f"{P}/me", token=tok_m, expect=401)
 
         # logout
         _, h, _ = olivia.call("POST", f"{P}/auth/logout", expect=204)

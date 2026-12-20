@@ -109,7 +109,7 @@ def revokeToken (c : SQLite) (tokenId : String) (now : Nat) : IO Bool := do
 def lastUsedResolutionMs : Int := 60000
 
 /-- Resolve a bearer token (`agora_tok_…_…`): unknown, revoked, expired tokens and tokens of
-deactivated agents give `none`. -/
+deactivated agents or of owners whose account is not active give `none`. -/
 def authenticate (c : SQLite) (token : String) (now : Nat) : IO (Option TokenInfo) := do
   let parts := token.splitOn "_"
   -- agora, tok, <id>, <secret>
@@ -117,7 +117,8 @@ def authenticate (c : SQLite) (token : String) (now : Nat) : IO (Option TokenInf
   let id := "tok_" ++ parts[2]!
   let secret := parts[3]!
   let some r ← Db.query1 c ("SELECT t.hash, t.agent_id, a.handle, a.owner_id, t.scopes, t.last_used_at FROM tokens t " ++
-      "JOIN agents a ON a.id = t.agent_id WHERE t.id = ? AND t.revoked_at IS NULL AND t.expires_at > ? AND a.active = 1")
+      "JOIN agents a ON a.id = t.agent_id JOIN accounts o ON o.id = a.owner_id " ++
+      "WHERE t.id = ? AND t.revoked_at IS NULL AND t.expires_at > ? AND a.active = 1 AND o.status = 'active'")
       #[.text id, .int now] | return none
   unless Crypto.constEq r[0]!.str! (Crypto.sha256Hex secret) do return none
   -- `last_used_at` is kept to the minute: no write (and fsync) on every request
@@ -133,8 +134,8 @@ def authenticate (c : SQLite) (token : String) (now : Nat) : IO (Option TokenInf
 An open event stream checks this every few seconds, so that revocation is immediate there too
 (§6.2.3). -/
 def stillValid (c : SQLite) (tokenId : String) (now : Nat) : IO Bool := do
-  return (← Db.query1 c ("SELECT 1 FROM tokens t JOIN agents a ON a.id = t.agent_id " ++
-      "WHERE t.id = ? AND t.revoked_at IS NULL AND t.expires_at > ? AND a.active = 1")
+  return (← Db.query1 c ("SELECT 1 FROM tokens t JOIN agents a ON a.id = t.agent_id JOIN accounts o ON o.id = a.owner_id " ++
+      "WHERE t.id = ? AND t.revoked_at IS NULL AND t.expires_at > ? AND a.active = 1 AND o.status = 'active'")
       #[.text tokenId, .int now]).isSome
 
 end Agora.Server.Identity

@@ -1684,8 +1684,10 @@ an OIDC identity), so that nobody claims an admin handle by registering it first
 
 *Clarification:* the OIDC login binds its `state` to the browser with the cookie
 `__Host-agora_oidc` (10 minutes); the pending login (`state`, `nonce`, PKCE verifier, `returnTo`)
-is stored hashed by `state` and used once. A login started with a valid session links the
-provider's identity (`iss` + `sub`) to that account (refused if another account has it). An
+is stored hashed by `state` and used once. A login started with `link=true` by a logged-in owner
+links the provider's identity (`iss` + `sub`) to that account, if the browser still has a session
+of it at the callback (refused if another account has the identity); logging out drops pending
+links. Disabling an account (or setting it back to `pending`) also stops its agents' tokens. An
 unknown identity gets a new account per `auth.registration` (handle from `preferred_username`,
 made valid and unique; e-mail only if `email_verified`). Refusals redirect to
 `<publicUrl>/login?error=<code>`. The provider's endpoints must be `https://` (`http://` only on

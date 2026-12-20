@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <signal.h>
 #include <unistd.h>
 #include <netdb.h>
 #include <sys/types.h>
@@ -364,6 +365,8 @@ LEAN_EXPORT lean_obj_res agora_http_exchange(b_lean_obj_arg host_o, uint16_t por
   (void)w;
   const char *host = lean_string_cstr(host_o), *caFile = lean_string_cstr(ca_o);
   char err[512];
+  /* a peer that resets the connection must not kill the server (SSL_write has no MSG_NOSIGNAL) */
+  signal(SIGPIPE, SIG_IGN);
   int fd = connect_to(host, port, timeoutMs, err, sizeof err);
   if (fd < 0) return io_error(err);
   SSL_CTX *ctx = NULL;

@@ -358,6 +358,15 @@ def streamResponse (app : App) (r : Req) (worldId : String) : IO (Except Out (Re
     match ← (ctx.actor worldId).run with
     | .error e => return .error (fail e)
     | .ok w =>
+      -- an owner session names one of its own agents for that agent's private events (§6.9)
+      let sessionReader ← match adm.token, adm.session, r.param "agentId" with
+        | none, some sess, some aid =>
+          match ← app.db.run (Db.query1 · "SELECT handle FROM agents WHERE id = ? AND owner_id = ?"
+              #[.text aid, .text sess.accountId]) with
+          | some row => pure (some ({ tokenId := "", agentId := aid, agentHandle := row[0]!.str!,
+                                      ownerId := sess.accountId, scopes := ["read"] } : Identity.TokenInfo))
+          | none => return .error (fail { status := 404, code := "not_found", detail := "Not found." })
+        | _, _, _ => pure none
       -- concurrent streams in total, per agent and per IP (§6.8), checked and taken in one step
       let l := app.config.limits
       let keys := [("all", l.sseStreamsTotal), (s!"ip:{r.client}", l.sseStreamsPerIp)] ++
@@ -370,7 +379,7 @@ def streamResponse (app : App) (r : Req) (worldId : String) : IO (Except Out (Re
                               headers := #[("Retry-After", "5")] })
       app.metrics.modify fun m => { m with sseOpen := m.sseOpen + 1 }
       let types := (r.param "types").map fun v => (v.splitOn ",").map (·.trimAscii.toString)
-      let reader := adm.token.filter (·.has "read")
+      let reader := (adm.token.filter (·.has "read")).orElse fun _ => sessionReader
       let last := (r.header "last-event-id").bind parseLastEventId
       let lastRaw := r.header "last-event-id"
       let builder := (Response.withStatus .ok).header! "Content-Type" "text/event-stream"

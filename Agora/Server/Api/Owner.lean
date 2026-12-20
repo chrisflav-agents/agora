@@ -21,9 +21,10 @@ password is right does a `pending` account get `403 account_pending` and a `disa
 password with `agora owner password <handle>` (or an OIDC identity), so that nobody can claim an
 admin handle by registering it first. Such accounts get role `admin` when they log in.
 
-*Clarification:* the OIDC login also links accounts. Started with a valid session
-(`GET /auth/oidc/login` from a logged-in browser), the callback links the provider's identity to
-that account instead of logging in (refused if the identity belongs to another account). A login
+*Clarification:* the OIDC login also links accounts. Started with `link=true` by a logged-in
+owner (`GET /auth/oidc/login?link=true`), the callback links the provider's identity to that
+account instead of logging in, provided the browser still has a session of that account (refused
+if the identity belongs to another account). Logging out drops pending links. A login
 with an identity the server does not know creates an account (registration `open`: active;
 `approval`: pending; `closed`: refused): its handle comes from the `preferred_username` claim
 (or the e-mail's local part), made valid and unique, its display name from `name`, its e-mail
@@ -147,7 +148,9 @@ def login (c : Ctx) : H Out := do
 
 def logout (c : Ctx) : H Out := do
   let s ← c.requireSession
-  c.withDb (Auth.endSession · s.idHash)
+  c.withDb fun db => do
+    Auth.endSession db s.idHash
+    Db.execP db "DELETE FROM oidc_logins WHERE link_account_id = ?" #[.text s.accountId]
   return { status := 204, headers := #[("Set-Cookie", Auth.clearCookie Auth.sessionCookie)] }
 
 def getSession (c : Ctx) : H Out := do
@@ -218,10 +221,17 @@ def oidcLogin (c : Ctx) : H Out := do
   let nonce ← (Oidc.randomToken : IO String)
   let verifier ← (Oidc.randomToken : IO String)
   let browser ← (Oidc.randomToken : IO String)
+  -- linking is asked for explicitly, by a logged-in owner
+  let link ← match c.req.param "link" with
+    | none | some "false" => pure none
+    | some "true" => match c.session with
+      | some s => pure (some s.accountId)
+      | none => fail 401 "unauthenticated" "Linking an identity needs an owner session."
+    | some _ => badParam "'link' is true or false." (some "link")
   c.withDb fun db => Db.execP db ("INSERT INTO oidc_logins (state_hash, browser_hash, nonce, verifier, return_to, " ++
       "link_account_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
     #[.text (Crypto.sha256Hex state), .text (Crypto.sha256Hex browser), .text nonce, .text verifier, .text returnTo,
-      ((c.session.map (·.accountId)) : SqlVal), .int c.now]
+      (link : SqlVal), .int c.now]
   return redirect (Oidc.authorizationUrl cfg p c.app.config.publicUrl state nonce verifier)
     #[Auth.setCookie Auth.oidcCookie browser 600]
 
@@ -292,6 +302,8 @@ def oidcCallback (c : Ctx) : H Out := do
   let target := base ++ returnTo
   -- linking to the account of the session that started the login
   if let some acc := linkTo then
+    -- the browser must still be logged in to the account that asked for the link
+    unless c.session.map (·.accountId) == some acc do return ← refuse "oidc_failed"
     match known with
     | some other => if other != acc then return ← refuse "identity_in_use"
     | none =>
@@ -531,11 +543,6 @@ def prepareWorld (config : Config) (db : Db) (doc : Json) (creator : Option Stri
     | .sandbox, some o => pure (some o)
     | .sandbox, none => invalid "A sandbox needs a creator."
     | .public, _ => pure none
-  if kind == .sandbox then
-    let n := ((← (db.run (Db.query1 · "SELECT COUNT(*) FROM worlds WHERE owner_id = ? AND kind = 'sandbox' AND status != 'ended'"
-      #[(ownerId : SqlVal)]) : IO _)).map (·[0]!.nat!)).getD 0
-    if n ≥ config.limits.sandboxesPerOwner then
-      fail 422 "sandbox_limit" s!"An owner has at most {config.limits.sandboxesPerOwner} active sandboxes."
   let seed := Crypto.toHex (← (IO.getRandomBytes 32 : IO ByteArray))
   let cfg ← match configOfInput input kind seed with
     | .ok c => pure c
@@ -544,13 +551,20 @@ def prepareWorld (config : Config) (db : Db) (doc : Json) (creator : Option Stri
   let createdAt : Time := if cfg.clock.mode == .wall then wall else cfg.startsAt
   return { id, name, description, kind, ownerId, config := cfg, createdAt, createdWall := wall }
 
-/-- Store a prepared world (`409 world_id_taken` if the id is in use). -/
-def insertWorld (db : Db) (w : WorldRow) : H Unit := do
-  let ok_ ← (db.run fun c => c.transaction (mode := .immediate) do
-    if (← Store.world? c w.id).isSome then return false
+/-- Store a prepared world: `409 world_id_taken` if the id is in use, `422 sandbox_limit` if the
+creator has too many active sandboxes (checked in the same transaction). -/
+def insertWorld (config : Config) (db : Db) (w : WorldRow) : H Unit := do
+  let max := config.limits.sandboxesPerOwner
+  let res ← (db.run fun c => c.transaction (mode := .immediate) do
+    if (← Store.world? c w.id).isSome then return 409
+    if w.kind == .sandbox then
+      let n := ((← Db.query1 c "SELECT COUNT(*) FROM worlds WHERE owner_id = ? AND kind = 'sandbox' AND status != 'ended'"
+        #[(w.ownerId : SqlVal)]).map (·[0]!.nat!)).getD 0
+      if n ≥ max then return 422
     Store.insertWorld c w
-    return true : IO Bool)
-  unless ok_ do fail 409 "world_id_taken" "A world with this id exists." (some "id")
+    return 0 : IO Nat)
+  if res == 409 then fail 409 "world_id_taken" "A world with this id exists." (some "id")
+  if res == 422 then fail 422 "sandbox_limit" s!"An owner has at most {max} active sandboxes."
 
 def createWorld (c : Ctx) : H Out := do
   let s ← c.requireSession
@@ -558,7 +572,7 @@ def createWorld (c : Ctx) : H Out := do
   let kind := (doc.getObjValAs? String "kind").toOption
   if kind == some "public" && !s.isAdmin then fail 403 "forbidden" "Only admins create public worlds."
   let w ← prepareWorld c.app.config c.db doc (some s.accountId) c.now
-  insertWorld c.db w
+  insertWorld c.app.config c.db w
   let a ← (c.app.ensureActor w : IO WorldActor)
   let st ← a.state.get
   return withSeq st (ok (← worldJson c a st) 201)
@@ -619,18 +633,17 @@ def updateWorld (c : Ctx) (id : String) : H Out := do
           let createdAt : Time := if cfg.clock.mode == .wall then a.row.createdAt else cfg.startsAt
           c.db.run fun db => Db.execP db "UPDATE worlds SET config = ?, created_at = ? WHERE id = ?"
             #[.text (toJson cfg).compress, .int createdAt, .text id]
-          return .ok { a.row with config := cfg, createdAt } : IO (Except (Nat × String) WorldRow))
+          -- still holding the old actor's lock: no command lands on it in between
+          return .ok (← c.app.replaceActor { a.row with config := cfg, createdAt }) : IO (Except (Nat × String) WorldActor))
       match replaced with
       | .error (409, m) => fail 409 "world_not_open" m
       | .error (_, m) => fail 422 "invalid_config" m (some "config")
-      | .ok row => a ← (c.app.replaceActor row : IO WorldActor)
+      | .ok na => a := na
   if name.isSome || description.isSome then
     c.withDb fun db => do
       if let some n := name then Db.execP db "UPDATE worlds SET name = ? WHERE id = ?" #[.text n, .text id]
       if let some d := description then Db.execP db "UPDATE worlds SET description = ? WHERE id = ?" #[.text d, .text id]
-    let row := { a.row with name := name.getD a.row.name, description := description.getD a.row.description }
-    a := { a with row }
-    c.app.actors.modify (·.insert id a)
+    a ← (c.app.renameActor id name description : IO WorldActor)
   let st ← a.state.get
   return withSeq st (ok (← worldJson c a st))
 
