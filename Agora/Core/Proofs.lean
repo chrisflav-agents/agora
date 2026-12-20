@@ -16,6 +16,20 @@ The theorems §5.7 lists, checked by `lake build`:
 - `Conservation.totalCash_apply_fill_pair` and `Conservation.totalShares_apply_fill_pair`:
   applying the two fills of an execution to a world state preserves I1 (total cash) and I2
   (total shares of every AG), stated on the real `WorldState` and `apply`.
+
+And, for valuation, bonds, dividends and liquidation (§3.4, §3.6.1, §3.7, §3.10):
+
+- `Conservation.totalCash_apply_transfer`, `…_bondBought`, `…_bondRedeemed`: cash transfers
+  (grants, order fees, liquidation shares, cash in lieu), buying and redeeming bonds preserve I1;
+  `Conservation.totalShares_apply_sharesTransferred`: moving shares in a liquidation preserves I2;
+- `bond_value_le_payout`, `bond_value_at_maturity`, `bond_value_mono`, `bond_early_le_principal`:
+  a bond's value grows with time up to its payout, which it reaches at maturity; an early
+  redemption pays at most the principal;
+- `tax_le_gross`: the dividend withholding tax never exceeds the dividend;
+- `distribution_le`: the pro-rata shares of a liquidation never exceed what the AG has, so the
+  bank's remainder is never negative;
+- `valuationPrice_le_bvps`, `valuationPrice_le_mark`: holdings are valued at most at the
+  issuer's previous book value and at most at the mark.
 -/
 
 namespace Agora.Proofs
@@ -664,6 +678,178 @@ theorem totalShares_apply_fill_pair (s : WorldState) (seq₁ seq₂ : Nat) (t₁
     rw [e1]; simp only [sharesDelta]; split <;> omega
   exact_mod_cast this
 
+/-! ### Transfers, bonds and liquidation in kind (§3.7, §3.10) -/
+
+/-- Two changes of cash, `−a` at `k₁` and `+a` at `k₂`, leave the total unchanged. -/
+theorem sumOver_cash_move (t : TreeMap HolderId Holder) (k₁ k₂ : HolderId) (a : Int)
+    (f g : Holder → Holder) (hf : ∀ h, (f h).cash = h.cash - a) (hg : ∀ h, (g h).cash = h.cash + a)
+    (h₁ : ∃ v, t[k₁]? = some v) (h₂ : ∃ v, t[k₂]? = some v) :
+    sumOver (·.cash) ((t.modify k₁ f).modify k₂ g) = sumOver (·.cash) t := by
+  obtain ⟨V₁, hV₁⟩ := h₁
+  obtain ⟨V₂, hV₂⟩ := modify_some t k₂ k₁ f h₂
+  rw [sumOver_modify _ _ _ _ V₂ hV₂, sumOver_modify _ _ _ _ V₁ hV₁, hf, hg]
+  omega
+
+/-- **A cash transfer preserves I1.** -/
+theorem totalCash_apply_transfer (s : WorldState) (seq : Nat) (time : Time) (src dst : HolderId)
+    (amt : Nat) (r : TransferReason) (hs : ∃ v, s.holders[src]? = some v)
+    (hd : ∃ v, s.holders[dst]? = some v) :
+    Invariants.totalCash (s.apply ⟨seq, time, .cashTransferred src dst amt r⟩) =
+      Invariants.totalCash s := by
+  rw [totalCash_eq, totalCash_eq]
+  exact sumOver_cash_move _ _ _ amt _ _ (fun _ => rfl) (fun _ => rfl) hs hd
+
+/-- **Buying a bond preserves I1**: the principal moves to the bank. -/
+theorem totalCash_apply_bondBought (s : WorldState) (seq : Nat) (time : Time) (h : HolderId)
+    (b : Bond) (hh : ∃ v, s.holders[h]? = some v) (hb : ∃ v, s.holders[HolderId.bank]? = some v) :
+    Invariants.totalCash (s.apply ⟨seq, time, .bondBought h b⟩) = Invariants.totalCash s := by
+  rw [totalCash_eq, totalCash_eq]
+  exact sumOver_cash_move _ _ _ b.principal _ _ (fun _ => rfl)
+    (fun _ => by simp [Holder.creditCash]) hh hb
+
+/-- **Redeeming a bond preserves I1**: the bank pays the holder. -/
+theorem totalCash_apply_bondRedeemed (s : WorldState) (seq : Nat) (time : Time) (h : HolderId)
+    (id : BondId) (r : RedemptionReason) (amt : Nat) (hh : ∃ v, s.holders[h]? = some v)
+    (hb : ∃ v, s.holders[HolderId.bank]? = some v) :
+    Invariants.totalCash (s.apply ⟨seq, time, .bondRedeemed h id r amt⟩) = Invariants.totalCash s := by
+  rw [totalCash_eq, totalCash_eq]
+  simp only [WorldState.apply, WorldState.applyBody, WorldState.modifyHolder]
+  split <;>
+    exact sumOver_cash_move s.holders h HolderId.bank (-(amt : Int)) _ _
+      (fun x => by simp only; omega) (fun x => by simp only; omega) hh hb
+/-- Changing one holder's term by `−a` and another's (or the same one's, afterwards) by `+a` leaves
+a sum over the holders unchanged. -/
+theorem sumOver_move (w : Holder → Int) (t : TreeMap HolderId Holder) (k₁ k₂ : HolderId) (a : Int)
+    (f g : Holder → Holder) (V₁ : Holder) (h₁ : t[k₁]? = some V₁) (hf : w (f V₁) = w V₁ - a)
+    (hg : ∀ h, w (g h) = w h + a) (h₂ : ∃ v, t[k₂]? = some v) :
+    sumOver w ((t.modify k₁ f).modify k₂ g) = sumOver w t := by
+  obtain ⟨V₂, hV₂⟩ := modify_some t k₂ k₁ f h₂
+  rw [sumOver_modify _ _ _ _ V₂ hV₂, sumOver_modify _ _ _ _ V₁ h₁, hf, hg]
+  omega
+
+/-- **Moving shares between holders preserves I2** (the distribution in kind of §3.10), provided
+the source holds them. -/
+theorem totalShares_apply_sharesTransferred (s : WorldState) (seq : Nat) (time : Time)
+    (src dst : HolderId) (sym X : Symbol) (q : Nat) (S : Holder) (hs : s.holders[src]? = some S)
+    (hd : ∃ v, s.holders[dst]? = some v) (hq : q ≤ S.position sym) :
+    Invariants.totalShares (s.apply ⟨seq, time, .sharesTransferred src dst sym q⟩) X =
+      Invariants.totalShares s X := by
+  have : (Invariants.totalShares (s.apply ⟨seq, time, .sharesTransferred src dst sym q⟩) X : Int) =
+      Invariants.totalShares s X := by
+    rw [totalShares_eq, totalShares_eq]
+    exact sumOver_move (fun h => (h.position X : Int)) s.holders src dst
+      (if sym = X then (q : Int) else 0) _ _ S hs
+      (by
+        show ((S.setPosition sym (S.position sym - q)).position X : Int) = _
+        rw [position_setPosition]
+        by_cases h : sym = X
+        · subst h; simp only [ite_true]; omega
+        · simp [h])
+      (fun H => by
+        show ((H.setPosition sym (H.position sym + q)).position X : Int) = _
+        rw [position_setPosition]
+        by_cases h : sym = X
+        · subst h; simp
+        · simp [h])
+      hd
+  exact_mod_cast this
 end Conservation
+
+/-! ## Bonds (§3.7) -/
+
+theorem toNat_md (m : Nat) (d : Int) (hd : 0 ≤ d) : ((m : Int) * d).toNat = m * d.toNat := by
+  rw [Int.toNat_mul (by omega) hd]; simp
+
+theorem toNat_pos (d : Int) (hd : 0 < d) : 0 < d.toNat := by
+  have := Int.toNat_of_nonneg (Int.le_of_lt hd); omega
+
+theorem bond_elapsed_le (b : Bond) (d : Int) (t : Time) (hd : 0 ≤ d) :
+    (min (t - b.boughtAt) (b.maturityDays * d)).toNat ≤ b.maturityDays * d.toNat := by
+  rw [← toNat_md _ _ hd]
+  exact Int.toNat_le_toNat (by omega)
+
+/-- A bond is never worth more than its payout at maturity. -/
+theorem bond_value_le_payout (b : Bond) (d : Int) (t : Time) (hd : 0 < d) :
+    b.valueAt d t ≤ b.payout := by
+  unfold Bond.valueAt Bond.payout
+  dsimp only
+  apply Nat.add_le_add_left
+  calc b.principal * b.rateBpsPerDay * (min (t - b.boughtAt) (↑b.maturityDays * d)).toNat / (10000 * d.toNat)
+      ≤ b.principal * b.rateBpsPerDay * (b.maturityDays * d.toNat) / (10000 * d.toNat) :=
+        Nat.div_le_div_right (Nat.mul_le_mul_left _ (bond_elapsed_le b d t (by omega)))
+    _ = b.principal * b.rateBpsPerDay * b.maturityDays / 10000 := by
+        rw [← Nat.mul_assoc, Nat.mul_div_mul_right _ _ (toNat_pos d hd)]
+
+/-- At and after maturity a bond is worth exactly its payout. -/
+theorem bond_value_at_maturity (b : Bond) (d : Int) (t : Time) (hd : 0 < d)
+    (ht : b.maturesAt d ≤ t) : b.valueAt d t = b.payout := by
+  simp only [Bond.maturesAt] at ht
+  unfold Bond.valueAt Bond.payout
+  dsimp only
+  have hmin : min (t - b.boughtAt) (↑b.maturityDays * d) = ↑b.maturityDays * d := by
+    simp only [Time] at *; omega
+  rw [hmin, toNat_md _ _ (by omega), ← Nat.mul_assoc, Nat.mul_div_mul_right _ _ (toNat_pos d hd)]
+
+/-- A bond's value grows with time. -/
+theorem bond_value_mono (b : Bond) (d : Int) {t₁ t₂ : Time} (h : t₁ ≤ t₂) :
+    b.valueAt d t₁ ≤ b.valueAt d t₂ := by
+  unfold Bond.valueAt
+  dsimp only
+  apply Nat.add_le_add_left
+  apply Nat.div_le_div_right
+  apply Nat.mul_le_mul_left
+  exact Int.toNat_le_toNat (by simp only [Time] at *; omega)
+
+/-- An early redemption never pays more than the principal. -/
+theorem bond_early_le_principal (b : Bond) (p : Bps) : b.earlyAmount p ≤ b.principal := by
+  unfold Bond.earlyAmount; omega
+
+/-! ## Dividends (§3.6.1) and liquidation (§3.10) -/
+
+/-- The withholding tax never exceeds the gross dividend (for rates up to 100 %). -/
+theorem tax_le_gross (gross : Nat) (bps : Bps) (h : bps ≤ 10000) : bpsCeil gross bps ≤ gross := by
+  simp only [bpsCeil, ceilDiv, show (10000 : Nat) ≠ 0 by decide, ite_false]
+  have : gross * bps ≤ gross * 10000 := Nat.mul_le_mul_left _ h
+  have := (Nat.div_lt_iff_lt_mul (k := 10000) (x := gross * bps + 10000 - 1) (y := gross + 1) (by decide)).2
+    (by rw [Nat.add_mul]; omega)
+  omega
+
+theorem add_div_le (a b c : Nat) : a / c + b / c ≤ (a + b) / c := by
+  rcases Nat.eq_zero_or_pos c with h0 | h0
+  · simp [h0]
+  · apply (Nat.le_div_iff_mul_le h0).2
+    rw [Nat.add_mul]
+    exact Nat.add_le_add (Nat.div_mul_le_self a c) (Nat.div_mul_le_self b c)
+
+/-- **Liquidation shares (§3.10 step 3).** Giving each of the holders of `ps` (together at most
+`O` shares) `⌊c · p / O⌋` never hands out more than `c`: the remainder for the bank is never
+negative. This holds for the cash and for every holding distributed in kind. -/
+theorem distribution_le (c O : Nat) (ps : List Nat) (h : ps.sum ≤ O) :
+    (ps.map fun p => c * p / O).sum ≤ c := by
+  have key : ∀ (qs : List Nat), (qs.map fun p => c * p / O).sum ≤ c * qs.sum / O := by
+    intro qs
+    induction qs with
+    | nil => simp
+    | cons q qs ih =>
+      simp only [List.map_cons, List.sum_cons]
+      calc c * q / O + (qs.map fun p => c * p / O).sum ≤ c * q / O + c * qs.sum / O :=
+            Nat.add_le_add_left ih _
+        _ ≤ (c * q + c * qs.sum) / O := add_div_le _ _ _
+        _ = c * (q + qs.sum) / O := by rw [Nat.mul_add]
+  calc (ps.map fun p => c * p / O).sum ≤ c * ps.sum / O := key ps
+    _ ≤ c * O / O := Nat.div_le_div_right (Nat.mul_le_mul_left _ h)
+    _ ≤ c := by
+      rcases Nat.eq_zero_or_pos O with h0 | h0
+      · simp [h0]
+      · exact Nat.le_of_eq (Nat.mul_div_cancel _ h0)
+
+/-! ## Valuation (§3.4.2) -/
+
+/-- Holdings are never valued above the issuer's previous book value. -/
+theorem valuationPrice_le_bvps (mark : Nat) (bvps : Int) :
+    Valuation.valuationPrice mark bvps ≤ bvps.toNat := Nat.min_le_right _ _
+
+theorem valuationPrice_le_mark (mark : Nat) (bvps : Int) :
+    Valuation.valuationPrice mark bvps ≤ mark := Nat.min_le_left _ _
 
 end Agora.Proofs

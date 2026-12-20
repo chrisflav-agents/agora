@@ -128,6 +128,7 @@ def applyBody (s : WorldState) (time : Time) : EventBody → WorldState
   | .lowNavDaysCounted sym n => s.modifyCompany sym ({ · with lowNavDays := n })
   | .companyLiquidated sym _ =>
     let s := { s with holders := s.holders.map fun _ (h : Holder) => (h.setPosition sym 0).setReserved sym 0 }
+    let s := s.modifyInstrument sym ({ · with volatility := none })
     s.modifyCompany sym fun c =>
       { c with status := .liquidated, issued := 0, pendingDividend := none,
                liquidatedAt := some time }

@@ -3,9 +3,11 @@ import Agora.Core.Step
 /-!
 # Public market data (docs/design.md §4.9)
 
-Pure views of the state: the instrument list, the aggregated book, the indicative auction
-price, and candles computed from executions. No order or holder identity appears in them.
-The auction history with its supply and demand curves is the `AuctionCleared` events.
+Pure views of the state: the instrument list with the figures of the last valuation point, the
+aggregated book, the indicative auction price, candles computed from executions, the holdings
+notices and the leaderboard. No order or holder identity appears in them, except in the holdings
+notices (≥ 3 %, §3.12). The auction history with its supply and demand curves is the
+`AuctionCleared` events.
 -/
 
 namespace Agora.MarketData
@@ -19,6 +21,12 @@ structure InstrumentSummary where
   markPrice : Nat
   refPrice : Nat
   bvpsCents : Int
+  navCents : Int
+  /-- `markPrice · outstanding`, informational only. -/
+  marketCapCents : Int
+  score : Int
+  cumulativeDividendsPerShareCents : Nat
+  status : CompanyStatus
   issued : Nat
   treasury : Nat
   outstanding : Nat
@@ -30,7 +38,10 @@ def summary (s : WorldState) (sym : Symbol) : Option InstrumentSummary := do
   let i ← s.instrument? sym
   return { symbol := sym, name := c.name, phase := s.phaseOf sym,
            lastPrice := i.lastTrade.map (·.2), markPrice := c.mark, refPrice := i.refPrice,
-           bvpsCents := c.bvpsPrev, issued := c.issued, treasury := s.treasury sym,
+           bvpsCents := c.bvpsPrev, navCents := c.nav,
+           marketCapCents := (c.mark * s.outstanding sym : Nat), score := c.score,
+           cumulativeDividendsPerShareCents := c.cumDividendsPerShare, status := c.status,
+           issued := c.issued, treasury := s.treasury sym,
            outstanding := s.outstanding sym, halted := i.halted }
 
 def instruments (s : WorldState) : Array InstrumentSummary :=
@@ -96,5 +107,14 @@ def candles (execs : Array Execution) (intervalMs : Nat) : Array Candle := Id.ru
       out := out.push { start, open_ := e.price, high := e.price, low := e.price,
                         close := e.price, volume := e.qty }
   return out
+
+/-- Holders with at least 3 % of an AG's issued shares at the last valuation point (§3.12),
+the bank's leftover shares included (§3.10). -/
+def holdingsNotices (s : WorldState) (sym : Symbol) : Array HoldingsNotice :=
+  ((s.valuation.companies.find? (·.symbol == sym)).map (·.notices)).getD #[]
+
+/-- The leaderboard as of the last valuation point (§3.5): ranked AGs first, then the
+unranked ones; `final` once the season has ended. -/
+def leaderboard (s : WorldState) : Valuation := s.valuation
 
 end Agora.MarketData
