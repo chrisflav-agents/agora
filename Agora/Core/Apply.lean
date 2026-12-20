@@ -166,6 +166,7 @@ def applyBody (s : WorldState) (time : Time) : EventBody → WorldState
   | .houseTurn next => { s with schedule := { s.schedule with nextHouseTurn := next } }
   | .prngAdvanced g => { s with prng := g }
   | .clockAdvanced _ => s
+  | .houseOrderRejected .. => s
 
 /-- Apply one event (§5.1): total, no validation. -/
 def apply (s : WorldState) (e : Event) : WorldState :=

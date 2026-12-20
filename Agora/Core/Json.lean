@@ -46,7 +46,7 @@ deriving instance ToJson, FromJson for HolderKind, Bond, Holder, CompanyStatus, 
   Company, Side, OrderType, TimeInForce, OrderStatus, Order, Phase, BookKey, Execution,
   VolatilityAuction, Instrument, WorldStatus, BumpKey, PendingKey, PendingAction, ClientKey,
   Schedule, IdCounters, WorldState
-deriving instance ToJson, FromJson for Actor, PlaceOrder, Command, Envelope
+deriving instance ToJson, FromJson for Actor, PlaceOrder, Command, Envelope, ErrorCode
 deriving instance ToJson, FromJson for CancelReason, TransferReason, AuctionKind, CurvePoint,
   ScheduleUpdate, EventBody
 

@@ -65,14 +65,16 @@ def validateOrder (s : WorldState) (now : Time) (p : PlaceOrder) : Except Reject
     reject .invalidRequest "clientOrderId must be 1–64 characters of [A-Za-z0-9._:-]" "clientOrderId"
   if s.openClientIds.contains ⟨p.holder, p.clientOrderId⟩ then
     reject .idempotencyConflict "an open order already has this clientOrderId" "clientOrderId"
-  if p.quantity < 1 || p.quantity > cfg.rules.maxOrderQty || p.quantity > c.issued then
-    reject .quantityOutOfRange
-      s!"quantity must be between 1 and {min cfg.rules.maxOrderQty c.issued}" "quantity"
+  -- the founding fund's offer is exempt from the size limit and the collar (Clarification, §5.8.2)
+  let fundSell := p.holder == HolderId.ipo && p.side == .sell
+  let maxQty := if fundSell then c.issued else min cfg.rules.maxOrderQty c.issued
+  if p.quantity < 1 || p.quantity > maxQty then
+    reject .quantityOutOfRange s!"quantity must be between 1 and {maxQty}" "quantity"
   let ref := inst.refPrice
   let limit ← match p.type, p.limitPrice with
     | .limit, some l =>
       if !validPrice l then reject .invalidTick s!"{l} is not a valid price on the tick grid" "limitPrice"
-      if !withinCollar ref l cfg.rules.orderCollarBps then
+      if !fundSell && !withinCollar ref l cfg.rules.orderCollarBps then
         reject .priceOutsideCollar s!"the limit must be within the collar around {ref}" "limitPrice"
       pure l
     | .limit, none => reject .invalidRequest "a limit order needs limitPrice" "limitPrice"

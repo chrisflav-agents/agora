@@ -1,4 +1,4 @@
-import Agora.Core.State
+import Agora.Core.Command
 
 /-!
 # Events (docs/design.md §5.5)
@@ -81,6 +81,8 @@ inductive EventBody where
   | fill (orderId : OrderId) (holder : HolderId) (symbol : Symbol) (side : Side) (price qty : Nat)
       (fee issueFee : Nat) (releasedCash : Nat)
   | volatilityInterruption (symbol : Symbol) (price : Nat) (auction : VolatilityAuction)
+  /-- A house agent's order failed validation; nothing changes, but the attempt is on record. -/
+  | houseOrderRejected (order : PlaceOrder) (code : ErrorCode) (message : String)
   | tradingHalted (symbol : Option Symbol) (reason : String)
   | tradingResumed (symbol : Option Symbol)
   | worldDayStarted (dayStart : Time) (nextDay : Time)

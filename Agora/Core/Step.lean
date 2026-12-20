@@ -198,31 +198,53 @@ def ipoAllowance (s : WorldState) (c : Company) (t : Time) : Nat :=
   let total := s.config.economics.initialShares
   min total (ceilDiv (n * total * s.config.economics.ipoReleaseBpsPerDay) 10000)
 
-/-- Place a house order; rejected orders are dropped silently (§5.8). -/
+/-- Place a house order. A rejected house order is recorded as `HouseOrderRejected` (§5.8). -/
 def houseOrder (p : PlaceOrder) : M Unit := do
   let s ← state
   match s.validateOrder (← now) p with
   | .ok o => acceptOrder o
-  | .error _ => pure ()
+  | .error r => emit (.houseOrderRejected p r.code r.message)
 
-/-- The founding fund's turn for one AG: keep its offer at `roundUp(max(P₀, BVPS))` and offer
-the allowance released so far. -/
+/-- The prefix of the client order ids of the founding fund's offer in `sym`. -/
+def ipoOfferPrefix (sym : Symbol) : String := s!"ipo-{sym}-"
+
+/-- Whether `o` is the founding fund's offer in `sym` (as opposed to an order a house actor placed
+by command). -/
+def isIpoOffer (sym : Symbol) (o : Order) : Bool :=
+  o.holder == HolderId.ipo && o.symbol == sym && o.side == .sell &&
+    o.clientOrderId.startsWith (ipoOfferPrefix sym)
+
+/-- The founding fund's turn for one AG (§5.8.2): it keeps one sell order at
+`roundUp(max(P₀, BVPS))` for the allowance released so far minus what it sold. When the price or
+the quantity is no longer right, the order is cancelled and replaced by one order for the full
+amount: at once in call mode, and in continuous mode as soon as the cancel takes effect after
+the speed bump (`bump` calls this again). The offer is exempt from the collar and `maxOrderQty`
+(Clarification, §5.8.2). -/
 def ipoTurnFor (sym : Symbol) : M Unit := do
   let s ← state
   if s.status != .open then return
   let some c := s.company? sym | return
   if c.status != .active then return
+  -- a halt or a freeze cancels the offer and refuses new orders; the fund waits for the resume
+  if ((s.instrument? sym).map (·.halted)).getD true || (s.holder HolderId.ipo).frozen then return
   let price := roundUp (max c.initialPrice c.bvpsPrev.toNat)
-  for o in s.ordersOf HolderId.ipo do
-    if o.symbol == sym && o.limit != price && !(s.cancelLocked (← now)) then requestCancel o
-  let s ← state
-  let c := (s.company? sym).get!
-  let offered := (s.ordersOf HolderId.ipo).foldl
-    (fun acc o => if o.symbol == sym then acc + o.remaining else acc) 0
-  let extra := ipoAllowance s c (← now) - c.ipoSold - offered
-  if extra > 0 then
-    houseOrder { holder := HolderId.ipo, clientOrderId := s!"ipo-{sym}-{s.nextIds.accept}",
-                 symbol := sym, side := .sell, quantity := extra, limitPrice := some price }
+  let mine := (s.ordersOf HolderId.ipo).filter (·.symbol == sym)
+  let offers := mine.filter (isIpoOffer sym)
+  -- a replacement waits until the cancel of the previous offer has taken effect
+  if offers.any (·.cancelRequestedAt.isSome) then return
+  let others := (mine.filter fun o => o.side == .sell && !isIpoOffer sym o).foldl
+    (fun acc o => acc + o.remaining) 0
+  let target := ipoAllowance s c (← now) - c.ipoSold - others
+  if let [o] := offers then
+    if o.limit == price && o.remaining == target then return
+  if !offers.isEmpty then
+    if s.cancelLocked (← now) then return
+    for o in offers do requestCancel o
+    if ((← state).ordersOf HolderId.ipo).any (isIpoOffer sym) then return
+  if target > 0 then
+    let s ← state
+    houseOrder { holder := HolderId.ipo, clientOrderId := s!"{ipoOfferPrefix sym}{s.nextIds.accept}",
+                 symbol := sym, side := .sell, quantity := target, limitPrice := some price }
 
 /-- A house turn (§5.8). In 2a only the founding fund acts. -/
 def houseTurn : M Unit := do
@@ -371,7 +393,12 @@ def bump (key : PendingKey) (a : PendingAction) : M Unit := do
     -- `apply` removes the queue entry of every order that leaves the state, so the order exists
     let _ := key
     activate id
-  | .cancel id => cancelId id .user
+  | .cancel id =>
+    let o? := (← state).order? id
+    cancelId id .user
+    -- the founding fund replaces its offer as soon as the old one is gone
+    if let some o := o? then
+      if isIpoOffer o.symbol o then ipoTurnFor o.symbol
 
 def runDue : Due → M Unit
   | .openWorld => openWorld
