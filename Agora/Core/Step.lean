@@ -1,0 +1,570 @@
+import Agora.Core.Apply
+import Agora.Core.Rules
+import Agora.Core.Continuous
+import Agora.Core.Schedule
+import Agora.Core.Auction
+
+/-!
+# Deciding commands (§5.1, §5.4)
+
+`decide` turns a command into events. It first does everything that was due up to the
+envelope's time (as `Tick` would), then the command, then whatever became due at that same time
+(a speed bump of 0 ms). Every event is applied as soon as it is produced, so later decisions of
+the same step see its effect; `step` returns the events and the resulting state, and folding
+`apply` over the events reproduces that state (invariant I11).
+
+Random draws come from a copy of the PRNG; a step that drew ends with one `PrngAdvanced` event.
+-/
+
+namespace Agora
+
+open Std
+
+/-- The context of a decision in progress. -/
+structure Ctx where
+  st : WorldState
+  events : Array Event := #[]
+  prng : Prng
+  now : Time
+
+abbrev M := StateM Ctx
+
+namespace Engine
+
+def state : M WorldState := return (← get).st
+def now : M Time := return (← get).now
+
+def emit (b : EventBody) : M Unit :=
+  modify fun c =>
+    let e : Event := { seq := c.st.seq + 1, time := c.now, body := b }
+    { c with st := c.st.apply e, events := c.events.push e }
+
+/-- A uniform draw from `[lo, hi]`. -/
+def draw (lo hi : Int) : M Int := do
+  let c ← get
+  let (x, g) := c.prng.range lo hi
+  set { c with prng := g }
+  return x
+
+def withPrng {α} (f : Prng → α × Prng) : M α := do
+  let c ← get
+  let (x, g) := f c.prng
+  set { c with prng := g }
+  return x
+
+/-! ## Orders -/
+
+/-- Cancel an order now, releasing its reservations. -/
+def cancelNow (o : Order) (reason : CancelReason) : M Unit :=
+  emit (.orderCancelled o.id reason (if o.side == .buy then o.reservedCash else 0)
+    (if o.side == .sell then o.remaining else 0))
+
+def cancelId (id : OrderId) (reason : CancelReason) : M Unit := do
+  if let some o := (← state).order? id then cancelNow o reason
+
+/-- Accept a validated order: in continuous mode with the speed bump (§4.7.4), in call mode
+open at once. Charges the order fee (§3.8). -/
+def acceptOrder (o : Order) : M Unit := do
+  let s ← state
+  let t ← now
+  let fee := if (s.holder o.holder).kind == .company then s.config.economics.orderFeeCents else 0
+  let o ← if s.config.matching.mode == .continuous then do
+      let m := s.config.matching.continuous
+      let d ← draw m.speedBumpMinMs m.speedBumpMaxMs
+      let last := (s.lastEffectiveAt.get? (s.bumpKeyOf o.holder)).getD t
+      pure { o with effectiveAt := max (t + d) last, status := .pending }
+    else pure { o with effectiveAt := t, status := .open }
+  emit (.orderAccepted o)
+  if fee > 0 then emit (.cashTransferred o.holder HolderId.bank fee .orderFee)
+
+/-- Request a cancel: immediate in call mode, through the speed bump in continuous mode. -/
+def requestCancel (o : Order) : M Unit := do
+  let s ← state
+  if s.config.matching.mode == .continuous then
+    if o.cancelRequestedAt.isSome then return
+    let t ← now
+    let m := s.config.matching.continuous
+    let d ← draw m.speedBumpMinMs m.speedBumpMaxMs
+    let last := (s.lastEffectiveAt.get? (s.bumpKeyOf o.holder)).getD t
+    emit (.cancelRequested o.id (max (t + d) last) s.nextIds.accept)
+  else cancelNow o .user
+
+/-- The fill events of one execution of `q` shares at `p` (§4.8). Sellers' fees are capped at
+the proceeds, so that a sale never costs more than it brings (Clarification, §4.8). -/
+def fillEvents (o : Order) (p q : Nat) : EventBody :=
+  let n := p * q
+  match o.side with
+  | .buy =>
+    .fill o.id o.holder o.symbol .buy p q (fee o.feeBps n) 0 (q * reservePerShare o.feeBps o.limit)
+  | .sell =>
+    let f := min (fee o.feeBps n) n
+    let i := min (fee o.issueFeeBps n) (n - f)
+    .fill o.id o.holder o.symbol .sell p q f i 0
+
+/-- Start a volatility auction for `sym` around `reference` (§4.7.5). -/
+def startVolatility (sym : Symbol) (price reference : Nat) : M Unit := do
+  let s ← state
+  let t ← now
+  let m := s.config.matching.continuous
+  emit (.volatilityInterruption sym price
+    { startedAt := t, scheduledAt := t + m.volatilityAuctionSeconds * 1000, reference,
+      band := Band.around reference (2 * m.staticBandBps) })
+
+/-- Continuous matching of an order that has just taken effect (§4.7.2–4.7.5). -/
+def matchIncoming (id : OrderId) : M Unit := do
+  let s ← state
+  let some o := s.order? id | return
+  let plan := planMatch s o
+  let mut interrupted := false
+  for st in plan do
+    match st with
+    | .selfTrade r => cancelId r .selfTrade
+    | .trade r p q =>
+      let s ← state
+      let some ro := s.order? r | continue
+      let some io := s.order? id | continue
+      let tid := s.nextIds.trade
+      let (b, sl) := if io.side == .buy then (io, ro) else (ro, io)
+      emit (.tradeExecuted tid o.symbol p q b.id sl.id)
+      emit (fillEvents b p q)
+      emit (fillEvents sl p q)
+    | .interrupt p =>
+      interrupted := true
+      let inst := ((← state).instrument? o.symbol).get!
+      startVolatility o.symbol p inst.staticRef
+  if o.tif == .ioc then
+    if let some io := (← state).order? id then cancelNow io .ioc
+  let _ := interrupted
+
+/-- A pending order takes effect: it enters the book, and matches if its instrument is in the
+continuous phase. -/
+def activate (id : OrderId) : M Unit := do
+  let s ← state
+  let some o := s.order? id | return
+  emit (.orderActivated id)
+  if s.phaseOf o.symbol == .continuous then matchIncoming id
+
+/-! ## Auctions -/
+
+def toAOrder (o : Order) : Auction.AOrder := { id := o.id, limit := o.limit, qty := o.remaining }
+
+/-- Clear one instrument's auction (§4.4, §4.5). `band = none` is an opening auction: candidates
+between the lowest and highest limit, and the price must lie within `staticCheck`, otherwise
+nothing executes. Returns the clearing price if anything executed. -/
+def clearInstrument (kind : AuctionKind) (sym : Symbol) (band : Option Band)
+    (staticCheck : Option Band := none) : M (Option Nat) := do
+  let s ← state
+  let some inst := s.instrument? sym | return none
+  let open_ := (s.ordersIn sym).filter (·.status == .open)
+  let buys := (open_.filter (·.side == .buy)).toArray.map toAOrder
+  let sells := (open_.filter (·.side == .sell)).toArray.map toAOrder
+  let aid := s.nextIds.auction
+  let band? := match band with
+    | some b => some b
+    | none => Auction.openingBand buys sells
+  let some b := band? | do
+    emit (.auctionCleared aid kind sym none 0 ⟨0, 0⟩ #[] #[])
+    return none
+  let curve := (Auction.curve buys sells b).map fun (p, d, x) => { price := p, demand := d, supply := x }
+  let result := Auction.clearingPrice buys sells b inst.refPrice
+  let result := match result, staticCheck with
+    | some r, some chk => if chk.contains r.price then some r else none
+    | r, _ => r
+  match result with
+  | none =>
+    emit (.auctionCleared aid kind sym none 0 b curve #[])
+    return none
+  | some r =>
+    let bAlloc ← withPrng (Auction.allocate true (Auction.executable true buys r.price) r.volume)
+    let sAlloc ← withPrng (Auction.allocate false (Auction.executable false sells r.price) r.volume)
+    let allocs := (bAlloc ++ sAlloc).filter (·.a > 0) |>.map (fun x => (x.id, x.a))
+    emit (.auctionCleared aid kind sym (some r.price) r.volume b curve allocs.toArray)
+    for (id, q) in allocs do
+      if let some o := (← state).order? id then emit (fillEvents o r.price q)
+    return some r.price
+
+/-- Expire the open `ioc` orders of an instrument after its auction (§4.2). -/
+def expireIoc (sym : Symbol) : M Unit := do
+  for o in (← state).ordersIn sym do
+    if o.tif == .ioc && o.status == .open then cancelNow o .expired
+
+/-! ## The founding fund (§3.3, §5.8.2) -/
+
+/-- The founding fund's cumulative sales allowance at `t` (§3.3). -/
+def ipoAllowance (s : WorldState) (c : Company) (t : Time) : Nat :=
+  let start := max c.foundedAt s.config.startsAt
+  let d := s.config.dayMs
+  let n : Nat := if t < start then 0 else ((t - start) / d).toNat + 1
+  let total := s.config.economics.initialShares
+  min total (ceilDiv (n * total * s.config.economics.ipoReleaseBpsPerDay) 10000)
+
+/-- Place a house order. A rejected house order is recorded as `HouseOrderRejected` (§5.8). -/
+def houseOrder (p : PlaceOrder) : M Unit := do
+  let s ← state
+  match s.validateOrder (← now) p with
+  | .ok o => acceptOrder o
+  | .error r => emit (.houseOrderRejected p r.code r.message)
+
+/-- The prefix of the client order ids of the founding fund's offer in `sym`. -/
+def ipoOfferPrefix (sym : Symbol) : String := s!"ipo-{sym}-"
+
+/-- Whether `o` is the founding fund's offer in `sym` (as opposed to an order a house actor placed
+by command). -/
+def isIpoOffer (sym : Symbol) (o : Order) : Bool :=
+  o.holder == HolderId.ipo && o.symbol == sym && o.side == .sell &&
+    o.clientOrderId.startsWith (ipoOfferPrefix sym)
+
+/-- The founding fund's turn for one AG (§5.8.2): it keeps one sell order at
+`roundUp(max(P₀, BVPS))` for the allowance released so far minus what it sold. When the price or
+the quantity is no longer right, the order is cancelled and replaced by one order for the full
+amount: at once in call mode, and in continuous mode as soon as the cancel takes effect after
+the speed bump (`bump` calls this again). The offer is exempt from the collar and `maxOrderQty`
+(Clarification, §5.8.2). -/
+def ipoTurnFor (sym : Symbol) : M Unit := do
+  let s ← state
+  if s.status != .open then return
+  let some c := s.company? sym | return
+  if c.status != .active then return
+  -- a halt or a freeze cancels the offer and refuses new orders; the fund waits for the resume
+  if ((s.instrument? sym).map (·.halted)).getD true || (s.holder HolderId.ipo).frozen then return
+  let price := roundUp (max c.initialPrice c.bvpsPrev.toNat)
+  let mine := (s.ordersOf HolderId.ipo).filter (·.symbol == sym)
+  let offers := mine.filter (isIpoOffer sym)
+  -- a replacement waits until the cancel of the previous offer has taken effect
+  if offers.any (·.cancelRequestedAt.isSome) then return
+  let others := (mine.filter fun o => o.side == .sell && !isIpoOffer sym o).foldl
+    (fun acc o => acc + o.remaining) 0
+  let target := ipoAllowance s c (← now) - c.ipoSold - others
+  if let [o] := offers then
+    if o.limit == price && o.remaining == target then return
+  if !offers.isEmpty then
+    if s.cancelLocked (← now) then return
+    for o in offers do requestCancel o
+    if ((← state).ordersOf HolderId.ipo).any (isIpoOffer sym) then return
+  if target > 0 then
+    let s ← state
+    houseOrder { holder := HolderId.ipo, clientOrderId := s!"{ipoOfferPrefix sym}{s.nextIds.accept}",
+                 symbol := sym, side := .sell, quantity := target, limitPrice := some price }
+
+/-- A house turn (§5.8). In 2a only the founding fund acts. -/
+def houseTurn : M Unit := do
+  for sym in (← state).companies.keys do ipoTurnFor sym
+
+/-! ## Scheduled work -/
+
+def scheduleNow (phase : Phase) (round : Nat) (next : Time) : ScheduleUpdate :=
+  { phase, round, nextPhaseAt := next }
+
+/-- If an instrument returns to continuous trading with a crossed book (a banded auction could
+not clear it), its volatility auction is extended around the band edge the book presses on
+(Clarification, §4.7.5). -/
+def checkCrossed (sym : Symbol) (lastBand : Option Band) : M Unit := do
+  let s ← state
+  let some inst := s.instrument? sym | return
+  if s.phaseOf sym != .continuous || !inst.crossed then return
+  let ref := match lastBand with
+    | some b =>
+      if inst.bestBid.getD 0 > b.hi then b.hi
+      else if inst.bestAsk.getD maxPrice < b.lo then b.lo
+      else inst.staticRef
+    | none => inst.staticRef
+  startVolatility sym ((inst.bestBid.getD ref + inst.bestAsk.getD ref) / 2 |> roundDown) ref
+
+def openWorld : M Unit := do
+  let s ← state
+  let t := s.config.startsAt
+  let sched := match s.config.matching.mode with
+    | .call => scheduleNow .callAuction 1 (s.roundAt 1)
+    | .continuous =>
+      let (ph, next) := s.continuousPhaseAt t
+      scheduleNow ph 1 next
+  emit (.worldOpened sched (s.dayStartOf t + s.config.dayMs)
+    (t + s.config.house.turnSeconds * 1000))
+  houseTurn
+
+def drawMarket : M Unit := do
+  let s ← state
+  let (kind, re) := match s.schedule.marketPhase with
+    | .openingAuction => (AuctionKind.opening, s.config.matching.continuous.randomEndSeconds)
+    | .closingAuction => (.closing, s.config.matching.continuous.randomEndSeconds)
+    | _ => (.call, s.config.matching.call.randomEndSeconds)
+  let u ← draw 0 (re * 1000)
+  emit (.auctionScheduled kind none s.schedule.nextPhaseAt (s.schedule.nextPhaseAt + u))
+
+def listedSymbols (s : WorldState) : List Symbol :=
+  s.instruments.keys.filter fun sym => ((s.company? sym).map (·.status == .active)).getD false
+
+def clearMarket : M Unit := do
+  let s ← state
+  let t ← now
+  let m := s.config.matching.continuous
+  match s.schedule.marketPhase with
+  | .openingAuction =>
+    for sym in listedSymbols s do
+      if (← state).phaseOf sym != .openingAuction then continue
+      let inst := ((← state).instrument? sym).get!
+      let some (_, some chk) := (← state).auctionBands sym | continue
+      match ← clearInstrument .opening sym none (some chk) with
+      | some _ => expireIoc sym
+      | none =>
+        -- an opening price outside the static band: extend as a volatility auction (§4.7.1)
+        let st ← state
+        let buys := ((st.ordersIn sym).filter (fun o => o.side == .buy && o.status == .open)).toArray.map toAOrder
+        let sells := ((st.ordersIn sym).filter (fun o => o.side == .sell && o.status == .open)).toArray.map toAOrder
+        let unbanded := match Auction.openingBand buys sells with
+          | some b => Auction.clearingPrice buys sells b inst.refPrice
+          | none => none
+        let prevClose := inst.closePrice.getD (((← state).company? sym).map (·.initialPrice)).get!
+        if let some r := unbanded then startVolatility sym r.price prevClose
+        else expireIoc sym
+    let st ← state
+    emit (.phaseChanged none (scheduleNow .continuous st.schedule.round
+      (st.nextDayOffset t ((m.closeSecondOfDay - m.closingAuctionSeconds) * 1000))))
+    for sym in listedSymbols (← state) do checkCrossed sym none
+    houseTurn
+  | .closingAuction =>
+    for sym in listedSymbols s do
+      if (← state).phaseOf sym != .closingAuction then continue
+      let some (band, _) := (← state).auctionBands sym | continue
+      let _ ← clearInstrument .closing sym band
+      expireIoc sym
+    let st ← state
+    emit (.phaseChanged none (scheduleNow .closed st.schedule.round
+      (st.nextDayOffset t ((m.openSecondOfDay - m.openingAuctionSeconds) * 1000))))
+    houseTurn
+  | _ =>
+    -- a call-mode round (§4.6)
+    for sym in listedSymbols s do
+      if (← state).phaseOf sym != .callAuction then continue
+      let some (band, _) := (← state).auctionBands sym | continue
+      let _ ← clearInstrument .call sym band
+    for o in (← state).orders.values do
+      if o.tif == .ioc && o.status == .open then cancelNow o .expired
+    let st ← state
+    let n := st.schedule.round + 1
+    emit (.phaseChanged none (scheduleNow .callAuction n (st.roundAt n)))
+    houseTurn
+
+def drawVolatility (sym : Symbol) : M Unit := do
+  let s ← state
+  let some va := (s.instrument? sym).bind (·.volatility) | return
+  let u ← draw 0 (s.config.matching.continuous.randomEndSeconds * 1000)
+  emit (.auctionScheduled .volatility (some sym) va.scheduledAt (va.scheduledAt + u))
+
+def clearVolatility (sym : Symbol) : M Unit := do
+  let s ← state
+  let some va := (s.instrument? sym).bind (·.volatility) | return
+  let _ ← clearInstrument .volatility sym (some va.band)
+  expireIoc sym
+  checkCrossed sym (some va.band)
+  houseTurn
+
+def marketPhase : M Unit := do
+  let s ← state
+  let m := s.config.matching.continuous
+  let t := s.schedule.nextPhaseAt
+  match s.schedule.marketPhase with
+  | .continuous =>
+    -- instruments in a volatility auction join the closing auction (Clarification, §4.7.5)
+    for (sym, i) in s.instruments do
+      if i.volatility.isSome then
+        emit (.phaseChanged (some sym) (scheduleNow .closingAuction s.schedule.round t))
+    emit (.phaseChanged none (scheduleNow .closingAuction s.schedule.round
+      (s.dayStartOf t + m.closeSecondOfDay * 1000)))
+  | _ =>
+    emit (.phaseChanged none (scheduleNow .openingAuction s.schedule.round
+      (s.dayStartOf t + m.openSecondOfDay * 1000)))
+
+/-- The world-day boundary: `day` orders expire (§4.2). -/
+def dayBoundary : M Unit := do
+  let s ← state
+  for o in s.orders.values do
+    if o.tif == .day then cancelNow o .expired
+  emit (.worldDayStarted s.schedule.nextDay (s.schedule.nextDay + s.config.dayMs))
+
+def continuousHouseTurn : M Unit := do
+  houseTurn
+  let s ← state
+  emit (.houseTurn (s.schedule.nextHouseTurn + s.config.house.turnSeconds * 1000))
+
+def bump (key : PendingKey) (a : PendingAction) : M Unit := do
+  match a with
+  | .activate id =>
+    -- `apply` removes the queue entry of every order that leaves the state, so the order exists
+    let _ := key
+    activate id
+  | .cancel id =>
+    let o? := (← state).order? id
+    cancelId id .user
+    -- the founding fund replaces its offer as soon as the old one is gone
+    if let some o := o? then
+      if isIpoOffer o.symbol o then ipoTurnFor o.symbol
+
+def runDue : Due → M Unit
+  | .openWorld => openWorld
+  | .bump k a => bump k a
+  | .drawMarket => drawMarket
+  | .clearMarket => clearMarket
+  | .drawVolatility sym => drawVolatility sym
+  | .clearVolatility sym => clearVolatility sym
+  | .marketPhase => marketPhase
+  | .dayBoundary => dayBoundary
+  | .houseTurn => continuousHouseTurn
+
+/-- Do everything due up to and including `target`, deadline by deadline. -/
+def advanceTo (target : Time) : M Unit := do
+  for _ in [0:10000000] do
+    let some (t, d) := (← state).nextDue | return
+    if t > target then return
+    let c ← get
+    set { c with now := max c.now t }
+    runDue d
+  return
+
+/-! ## Commands -/
+
+def lift {α} (x : Except Rejection α) : ExceptT Rejection M α := liftExcept x
+
+def requireAdmin (env : Envelope) : Except Rejection Unit :=
+  match env.actor with
+  | .admin _ => pure ()
+  | _ => reject .forbidden "this command needs an admin"
+
+/-- Whether the actor may act for `holder`. -/
+def authorize (s : WorldState) (env : Envelope) (holder : HolderId) : Except Rejection Unit :=
+  match env.actor with
+  | .agent a _ => if s.agents.get? a == some holder then pure ()
+                  else reject .notFound "unknown holder" "holder"
+  | .house name => if name == holder && (s.holder? holder).isSome then pure ()
+                   else reject .forbidden "a house agent acts only for its own fund"
+  | _ => reject .forbidden "only agents and house agents trade"
+
+def foundCompany (env : Envelope) (agentId ownerId name sym : String) : ExceptT Rejection M Unit := do
+  let s ← state
+  let t ← now
+  let cfg := s.config
+  match env.actor with
+  | .agent a o => if a != agentId || o != ownerId then lift (reject .forbidden "agents found their own AG")
+  | _ => lift (reject .forbidden "only agents found AGs")
+  if s.status == .ended then lift (reject .worldNotOpen "the world has ended")
+  if t > cfg.joinUntil then lift (reject .joinClosed "joining this world is closed")
+  if s.agents.contains agentId then lift (reject .alreadyJoined "the agent already founded an AG here")
+  let mine := s.companies.values.filter (·.ownerId == ownerId)
+  if mine.length ≥ cfg.rules.agentsPerOwner then
+    lift (reject .agentsPerOwner s!"at most {cfg.rules.agentsPerOwner} agents per owner in a world")
+  if name.length < 3 || name.length > 60 then
+    lift (reject .invalidRequest "name must have 3–60 characters" "name")
+  if s.companies.values.any (·.name.toLower == name.toLower) then
+    lift (reject .nameTaken "the name is taken" "name")
+  if !validSymbol sym then lift (reject .invalidRequest "symbol must match ^[A-Z]{3,5}$" "symbol")
+  if s.companies.contains sym then lift (reject .symbolTaken "the symbol is taken" "symbol")
+  let grant := cfg.economics.startingCashCents
+  if (s.holder HolderId.bank).cash - grant < -maxAmountCents then
+    lift (reject .amountLimit "the central bank's balance would exceed the amount limit")
+  let p0 := cfg.initialPrice
+  let c : Company := { symbol := sym, name, agentId, ownerId, foundedAt := t, initialPrice := p0,
+                       issued := 0, mark := p0, bvpsPrev := p0 }
+  emit (.companyFounded c)
+  emit (.cashTransferred HolderId.bank sym grant .grant)
+  emit (.sharesIssued sym cfg.economics.initialShares HolderId.ipo)
+  -- the founding fund offers the first allowance at once (Clarification, §3.3)
+  ipoTurnFor sym
+
+def cancelOrder (env : Envelope) (holder : HolderId) (id : OrderId) : ExceptT Rejection M Unit := do
+  let s ← state
+  lift (authorize s env holder)
+  if (s.holder holder).frozen then lift (reject .holderFrozen "the holder is frozen")
+  let some o := s.order? id | lift (reject .orderNotOpen "the order is not open" "orderId")
+  if o.holder != holder then lift (reject .orderNotOpen "the order is not open" "orderId")
+  if s.cancelLocked (← now) then lift (reject .cancelLocked "cancels are locked before the auction")
+  requestCancel o
+
+def cancelAll (env : Envelope) (holder : HolderId) (sym : Option Symbol) : ExceptT Rejection M Unit := do
+  let s ← state
+  lift (authorize s env holder)
+  if (s.holder holder).frozen then lift (reject .holderFrozen "the holder is frozen")
+  let os := (s.ordersOf holder).filter fun o => sym.all (· == o.symbol)
+  if !os.isEmpty && s.cancelLocked (← now) then
+    lift (reject .cancelLocked "cancels are locked before the auction")
+  for o in os do requestCancel o
+
+def halt (sym : Option Symbol) (reason : String) : ExceptT Rejection M Unit := do
+  let s ← state
+  if let some x := sym then
+    if !s.instruments.contains x then lift (reject .notFound "unknown symbol" "symbol")
+  for o in s.orders.values do
+    if sym.all (· == o.symbol) then cancelNow o .halt
+  emit (.tradingHalted sym reason)
+
+def resume (sym : Option Symbol) : ExceptT Rejection M Unit := do
+  let s ← state
+  if let some x := sym then
+    if !s.instruments.contains x then lift (reject .notFound "unknown symbol" "symbol")
+  emit (.tradingResumed sym)
+
+def freeze (h : HolderId) (reason : String) : ExceptT Rejection M Unit := do
+  let s ← state
+  if !s.holders.contains h then lift (reject .notFound "unknown holder" "holder")
+  for o in s.ordersOf h do cancelNow o .freeze
+  emit (.holderFrozen h reason)
+
+def command (env : Envelope) : ExceptT Rejection M Unit := do
+  match env.command with
+  | .foundCompany a o n sym => foundCompany env a o n sym
+  | .placeOrder p =>
+    let s ← state
+    lift (authorize s env p.holder)
+    let o ← lift (s.validateOrder (← now) p)
+    acceptOrder o
+  | .cancelOrder h id => cancelOrder env h id
+  | .cancelAll h sym => cancelAll env h sym
+  | .tick => pure ()
+  | .advanceClock to =>
+    let s ← state
+    if s.config.clock.mode != .manual then
+      lift (reject .clockNotManual "the world's clock is not manual")
+    if to < (← now) then lift (reject .invalidRequest "the clock cannot go back" "to")
+    advanceTo to
+    modify fun c => { c with now := to }
+    emit (.clockAdvanced to)
+  | .halt sym reason => lift (requireAdmin env); halt sym reason
+  | .resume sym => lift (requireAdmin env); resume sym
+  | .freeze h reason => lift (requireAdmin env); freeze h reason
+  | .unfreeze h =>
+    lift (requireAdmin env)
+    if !(← state).holders.contains h then lift (reject .notFound "unknown holder" "holder")
+    emit (.holderUnfrozen h)
+  | .disqualify sym reason =>
+    lift (requireAdmin env)
+    if !(← state).companies.contains sym then lift (reject .notFound "unknown symbol" "symbol")
+    emit (.companyDisqualified sym reason)
+  | .adjustConfig patch =>
+    lift (requireAdmin env)
+    match ((← state).config.patch patch).validate with
+    | .ok () => emit (.configAdjusted patch)
+    | .error msg => lift (reject .invalidConfig msg)
+
+end Engine
+
+open Engine in
+/-- Decide a command (§5.4): the events it produces, and the state after them. -/
+def step (s : WorldState) (env : Envelope) : Except Rejection (Array Event × WorldState) :=
+  if env.time < s.time then
+    reject .invalidRequest "world time must not go backwards"
+  else
+    let run : ExceptT Rejection M Unit := do
+      advanceTo env.time
+      modify fun c => { c with now := env.time }
+      command env
+      advanceTo (← now)
+      let c ← get
+      if c.prng != c.st.prng then emit (.prngAdvanced c.prng)
+    match run.run.run { st := s, prng := s.prng, now := s.time } with
+    | (.ok (), c) => .ok (c.events, c.st)
+    | (.error r, _) => .error r
+
+/-- `decide` of §5.4: the events of a command. -/
+def decide (s : WorldState) (env : Envelope) : Except Rejection (Array Event) :=
+  (step s env).map (·.1)
+
+end Agora

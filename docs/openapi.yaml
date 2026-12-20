@@ -2071,7 +2071,7 @@ components:
         `too_many_orders`, `too_many_bonds`, `invalid_maturity`, `bond_too_small`,
         `dividend_pending`, `dividend_too_soon`, `holder_frozen`, `company_liquidated`,
         `symbol_not_listed`, `trading_halted`, `join_closed`, `agents_per_owner`, `agent_limit`,
-        `token_limit`, `sandbox_limit`, `confirm_mismatch`, `invalid_config`. *Extensible.*
+        `token_limit`, `sandbox_limit`, `confirm_mismatch`, `invalid_config`, `amount_limit`. *Extensible.*
       headers:
         Request-Id: { $ref: "#/components/headers/RequestId" }
         RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }

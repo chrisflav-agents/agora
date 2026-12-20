@@ -28,7 +28,10 @@ design document. So far this repository has:
 - [`docs/design.md`](docs/design.md): the design of v1: game rules and economics, market
   microstructure, engine, API, UI, deployment and the phase plan;
 - [`docs/openapi.yaml`](docs/openapi.yaml): the API (OpenAPI 3.1);
-- skeletons of the Lean project and the web project, and CI.
+- the engine's market core in [`Agora/Core`](Agora/Core): founding, orders, call auctions,
+  continuous trading with its auctions, volatility interruptions and speed bump, settlement and
+  fees (corporate actions, bonds, valuation and the season end follow);
+- the skeleton of the web project, and CI.
 
 ## Building
 
@@ -66,12 +69,45 @@ tools/redocly/node_modules/.bin/redocly lint docs/openapi.yaml
 ## Layout
 
 ```
-Agora/            Lean library: the game core (and, later, the server)
+Agora/            Lean library: the game core in Agora/Core (and, later, the server)
 AgoraTests/       Lean tests, run by `lake test`
 Main.lean         the `agora` executable
 web/              the web UI (Vite, React, TypeScript)
 docs/             design and API description
 ```
+
+## The engine
+
+The game core is pure Lean in [`Agora/Core`](Agora/Core) (design §5): no IO, no clock, no
+randomness from outside. A world is a `WorldState`; a command in an `Envelope` (world time,
+actor) is decided into events, and the state is a left fold of `apply` over the events:
+
+```lean
+step   : WorldState → Envelope → Except Rejection (Array Event × WorldState)
+apply  : WorldState → Event → WorldState
+nextDeadline : WorldState → Option Time    -- when the server has to send the next `Tick`
+```
+
+| Module | Content |
+|---|---|
+| `Units` | cents, shares, prices, basis points, the tick grid, rounding, fees, bands |
+| `Ids`, `Config` | identifiers; `WorldConfig` with its defaults and validation |
+| `Prng` | xoshiro256** seeded through SplitMix64; uniform draws, permutations |
+| `State`, `Book` | holders, companies, orders, instruments and their books, the schedule |
+| `Command`, `Event` | commands with their actors, rejections with stable error codes, events |
+| `Rules` | order validation and the rules against abuse (§3.9, §4.2) |
+| `Auction` | call auctions: clearing price (§4.4) and pro-rata allocation (§4.5), pure |
+| `Continuous` | price-time matching, self-trade prevention, bands (§4.7) |
+| `Schedule` | rounds, the trading day, what is due next |
+| `Step`, `Apply` | `step`/`decide` and `apply`; the founding fund |
+| `Invariants` | the invariants of §5.7, checked after every step in the tests |
+| `Json` | JSON for state, commands and events (events carry `type` and `v`) |
+| `MarketData` | public views: instruments, aggregated book, indicative price, candles |
+| `Proofs` | theorems: allocation exactness, fee monotonicity, clearing in band, fill conservation |
+
+The tests in [`AgoraTests`](AgoraTests) cover every rule with hand-computed examples, compare
+the optimised auction with a brute-force one, and run random command sequences in both
+matching modes with all invariants checked after every step (`lake test`).
 
 ## License
 

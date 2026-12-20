@@ -1,0 +1,380 @@
+import Std.Data.TreeMap
+import Agora.Core.Units
+import Agora.Core.Ids
+import Agora.Core.Config
+import Agora.Core.Prng
+
+/-!
+# World state (docs/design.md §5.3)
+
+Every map is an ordered `Std.TreeMap`, so iteration order (and with it every result and the
+JSON encoding) is deterministic. Closed orders are not kept: they live in the event log.
+-/
+
+namespace Agora
+
+open Std
+
+inductive HolderKind where
+  | company
+  | house
+  | bank
+  deriving Repr, BEq, Inhabited, DecidableEq
+
+/-- A central-bank bond (§3.7). Bonds are bought and redeemed from 2b on; the type is here so that
+holders do not change shape. -/
+structure Bond where
+  id : BondId
+  principal : Nat
+  rateBpsPerDay : Nat
+  maturityDays : Nat
+  boughtAt : Time
+  deriving Repr, BEq, Inhabited
+
+/-- Anything that holds cash and shares in a world (§3.2). -/
+structure Holder where
+  id : HolderId
+  kind : HolderKind
+  /-- The owner of the agent controlling the holder; `none` for house funds and the bank. -/
+  ownerId : Option OwnerId := none
+  cash : Int := 0
+  /-- Cash set aside for open buy orders (and, from 2b on, declared dividends). -/
+  reservedCash : Int := 0
+  positions : TreeMap Symbol Nat := {}
+  reservedShares : TreeMap Symbol Nat := {}
+  bonds : TreeMap BondId Bond := {}
+  frozen : Bool := false
+  deriving Inhabited
+
+namespace Holder
+
+def position (h : Holder) (sym : Symbol) : Nat := h.positions.getD sym 0
+def reserved (h : Holder) (sym : Symbol) : Nat := h.reservedShares.getD sym 0
+def availableCash (h : Holder) : Int := h.cash - h.reservedCash
+def availableShares (h : Holder) (sym : Symbol) : Nat := h.position sym - h.reserved sym
+
+/-- Set a position, dropping zero entries so that equal states have equal maps. -/
+def setPosition (h : Holder) (sym : Symbol) (n : Nat) : Holder :=
+  { h with positions := if n = 0 then h.positions.erase sym else h.positions.insert sym n }
+
+def setReserved (h : Holder) (sym : Symbol) (n : Nat) : Holder :=
+  { h with reservedShares :=
+      if n = 0 then h.reservedShares.erase sym else h.reservedShares.insert sym n }
+
+end Holder
+
+inductive CompanyStatus where
+  | active
+  | liquidated
+  deriving Repr, BEq, Inhabited, DecidableEq
+
+/-- A declared, unpaid dividend (§3.6.1; used from 2b on). -/
+structure PendingDividend where
+  perShareCents : Nat
+  declaredAt : Time
+  reservedCents : Nat
+  deriving Repr, BEq, Inhabited
+
+/-- An AG (§3.3). The valuation fields (`mark`, `bvpsPrev`, …) start at `P₀`. -/
+structure Company where
+  symbol : Symbol
+  name : String
+  agentId : AgentId
+  ownerId : OwnerId
+  foundedAt : Time
+  /-- `P₀ = startingCashCents / initialShares`. -/
+  initialPrice : Nat
+  issued : Nat
+  status : CompanyStatus := .active
+  disqualified : Bool := false
+  mark : Nat
+  bvpsPrev : Int
+  cumDividendsPerShare : Nat := 0
+  pendingDividend : Option PendingDividend := none
+  /-- `(time, quantity)` of every issue in the trailing 7-day window (§3.6.2). -/
+  issueHistory : Array (Time × Nat) := #[]
+  lowNavDays : Nat := 0
+  /-- Shares the founding fund has sold so far (§3.3). -/
+  ipoSold : Nat := 0
+  deriving Repr, BEq, Inhabited
+
+inductive Side where
+  | buy
+  | sell
+  deriving Repr, BEq, Inhabited, DecidableEq
+
+def Side.opposite : Side → Side
+  | .buy => .sell
+  | .sell => .buy
+
+inductive OrderType where
+  | limit
+  | market
+  deriving Repr, BEq, Inhabited, DecidableEq
+
+inductive TimeInForce where
+  | gtc
+  | day
+  | ioc
+  deriving Repr, BEq, Inhabited, DecidableEq
+
+/-- The states an order can have while it is in the world state (§4.2). Final states
+(`filled`, `cancelled`, `expired`) are only in events. -/
+inductive OrderStatus where
+  | pending
+  | «open»
+  deriving Repr, BEq, Inhabited, DecidableEq
+
+/-- An order as the engine keeps it (§4.2, §5.3). -/
+structure Order where
+  id : OrderId
+  clientOrderId : String
+  holder : HolderId
+  symbol : Symbol
+  side : Side
+  type : OrderType
+  /-- The limit price; for market orders the converted limit (§4.2). -/
+  limit : Price
+  quantity : Nat
+  filled : Nat := 0
+  tif : TimeInForce
+  acceptedAt : Time
+  effectiveAt : Time
+  /-- Acceptance sequence number: ties in time priority and in the speed-bump queue. -/
+  seq : Nat
+  /-- The trade fee rate in force at acceptance; fills are charged at it (§4.8, Clarification). -/
+  feeBps : Nat
+  /-- The issue fee rate, for sells of own treasury shares; 0 otherwise. -/
+  issueFeeBps : Nat := 0
+  /-- The remaining cash reservation (buys): `remaining · reservePerShare`. -/
+  reservedCash : Nat := 0
+  status : OrderStatus
+  cancelRequestedAt : Option Time := none
+  cancelEffectiveAt : Option Time := none
+  /-- Acceptance sequence number of the pending cancel (speed-bump queue key). -/
+  cancelSeq : Option Nat := none
+  deriving Repr, BEq, Inhabited
+
+def Order.remaining (o : Order) : Nat := o.quantity - o.filled
+
+/-- Phases of an instrument (§4.6, §4.7). -/
+inductive Phase where
+  | closed
+  | callAuction
+  | openingAuction
+  | continuous
+  | closingAuction
+  | volatilityAuction
+  | halted
+  deriving Repr, BEq, Inhabited, DecidableEq
+
+def Phase.isAuction : Phase → Bool
+  | .callAuction | .openingAuction | .closingAuction | .volatilityAuction => true
+  | _ => false
+
+/-- Book priority key: best price first, then earliest `effectiveAt`, then acceptance order
+(§4.7.2). Bid prices are stored negated so that one ascending order serves both sides. -/
+structure BookKey where
+  price : Int
+  effectiveAt : Int
+  seq : Nat
+  deriving Repr, BEq, Ord, Inhabited
+
+def BookKey.ofOrder (o : Order) : BookKey :=
+  { price := if o.side == .buy then -(o.limit : Int) else o.limit, effectiveAt := o.effectiveAt,
+    seq := o.seq }
+
+/-- One execution in an instrument: an auction clearing (`auctionId`) or a continuous trade. -/
+structure Execution where
+  time : Time
+  price : Nat
+  qty : Nat
+  auctionId : Option AuctionId := none
+  tradeId : Option TradeId := none
+  deriving Repr, BEq, Inhabited
+
+/-- A running volatility auction of one instrument (§4.7.5). -/
+structure VolatilityAuction where
+  startedAt : Time
+  /-- The end before the random extension. -/
+  scheduledAt : Time
+  /-- Drawn at `scheduledAt` (§4.6). -/
+  clearAt : Option Time := none
+  /-- The static reference the band is centred on. -/
+  reference : Nat
+  band : Band
+  deriving Repr, BEq, Inhabited
+
+/-- One listed AG's market (§4.1). -/
+structure Instrument where
+  symbol : Symbol
+  halted : Bool := false
+  volatility : Option VolatilityAuction := none
+  bids : TreeMap BookKey OrderId := {}
+  asks : TreeMap BookKey OrderId := {}
+  /-- §4.3: the most recent execution price, else `P₀`. -/
+  refPrice : Nat
+  /-- §4.7.5: the last auction price, else `P₀`. -/
+  staticRef : Nat
+  /-- The last closing price (continuous mode), `none` before the first close. -/
+  closePrice : Option Nat := none
+  lastTrade : Option (Time × Nat) := none
+  /-- Executions of the trailing mark window (§3.4.1). -/
+  executions : Array Execution := #[]
+  deriving Inhabited
+
+inductive WorldStatus where
+  | scheduled
+  | «open»
+  | ended
+  deriving Repr, BEq, Inhabited, DecidableEq
+
+/-- Speed-bump ordering key (§4.7.4): per owner; house funds per holder. -/
+inductive BumpKey where
+  | owner (id : OwnerId)
+  | holder (id : HolderId)
+  deriving Repr, BEq, Ord, Inhabited
+
+/-- Speed-bump queue key: `(effectiveAt, acceptance sequence)`. -/
+structure PendingKey where
+  effectiveAt : Time
+  seq : Nat
+  deriving Repr, BEq, Ord, Inhabited
+
+inductive PendingAction where
+  | activate (order : OrderId)
+  | cancel (order : OrderId)
+  deriving Repr, BEq, Inhabited
+
+/-- Index key of open client order ids (§5.3). -/
+structure ClientKey where
+  holder : HolderId
+  clientOrderId : String
+  deriving Repr, BEq, Ord, Inhabited
+
+/-- The engine's schedule (§4.6, §4.7, §5.6). -/
+structure Schedule where
+  /-- The market-wide phase: `closed` before opening; `callAuction` in call mode; the phase of
+  the trading day in continuous mode. -/
+  marketPhase : Phase := .closed
+  /-- Call mode: the next round `n` to clear. -/
+  round : Nat := 1
+  /-- Call mode: `scheduledAt` of the next round. Continuous mode: the next market-wide phase
+  change (start of an auction, or the scheduled end of the running auction). -/
+  nextPhaseAt : Time := 0
+  /-- The drawn clearing time of the running market-wide auction (call round, opening or
+  closing auction). -/
+  clearAt : Option Time := none
+  /-- The next world-day boundary. -/
+  nextDay : Time := 0
+  /-- Continuous mode: the next house turn (§5.8). -/
+  nextHouseTurn : Time := 0
+  deriving Repr, BEq, Inhabited
+
+structure IdCounters where
+  order : Nat := 1
+  auction : Nat := 1
+  trade : Nat := 1
+  bond : Nat := 1
+  /-- Acceptance sequence for orders and cancels. -/
+  accept : Nat := 1
+  deriving Repr, BEq, Inhabited
+
+/-- The state of one world (§5.3). -/
+structure WorldState where
+  config : WorldConfig
+  status : WorldStatus := .scheduled
+  /-- World time of the last event (monotonic). -/
+  time : Time
+  /-- Number of events applied. -/
+  seq : Nat := 0
+  prng : Prng
+  holders : TreeMap HolderId Holder := {}
+  companies : TreeMap Symbol Company := {}
+  /-- The AG each agent founded (one per agent and world). -/
+  agents : TreeMap AgentId Symbol := {}
+  instruments : TreeMap Symbol Instrument := {}
+  /-- Open and pending orders only. -/
+  orders : TreeMap OrderId Order := {}
+  openClientIds : TreeMap ClientKey OrderId := {}
+  lastEffectiveAt : TreeMap BumpKey Time := {}
+  /-- The speed-bump queue. -/
+  pending : TreeMap PendingKey PendingAction := {}
+  schedule : Schedule := {}
+  nextIds : IdCounters := {}
+  deriving Inhabited
+
+namespace WorldState
+
+/-- The initial state of a world created at world time `createdAt`: the bank and the founding
+fund, nothing else. Fails if the configuration is invalid. -/
+def init (cfg : WorldConfig) (createdAt : Time) : Except String WorldState := do
+  cfg.validate
+  let some prng := Prng.ofSeed cfg.seed | throw "invalid seed"
+  let bank : Holder := { id := HolderId.bank, kind := .bank }
+  let ipo : Holder := { id := HolderId.ipo, kind := .house }
+  return { config := cfg, time := createdAt,
+           prng,
+           holders := (({} : TreeMap HolderId Holder).insert bank.id bank).insert ipo.id ipo }
+
+def holder? (s : WorldState) (h : HolderId) : Option Holder := s.holders.get? h
+def holder (s : WorldState) (h : HolderId) : Holder :=
+  s.holders.getD h { id := h, kind := .house }
+def company? (s : WorldState) (sym : Symbol) : Option Company := s.companies.get? sym
+def instrument? (s : WorldState) (sym : Symbol) : Option Instrument := s.instruments.get? sym
+def order? (s : WorldState) (id : OrderId) : Option Order := s.orders.get? id
+
+def modifyHolder (s : WorldState) (h : HolderId) (f : Holder → Holder) : WorldState :=
+  { s with holders := s.holders.modify h f }
+def modifyCompany (s : WorldState) (sym : Symbol) (f : Company → Company) : WorldState :=
+  { s with companies := s.companies.modify sym f }
+def modifyInstrument (s : WorldState) (sym : Symbol) (f : Instrument → Instrument) : WorldState :=
+  { s with instruments := s.instruments.modify sym f }
+
+/-- The phase an instrument is in: halted and volatility auctions override the market phase. -/
+def phaseOf (s : WorldState) (sym : Symbol) : Phase :=
+  match s.instrument? sym with
+  | none => .closed
+  | some i =>
+    if i.halted then .halted
+    else if i.volatility.isSome then .volatilityAuction
+    else s.schedule.marketPhase
+
+/-- Who counts as one party for the same-owner rules (§3.9 rules 1, 3, 4): the owner, or, in a
+sandbox with `sameOwnerTrading` and for house funds and the bank, the holder itself. -/
+def partyOf (s : WorldState) (h : HolderId) : BumpKey :=
+  match (s.holder h).ownerId with
+  | some o => if s.config.sameOwnerTrading then .holder h else .owner o
+  | none => .holder h
+
+/-- The speed-bump key (§4.7.4): always per owner, house funds per holder. -/
+def bumpKeyOf (s : WorldState) (h : HolderId) : BumpKey :=
+  match (s.holder h).ownerId with
+  | some o => .owner o
+  | none => .holder h
+
+/-- Whether a holder is exempt from the stake and two-sided rules (house funds and the bank). -/
+def isHouseOrBank (s : WorldState) (h : HolderId) : Bool := (s.holder h).kind != .company
+
+/-- Open and pending orders of a holder. -/
+def ordersOf (s : WorldState) (h : HolderId) : List Order :=
+  s.orders.values.filter (·.holder == h)
+
+/-- Open and pending orders in a symbol. -/
+def ordersIn (s : WorldState) (sym : Symbol) : List Order :=
+  s.orders.values.filter (·.symbol == sym)
+
+/-- Treasury shares of an AG: its position in its own shares. -/
+def treasury (s : WorldState) (sym : Symbol) : Nat := (s.holder sym).position sym
+
+def issued (s : WorldState) (sym : Symbol) : Nat := ((s.company? sym).map (·.issued)).getD 0
+
+def outstanding (s : WorldState) (sym : Symbol) : Nat := s.issued sym - s.treasury sym
+
+/-- Start of the world day containing `t`; world days are `[k·d, (k+1)·d)` of world time. -/
+def dayStartOf (s : WorldState) (t : Time) : Time :=
+  let d := s.config.dayMs
+  t - t % d
+
+end WorldState
+end Agora
