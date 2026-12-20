@@ -281,9 +281,7 @@ def clearMarket : M Unit := do
     for sym in listedSymbols s do
       if (← state).phaseOf sym != .openingAuction then continue
       let inst := ((← state).instrument? sym).get!
-      let prevClose := inst.closePrice.getD
-        (((← state).company? sym).map (·.initialPrice)).get!
-      let chk := Band.around prevClose m.staticBandBps
+      let some (_, some chk) := (← state).auctionBands sym | continue
       match ← clearInstrument .opening sym none (some chk) with
       | some _ => expireIoc sym
       | none =>
@@ -294,6 +292,7 @@ def clearMarket : M Unit := do
         let unbanded := match Auction.openingBand buys sells with
           | some b => Auction.clearingPrice buys sells b inst.refPrice
           | none => none
+        let prevClose := inst.closePrice.getD (((← state).company? sym).map (·.initialPrice)).get!
         if let some r := unbanded then startVolatility sym r.price prevClose
         else expireIoc sym
     let st ← state
@@ -304,8 +303,8 @@ def clearMarket : M Unit := do
   | .closingAuction =>
     for sym in listedSymbols s do
       if (← state).phaseOf sym != .closingAuction then continue
-      let inst := ((← state).instrument? sym).get!
-      let _ ← clearInstrument .closing sym (some (Band.around inst.staticRef m.staticBandBps))
+      let some (band, _) := (← state).auctionBands sym | continue
+      let _ ← clearInstrument .closing sym band
       expireIoc sym
     let st ← state
     emit (.phaseChanged none (scheduleNow .closed st.schedule.round
@@ -315,8 +314,8 @@ def clearMarket : M Unit := do
     -- a call-mode round (§4.6)
     for sym in listedSymbols s do
       if (← state).phaseOf sym != .callAuction then continue
-      let inst := ((← state).instrument? sym).get!
-      let _ ← clearInstrument .call sym (some (Band.around inst.refPrice s.config.matching.call.bandBps))
+      let some (band, _) := (← state).auctionBands sym | continue
+      let _ ← clearInstrument .call sym band
     for o in (← state).orders.values do
       if o.tif == .ioc && o.status == .open then cancelNow o .expired
     let st ← state

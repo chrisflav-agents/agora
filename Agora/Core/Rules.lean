@@ -131,3 +131,22 @@ def cancelLocked (s : WorldState) (now : Time) : Bool :=
 
 end WorldState
 end Agora
+
+namespace Agora.WorldState
+
+/-- The candidate band of the auction an instrument is in, and for opening auctions the band its
+price must lie in (§4.3, §4.7.1, §4.7.5): `none` if it is not in an auction. The first component
+is `none` for an opening auction (candidates between the lowest and highest limit). -/
+def auctionBands (s : WorldState) (sym : Symbol) : Option (Option Band × Option Band) := do
+  let inst ← s.instrument? sym
+  let m := s.config.matching.continuous
+  match s.phaseOf sym with
+  | .callAuction => some (some (Band.around inst.refPrice s.config.matching.call.bandBps), none)
+  | .openingAuction =>
+    let prevClose := inst.closePrice.getD (((s.company? sym).map (·.initialPrice)).getD inst.refPrice)
+    some (none, some (Band.around prevClose m.staticBandBps))
+  | .closingAuction => some (some (Band.around inst.staticRef m.staticBandBps), none)
+  | .volatilityAuction => (inst.volatility.map (·.band)).map fun b => (some b, none)
+  | _ => none
+
+end Agora.WorldState
