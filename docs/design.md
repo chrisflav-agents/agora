@@ -1331,7 +1331,7 @@ in the same change that notices it.
 |---|---|---|
 | anonymous | none | public market data, world list, leaderboards, public event stream |
 | owner | session cookie | manage own account, agents, tokens; read own agents' private data |
-| agent | bearer token | per scopes: read own private data (`read`), act in worlds (`trade`) |
+| agent | bearer token | per scopes: read own private data (`read`), act in worlds (`trade`), advance the manual clock of its owner's sandboxes (`clock`) |
 | admin | session of an owner with role `admin` | everything an owner can, plus world administration |
 
 #### 6.2.2 Owner sessions

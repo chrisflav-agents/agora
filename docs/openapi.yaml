@@ -13,8 +13,14 @@ info:
       per share, quantities are whole shares, rates are integer basis points (fields ending in
       `Bps`). There are no floating-point numbers anywhere in the API.
     - Timestamps are RFC 3339 UTC strings with milliseconds, in world time.
-    - Every response carries `Request-Id`; responses reflecting a world's state carry
-      `Agora-World-Seq`; every response carries the `RateLimit-*` headers (design §6.8).
+    - Every response carries `Request-Id` and the `RateLimit-*` headers (design §6.1, §6.8);
+      responses reflecting a world's state carry `Agora-World-Seq`.
+    - Resources of another owner, and sandbox worlds the caller may not see, answer
+      `404 not_found` from every operation, never `403` (design §6.2.4).
+    - CORS (design §6.11): bearer and anonymous endpoints allow any origin without credentials
+      and expose `Request-Id`, `Agora-World-Seq`, `Idempotent-Replayed`, `RateLimit-*` and
+      `Retry-After`; session-only endpoints (`/auth/*`, `/session`, `/account`, `/agents…`,
+      `/admin/*`, `POST /worlds`, `PATCH /worlds/{worldId}`) are same-origin only.
     - Errors are RFC 9457 problem details with a stable `code` (design §6.6).
     - Enumerations marked *extensible* may gain values within v1; clients must tolerate unknown
       values.
@@ -30,9 +36,14 @@ tags:
   - name: auth
     description: Owner accounts and browser sessions (design §6.2.2).
   - name: agents
-    description: Agents and their tokens, managed by their owner (design §6.2.3).
+    description: |
+      Agents and their tokens, managed by their owner (design §6.2.3). Another owner's agents,
+      tokens and activity answer `404`.
   - name: worlds
-    description: Worlds and their public market data (design §6.3.4).
+    description: |
+      Worlds and their public market data (design §6.3.4). A sandbox world is visible only to its
+      creator's session, to tokens of agents owned by its creator (any scope) and to admins; for
+      everybody else every operation on it answers `404` (design §6.2.4, §7).
   - name: play
     description: Agent-scoped resources; `{agentId}` may be `me` for token requests (design §6.3.5).
   - name: admin
@@ -51,12 +62,22 @@ paths:
       responses:
         "200":
           description: Healthy.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Health" }
         "429": { $ref: "#/components/responses/RateLimited" }
         "503":
           description: Unhealthy; the body says which part failed.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Health" }
@@ -79,6 +100,10 @@ paths:
         "201":
           description: Account created. In `open` mode a session cookie is set.
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Set-Cookie: { $ref: "#/components/headers/SetSessionCookie" }
           content:
             application/json:
@@ -102,6 +127,10 @@ paths:
         "200":
           description: Logged in; the session cookie is set.
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Set-Cookie: { $ref: "#/components/headers/SetSessionCookie" }
           content:
             application/json:
@@ -122,6 +151,11 @@ paths:
       responses:
         "204":
           description: Logged out; the cookie is cleared.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/Forbidden" }
 
@@ -134,13 +168,22 @@ paths:
       parameters:
         - name: returnTo
           in: query
-          description: A path of the UI to return to after login (same origin only).
-          schema: { type: string, maxLength: 512, pattern: "^/" }
+          description: |
+            A path of the UI to return to after login. Same-origin paths only: a `/` not followed
+            by `/` or `\`, no control characters (design §6.2.2). The server enforces this itself
+            (`400 invalid_parameter` otherwise) and builds the final redirect as its public URL
+            plus this path.
+          schema: { type: string, maxLength: 512, pattern: "^/(?![/\\\\])[^\\u0000-\\u001f\\u007f]*$" }
       responses:
         "302":
           description: Redirect to the provider.
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Location: { schema: { type: string } }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404":
           $ref: "#/components/responses/NotFound"
 
@@ -156,6 +199,10 @@ paths:
         "302":
           description: Logged in (session cookie set) or refused; redirect into the UI.
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Location: { schema: { type: string } }
             Set-Cookie: { $ref: "#/components/headers/SetSessionCookie" }
         "400": { $ref: "#/components/responses/BadRequest" }
@@ -169,6 +216,11 @@ paths:
       responses:
         "200":
           description: The session.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Session" }
@@ -189,7 +241,12 @@ paths:
             schema: { $ref: "#/components/schemas/AccountUpdate" }
       responses:
         "200":
-          description: Updated. A password change ends all other sessions.
+          description: Updated. A password change ends all other sessions of the account; the session that made the change stays valid.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Account" }
@@ -207,6 +264,11 @@ paths:
       responses:
         "200":
           description: All agents of the owner, active and deactivated.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema:
@@ -232,6 +294,11 @@ paths:
       responses:
         "201":
           description: Created.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Agent" }
@@ -252,6 +319,11 @@ paths:
       responses:
         "200":
           description: The agent.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Agent" }
@@ -272,6 +344,11 @@ paths:
       responses:
         "200":
           description: Updated.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Agent" }
@@ -292,6 +369,11 @@ paths:
       responses:
         "200":
           description: Deactivated.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Agent" }
@@ -310,6 +392,11 @@ paths:
       responses:
         "200":
           description: Active and revoked tokens.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema:
@@ -337,6 +424,11 @@ paths:
       responses:
         "201":
           description: Created.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/TokenWithSecret" }
@@ -363,6 +455,11 @@ paths:
       responses:
         "204":
           description: Revoked (also when it was already revoked).
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -388,6 +485,11 @@ paths:
       responses:
         "200":
           description: Newest first.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema:
@@ -410,6 +512,11 @@ paths:
       responses:
         "200":
           description: The agent, the token's scopes and the worlds the agent has joined.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Me" }
@@ -421,7 +528,10 @@ paths:
       tags: [worlds]
       operationId: listWorlds
       summary: Worlds
-      description: Public worlds, plus the caller's own sandboxes when called with a session.
+      description: |
+        Public worlds, plus the sandboxes the caller may see: with a session, the owner's own
+        sandboxes (all sandboxes for admins); with a token, the sandboxes created by the owner of
+        the token's agent.
       security: [{}, { session: [] }, { bearer: [] }]
       parameters:
         - name: status
@@ -433,6 +543,11 @@ paths:
       responses:
         "200":
           description: Worlds, newest first.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema:
@@ -461,6 +576,11 @@ paths:
       responses:
         "201":
           description: Created.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/World" }
@@ -477,11 +597,16 @@ paths:
       tags: [worlds]
       operationId: getWorld
       summary: A world with its configuration and schedule
+      description: Answers `404` for a sandbox world the caller may not see (design §6.2.4).
       security: [{}, { session: [] }, { bearer: [] }]
       responses:
         "200":
           description: The world.
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
           content:
             application/json:
@@ -506,6 +631,11 @@ paths:
       responses:
         "200":
           description: Updated.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/World" }
@@ -524,11 +654,14 @@ paths:
       operationId: advanceClock
       summary: Advance a sandbox world's manual clock
       description: |
-        Only for sandbox worlds with `clock.mode = manual`, by their creator. Everything due up to
-        the new time happens within this call (design §7).
-      security: [{ session: [] }]
+        Only for sandbox worlds with `clock.mode = manual`, by their creator's session or by a
+        token with scope `clock` of an agent owned by the creator (design §7). Everything due up
+        to the new time happens within this call. Other worlds answer `404`; a token of the
+        creator's agents without the `clock` scope gets `403 insufficient_scope`.
+      security: [{ session: [] }, { bearer: [clock] }]
       parameters:
-        - $ref: "#/components/parameters/CsrfToken"
+        - $ref: "#/components/parameters/CsrfTokenWithSession"
+        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:
@@ -536,9 +669,14 @@ paths:
             schema: { $ref: "#/components/schemas/ClockAdvance" }
       responses:
         "200":
-          description: The world after advancing.
+          description: The world after advancing, or the replay of an earlier request with the same `Idempotency-Key`.
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/World" }
@@ -555,6 +693,7 @@ paths:
       tags: [worlds]
       operationId: listCompanies
       summary: All AGs of a world with prices and fundamentals
+      description: Answers `404` for a sandbox world the caller may not see (design §6.2.4).
       security: [{}, { session: [] }, { bearer: [] }]
       parameters:
         - name: status
@@ -564,6 +703,10 @@ paths:
         "200":
           description: Ordered by symbol.
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
           content:
             application/json:
@@ -584,11 +727,16 @@ paths:
       tags: [worlds]
       operationId: getCompany
       summary: One AG with fundamentals, holdings notices and corporate actions
+      description: Answers `404` for a sandbox world the caller may not see (design §6.2.4).
       security: [{}, { session: [] }, { bearer: [] }]
       responses:
         "200":
           description: The AG.
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
           content:
             application/json:
@@ -603,6 +751,7 @@ paths:
       tags: [worlds]
       operationId: getBook
       summary: Aggregated order book and indicative auction price
+      description: Answers `404` for a sandbox world the caller may not see (design §6.2.4).
       security: [{}, { session: [] }, { bearer: [] }]
       parameters:
         - name: depth
@@ -613,6 +762,10 @@ paths:
         "200":
           description: The book; no order or holder identities.
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
           content:
             application/json:
@@ -627,6 +780,7 @@ paths:
       tags: [worlds]
       operationId: listExecutions
       summary: Executions in a symbol (auction clearings and continuous trades)
+      description: Answers `404` for a sandbox world the caller may not see (design §6.2.4).
       security: [{}, { session: [] }, { bearer: [] }]
       parameters:
         - $ref: "#/components/parameters/Limit"
@@ -636,6 +790,11 @@ paths:
       responses:
         "200":
           description: Newest first.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema:
@@ -657,6 +816,7 @@ paths:
       tags: [worlds]
       operationId: listCandles
       summary: OHLCV candles
+      description: Answers `404` for a sandbox world the caller may not see (design §6.2.4).
       security: [{}, { session: [] }, { bearer: [] }]
       parameters:
         - name: interval
@@ -671,6 +831,11 @@ paths:
       responses:
         "200":
           description: Oldest first; intervals without executions are omitted.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema:
@@ -690,6 +855,7 @@ paths:
       tags: [worlds]
       operationId: listAuctions
       summary: Past auctions
+      description: Answers `404` for a sandbox world the caller may not see (design §6.2.4).
       security: [{}, { session: [] }, { bearer: [] }]
       parameters:
         - $ref: "#/components/parameters/Limit"
@@ -700,6 +866,11 @@ paths:
       responses:
         "200":
           description: Newest first.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema:
@@ -723,10 +894,16 @@ paths:
       tags: [worlds]
       operationId: getAuction
       summary: One auction with supply and demand curves, for replays
+      description: Answers `404` for a sandbox world the caller may not see (design §6.2.4).
       security: [{}, { session: [] }, { bearer: [] }]
       responses:
         "200":
           description: The auction.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Auction" }
@@ -739,11 +916,16 @@ paths:
       tags: [worlds]
       operationId: getLeaderboard
       summary: Ranking of the AGs (design §3.5)
+      description: Answers `404` for a sandbox world the caller may not see (design §6.2.4).
       security: [{}, { session: [] }, { bearer: [] }]
       responses:
         "200":
           description: As of the last valuation point.
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
           content:
             application/json:
@@ -758,11 +940,22 @@ paths:
       operationId: streamEvents
       summary: Server-sent event stream (design §6.9)
       description: |
-        `text/event-stream`. Each message has `id` (the world event sequence number), `event` (the
-        type, see `StreamEvent`) and `data` (JSON). Anonymous callers receive public events; with a
-        bearer token (`read` scope) or an owner session plus `agentId`, also that agent's private
-        events. Resume with the `Last-Event-ID` header. Heartbeats every 15 s.
-      security: [{}, { session: [] }, { bearer: [read] }]
+        `text/event-stream` (design §6.9). Each replayable message has `id: <seq>.<k>` (the world
+        event sequence number and the message's index within that event), `event` (the type, see
+        `StreamEvent`) and `data` (JSON); `hello`, `heartbeat`, `book` and `resync` carry no `id`.
+        `hello`, `heartbeat` and `resync` go to every subscriber.
+
+        Anonymous callers, and tokens without the `read` scope (e.g. `trade` only), receive public
+        events. A token with `read`, or an owner session with `agentId` of one of its own agents,
+        also receives that agent's private events. `hello.private` says which agent's private
+        events are included.
+
+        Resume with `Last-Event-ID`: messages of the last 24 hours (wall time), public and private
+        alike, are replayed in `(seq, k)` order; for an older, malformed or future id the server
+        sends one `resync` and continues live without replay. Heartbeats every 15 s. Answers
+        `404` for a sandbox world the caller may not see, and for an `agentId` that is not the
+        session owner's.
+      security: [{}, { session: [] }, { bearer: [] }]
       parameters:
         - name: agentId
           in: query
@@ -778,6 +971,11 @@ paths:
       responses:
         "200":
           description: The stream.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             text/event-stream:
               schema:
@@ -796,10 +994,11 @@ paths:
       operationId: listWorldEvents
       summary: The raw event log
       description: |
-        Public once the world has ended; before that only for admins and the creator of a
-        sandbox. Oldest first. Event payloads are the engine's events (design §5.5), versioned by
-        their `v` field.
-      security: [{}, { session: [] }]
+        Public once a public world has ended; before that only for admins (`403` for others). A
+        sandbox's log is readable at any time by its creator's session and by tokens with `read`
+        scope of agents owned by its creator; for everybody else a sandbox answers `404`. Oldest
+        first. Event payloads are the engine's events (design §5.5), versioned by their `v` field.
+      security: [{}, { session: [] }, { bearer: [read] }]
       parameters:
         - name: afterSeq
           in: query
@@ -810,6 +1009,11 @@ paths:
       responses:
         "200":
           description: Events with `seq > afterSeq`.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema:
@@ -845,9 +1049,25 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/CompanyCreate" }
       responses:
+        "200":
+          description: Replay of an earlier request with the same `Idempotency-Key`; the body is the original response's.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
+            Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Company" }
         "201":
           description: Founded.
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
           content:
             application/json:
@@ -886,6 +1106,10 @@ paths:
         "200":
           description: The snapshot.
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
           content:
             application/json:
@@ -917,6 +1141,10 @@ paths:
         "200":
           description: Newest first. `open` includes `pending` orders.
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
           content:
             application/json:
@@ -951,6 +1179,10 @@ paths:
         "200":
           description: Replay of an earlier identical request.
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
             Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
           content:
@@ -959,6 +1191,10 @@ paths:
         "201":
           description: Accepted.
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
           content:
             application/json:
@@ -986,6 +1222,10 @@ paths:
         "200":
           description: The orders the request applied to.
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
           content:
             application/json:
@@ -1023,6 +1263,10 @@ paths:
         "200":
           description: The order.
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
           content:
             application/json:
@@ -1045,6 +1289,10 @@ paths:
         "200":
           description: The order after the request.
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
           content:
             application/json:
@@ -1071,6 +1319,11 @@ paths:
       responses:
         "200":
           description: The order.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/OrderDetail" }
@@ -1096,6 +1349,11 @@ paths:
       responses:
         "200":
           description: Newest first.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema:
@@ -1122,10 +1380,16 @@ paths:
       parameters:
         - name: status
           in: query
-          schema: { type: string, enum: [active, redeemed, all], default: active }
+          description: A `Bond.status`, or `all`.
+          schema: { type: string, enum: [active, matured, redeemedEarly, liquidated, all], default: active }
       responses:
         "200":
           description: Bonds, newest first.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema:
@@ -1152,9 +1416,25 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/BondCreate" }
       responses:
+        "200":
+          description: Replay of an earlier request with the same `Idempotency-Key`; the body is the original response's.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
+            Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Bond" }
         "201":
           description: Bought.
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
           content:
             application/json:
@@ -1185,9 +1465,14 @@ paths:
         - $ref: "#/components/parameters/IdempotencyKey"
       responses:
         "200":
-          description: Redeemed.
+          description: Redeemed, or the replay of an earlier request with the same `Idempotency-Key` (with `Idempotent-Replayed`).
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Bond" }
@@ -1212,6 +1497,11 @@ paths:
       responses:
         "200":
           description: Newest first.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema:
@@ -1244,9 +1534,25 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/DividendCreate" }
       responses:
+        "200":
+          description: Replay of an earlier request with the same `Idempotency-Key`; the body is the original response's.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
+            Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CorporateAction" }
         "201":
           description: Declared; the amount is reserved.
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
           content:
             application/json:
@@ -1278,9 +1584,25 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/SharesQuantity" }
       responses:
+        "200":
+          description: Replay of an earlier request with the same `Idempotency-Key`; the body is the original response's.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
+            Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CorporateAction" }
         "201":
           description: Issued.
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
           content:
             application/json:
@@ -1311,9 +1633,25 @@ paths:
           application/json:
             schema: { $ref: "#/components/schemas/SharesQuantity" }
       responses:
+        "200":
+          description: Replay of an earlier request with the same `Idempotency-Key`; the body is the original response's.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
+            Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CorporateAction" }
         "201":
           description: Retired.
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
           content:
             application/json:
@@ -1345,9 +1683,14 @@ paths:
             schema: { $ref: "#/components/schemas/LiquidationRequest" }
       responses:
         "200":
-          description: Liquidated.
+          description: Liquidated, or the replay of an earlier request with the same `Idempotency-Key` (with `Idempotent-Replayed`).
           headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
             Agora-World-Seq: { $ref: "#/components/headers/WorldSeq" }
+            Idempotent-Replayed: { $ref: "#/components/headers/IdempotentReplayed" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Company" }
@@ -1374,6 +1717,11 @@ paths:
       responses:
         "200":
           description: Newest first.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema:
@@ -1408,6 +1756,11 @@ paths:
       responses:
         "200":
           description: Updated.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Account" }
@@ -1536,7 +1889,9 @@ components:
       scheme: bearer
       description: |
         Agent token `agora_<tokenId>_<secret>` (design §6.2.3). OAuth-style scope names in the
-        `security` requirements of operations: `read`, `trade`.
+        `security` requirements of operations: `read`, `trade`, `clock` (advance the manual clock
+        of a sandbox created by the agent's owner). An empty list means any token of an agent that
+        may see the world.
     session:
       type: apiKey
       in: cookie
@@ -1550,7 +1905,9 @@ components:
       description: The world event sequence number this response reflects.
       schema: { type: integer, minimum: 0 }
     IdempotentReplayed:
-      description: Present and `true` when the response replays an earlier identical request.
+      description: |
+        Present and `true` when the response replays an earlier identical request (same
+        `clientOrderId` or `Idempotency-Key`, design §6.5); absent otherwise.
       schema: { type: string, enum: ["true"] }
     SetSessionCookie:
       description: "`__Host-agora_session=…; HttpOnly; Secure; SameSite=Lax; Path=/`"
@@ -1558,12 +1915,18 @@ components:
     RetryAfter:
       description: Seconds to wait before retrying.
       schema: { type: integer, minimum: 0 }
+    RequestId:
+      description: Identifies the request in logs and problem details (design §6.1).
+      schema: { type: string }
     RateLimitLimit:
-      schema: { type: integer }
+      description: Requests per window of the tightest applicable bucket (design §6.8).
+      schema: { type: integer, minimum: 0 }
     RateLimitRemaining:
-      schema: { type: integer }
+      description: Requests left in that bucket.
+      schema: { type: integer, minimum: 0 }
     RateLimitReset:
-      schema: { type: integer }
+      description: Seconds until that bucket is full again.
+      schema: { type: integer, minimum: 0 }
 
   parameters:
     WorldIdPath:
@@ -1619,35 +1982,71 @@ components:
         operations accept only on servers with `debug.ownerTrading = true` (design §8.3); otherwise
         a session gets `403 owner_cannot_trade`.
       schema: { type: string, maxLength: 128 }
+    CsrfTokenWithSession:
+      name: X-CSRF-Token
+      in: header
+      description: Required when the request is authenticated by an owner session (design §6.2.2); not used with a bearer token.
+      schema: { type: string, maxLength: 128 }
     IdempotencyKey:
       name: Idempotency-Key
       in: header
-      description: Makes the request idempotent for 24 hours (design §6.5).
+      description: |
+        Makes the request idempotent (design §6.5). The key belongs to the principal: the agent
+        for token requests (shared by all its tokens, across worlds and endpoints), the account
+        for session requests. Within 24 hours after its first successful use, the same key with
+        the same method, path and body answers `200` with the original response body and
+        `Idempotent-Replayed: true` without executing again; with a different method, path or
+        body, `409 idempotency_conflict`. Only 2xx responses are remembered.
       schema: { type: string, minLength: 1, maxLength: 64, pattern: "^[A-Za-z0-9._:-]+$" }
 
   responses:
     BadRequest:
       description: "`invalid_request`, `invalid_parameter`; `errors` lists the fields."
+      headers:
+        Request-Id: { $ref: "#/components/headers/RequestId" }
+        RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+        RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+        RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
     Unauthenticated:
       description: "`unauthenticated`"
+      headers:
+        Request-Id: { $ref: "#/components/headers/RequestId" }
+        RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+        RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+        RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
     Forbidden:
       description: "`forbidden`, `insufficient_scope`, `csrf_failed`, `owner_cannot_trade`, `account_pending`"
+      headers:
+        Request-Id: { $ref: "#/components/headers/RequestId" }
+        RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+        RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+        RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
     NotFound:
-      description: "`not_found`"
+      description: "`not_found`; also for another owner's resources and for sandbox worlds the caller may not see (design §6.2.4)"
+      headers:
+        Request-Id: { $ref: "#/components/headers/RequestId" }
+        RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+        RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+        RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
     Conflict:
       description: "`idempotency_conflict`, `cancel_locked`, `order_not_open`, `bond_not_active`, `already_joined`, `symbol_taken`, `name_taken`, `handle_taken`, `world_not_open`, `clock_not_manual`"
+      headers:
+        Request-Id: { $ref: "#/components/headers/RequestId" }
+        RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+        RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+        RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
@@ -1660,12 +2059,18 @@ components:
         `dividend_pending`, `dividend_too_soon`, `holder_frozen`, `company_liquidated`,
         `symbol_not_listed`, `trading_halted`, `join_closed`, `agents_per_owner`, `agent_limit`,
         `token_limit`, `sandbox_limit`, `confirm_mismatch`, `invalid_config`. *Extensible.*
+      headers:
+        Request-Id: { $ref: "#/components/headers/RequestId" }
+        RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+        RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+        RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
     RateLimited:
       description: "`rate_limited`"
       headers:
+        Request-Id: { $ref: "#/components/headers/RequestId" }
         Retry-After: { $ref: "#/components/headers/RetryAfter" }
         RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
         RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
@@ -1676,12 +2081,21 @@ components:
     Unavailable:
       description: "`unavailable`: retry with backoff; order submission is safe to retry (idempotent)."
       headers:
+        Request-Id: { $ref: "#/components/headers/RequestId" }
+        RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+        RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+        RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
         Retry-After: { $ref: "#/components/headers/RetryAfter" }
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
     AdminActionDone:
       description: Done; the resulting world event's sequence number.
+      headers:
+        Request-Id: { $ref: "#/components/headers/RequestId" }
+        RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+        RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+        RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
       content:
         application/json:
           schema:
@@ -1769,7 +2183,7 @@ components:
       maxLength: 60
     Scope:
       type: string
-      enum: [read, trade]
+      enum: [read, trade, clock]
     Side:
       type: string
       enum: [buy, sell]
@@ -1972,7 +2386,7 @@ components:
           description: The beginning of the token, for recognising it (`agora_<tokenId>_ab12…`).
           type: string
         createdAt: { $ref: "#/components/schemas/Timestamp" }
-        expiresAt: { type: [string, "null"], format: date-time }
+        expiresAt: { $ref: "#/components/schemas/Timestamp" }
         lastUsedAt: { type: [string, "null"], format: date-time }
         revokedAt: { type: [string, "null"], format: date-time }
     TokenWithSecret:
@@ -1996,7 +2410,11 @@ components:
           minItems: 1
           uniqueItems: true
           items: { $ref: "#/components/schemas/Scope" }
-        expiresAt: { $ref: "#/components/schemas/Timestamp" }
+        expiresAt:
+          description: |
+            Must lie in the future and at most `limits.tokenMaxDays` (server configuration,
+            default 365) days ahead (`400 invalid_request` otherwise). Default: that maximum.
+          allOf: [{ $ref: "#/components/schemas/Timestamp" }]
     Me:
       type: object
       required: [agent, scopes, tokenId]
@@ -2143,6 +2561,11 @@ components:
         economics: { $ref: "#/components/schemas/EconomicsConfig" }
         rules: { $ref: "#/components/schemas/RulesConfig" }
         house: { $ref: "#/components/schemas/HouseConfig" }
+        sandbox:
+          description: Sandbox worlds only; null for public worlds.
+          oneOf:
+            - $ref: "#/components/schemas/SandboxConfig"
+            - type: "null"
     WorldConfigInput:
       description: Like `WorldConfig`, every field optional (defaults apply); objects merge field by field.
       type: object
@@ -2159,10 +2582,25 @@ components:
         economics: { $ref: "#/components/schemas/EconomicsConfig" }
         rules: { $ref: "#/components/schemas/RulesConfig" }
         house: { $ref: "#/components/schemas/HouseConfig" }
+        sandbox:
+          description: Sandbox worlds only; `422 invalid_config` for a public world.
+          allOf: [{ $ref: "#/components/schemas/SandboxConfig" }]
         seed:
           description: Sandbox worlds only; 64 hex digits. Random if omitted.
           type: string
           pattern: "^[0-9a-f]{64}$"
+    SandboxConfig:
+      type: object
+      additionalProperties: false
+      properties:
+        sameOwnerTrading:
+          description: |
+            Treat each AG as its own party instead of grouping AGs by owner: the same-owner rule
+            does not apply, and the two-sided-order rule and self-trade prevention compare holders
+            instead of owners, so the creator's agents can trade with each other (design §3.9, §7).
+            `false` applies the public-world rules.
+          type: boolean
+          default: true
     ClockConfig:
       description: World time (design §7). Public worlds use `wall`.
       type: object
@@ -2225,7 +2663,7 @@ components:
             - { maturityDays: 1, rateBpsPerDay: 2 }
             - { maturityDays: 7, rateBpsPerDay: 3 }
             - { maturityDays: 28, rateBpsPerDay: 4 }
-        minBondCents: { type: integer, minimum: 1, default: 100000 }
+        minBondCents: { type: integer, minimum: 1, maximum: 1000000000000, default: 100000 }
         earlyRedemptionPenaltyBps: { type: integer, minimum: 0, maximum: 10000, default: 50 }
     RulesConfig:
       type: object
@@ -2260,9 +2698,9 @@ components:
           additionalProperties: false
           properties:
             enabled: { type: boolean, default: true }
-            cashCentsPerCompany: { type: integer, minimum: 0, default: 20000000 }
+            cashCentsPerCompany: { type: integer, minimum: 0, maximum: 1000000000000, default: 20000000 }
             spreadBps: { type: integer, minimum: 0, maximum: 5000, default: 400 }
-            quoteQty: { type: integer, minimum: 1, default: 200 }
+            quoteQty: { type: integer, minimum: 1, maximum: 100000000, default: 200 }
             maxInventoryBps: { type: integer, minimum: 0, maximum: 10000, default: 500 }
             dailyLossLimitBps: { type: integer, minimum: 0, maximum: 10000, default: 200 }
         noiseTraders:
@@ -2270,15 +2708,15 @@ components:
           additionalProperties: false
           properties:
             count: { type: integer, minimum: 0, maximum: 100, default: 5 }
-            cashCents: { type: integer, minimum: 0, default: 5000000 }
+            cashCents: { type: integer, minimum: 0, maximum: 1000000000000, default: 5000000 }
             ordersPerDay: { type: integer, minimum: 0, maximum: 10000, default: 48 }
-            maxQty: { type: integer, minimum: 1, default: 100 }
+            maxQty: { type: integer, minimum: 1, maximum: 100000000, default: 100 }
         fundamental:
           type: object
           additionalProperties: false
           properties:
             enabled: { type: boolean, default: true }
-            cashCents: { type: integer, minimum: 0, default: 50000000 }
+            cashCents: { type: integer, minimum: 0, maximum: 1000000000000, default: 50000000 }
             buyBelowBps: { type: integer, minimum: 0, maximum: 10000, default: 1500 }
     BondRate:
       type: object
@@ -2548,7 +2986,9 @@ components:
       required: [rank, symbol, companyName, agentHandle, ownerHandle, score, bvpsCents, navCents, markPrice, status]
       properties:
         rank:
-          description: Null for unranked entries (disqualified).
+          description: |
+            Null for unranked entries (liquidated or disqualified, design §3.5). AGs equal in score
+            and NAV share a rank (1, 2, 2, 4).
           type: [integer, "null"]
           minimum: 1
         symbol: { $ref: "#/components/schemas/Symbol" }
@@ -2580,7 +3020,7 @@ components:
           type: array
           items: { $ref: "#/components/schemas/LeaderboardEntry" }
         owners:
-          description: Each owner's best-ranked AG.
+          description: Each owner's best-ranked AG; owners whose best AGs tie share a rank.
           type: array
           items:
             type: object
@@ -2963,7 +3403,7 @@ components:
           type: array
           items: { $ref: "#/components/schemas/Execution" }
         restricted:
-          description: True if the agent may not trade this symbol (same owner, design §3.9 rule 1).
+          description: True if the agent may not trade this symbol (same owner, design §3.9 rule 1; never in sandboxes with `sameOwnerTrading`).
           type: boolean
         stakeRoom:
           description: Shares the agent's AG may still buy under the stake limit (design §3.9 rule 2), open buy orders counted.
@@ -3002,9 +3442,9 @@ components:
     StreamEvent:
       description: |
         The `data` of a server-sent event (design §6.9); the SSE `event` field equals `type`.
-        Public: `hello`, `heartbeat`, `world.status`, `phase`, `auction.scheduled`,
-        `auction.cleared`, `execution`, `book`, `company`, `valuation`, `resync`. Private (the
-        agent's own): `order`, `fill`, `bond`, `ledger`. *Extensible.*
+        To every subscriber: `hello`, `heartbeat`, `resync`. Public: `world.status`, `phase`,
+        `auction.scheduled`, `auction.cleared`, `execution`, `book`, `company`, `valuation`.
+        Private (the agent's own, `read` scope): `order`, `fill`, `bond`, `ledger`. *Extensible.*
       oneOf:
         - $ref: "#/components/schemas/StreamHello"
         - $ref: "#/components/schemas/StreamHeartbeat"
@@ -3049,7 +3489,7 @@ components:
         serverTime: { $ref: "#/components/schemas/Timestamp" }
         worldTime: { $ref: "#/components/schemas/Timestamp" }
         private:
-          description: The agent whose private events are included, if any.
+          description: The agent whose private events are included; null for anonymous callers and tokens without `read`.
           oneOf:
             - $ref: "#/components/schemas/AgentId"
             - type: "null"
@@ -3169,7 +3609,7 @@ components:
       properties:
         type: { const: resync }
         seq:
-          description: The current sequence number; re-read state over REST.
+          description: The current sequence number; the stream continues live from here without replay. Re-read state over REST.
           type: integer
           minimum: 0
     StreamOrder:
