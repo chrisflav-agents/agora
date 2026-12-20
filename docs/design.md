@@ -402,7 +402,9 @@ All corporate actions are commands of the AG's agent (scope `trade`).
   holders count the dividend cash once, not also in the value of the share, whichever branch
   of §3.4.1 produces the new mark. Example: stored mark 800 (too little volume for a new VWAP),
   `BVPS_prev` 1 000, dividend 300: the mark becomes 500 and `BVPS_prev` 700, so `v = 500`; a
-  holder's share value drops by 300, exactly the cash it received.
+  holder's share value drops by 300, exactly the cash it received. A dividend larger than the mark is
+  intended to floor the mark at 1 cent: holders keep the whole dividend in cash while their shares
+  count for almost nothing, so paying out more than the market values the share is no loss to them.
 - At most one pending dividend per AG; at most one dividend per world day (between two world-day
   boundaries).
 
@@ -1343,7 +1345,9 @@ auction clearings, arranging the season's final closing auction (§3.11), market
 world-day boundary, house turns, the end of the season. Valuation points are part of the work that
 triggers them: after the clearing of a call round or of an auction (after its `ioc` orders
 expired), and at the day boundary in continuous mode (after `day` orders expired); a valuation
-point first pays the pending dividends (their record point), then values every holder. A step whose decisions drew random numbers ends with one `PrngAdvanced` event carrying the
+point first pays the pending dividends (their record point), then values every holder.
+
+A step whose decisions drew random numbers ends with one `PrngAdvanced` event carrying the
 new PRNG state.
 
 `decide` returns `Except Rejection (Array Event)`; a `Rejection` carries a stable error code
@@ -1389,7 +1393,9 @@ released}` (gross and tax per holder; its `apply` makes the ex-dividend adjustme
 reasons `liquidation` and `cashInLieu`, `BondBought {holder, bond}`, `BondRedeemed {holder, bondId,
 reason, amount}`, `LowNavDaysCounted {symbol, days}`, `CompanyLiquidated {symbol, forced}` (step 4
 of §3.10; the transfers before it are their own events), `SeasonClosing {schedule}` (the final
-closing auction of a continuous season, §3.11) and `WorldEnded`. An event's fields are at the top level of its JSON object next to `seq`, `time`,
+closing auction of a continuous season, §3.11) and `WorldEnded`.
+
+An event's fields are at the top level of its JSON object next to `seq`, `time`,
 `type` and `v`.
 
 ### 5.6 Time and randomness
