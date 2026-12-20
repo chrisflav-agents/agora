@@ -1,4 +1,5 @@
 import Agora.Server.Http
+import Agora.Server.Simulate
 import Agora.Basic
 
 /-!
@@ -17,6 +18,7 @@ agora token create --config … --agent <handle> --name <name> --scopes read,tra
 agora token revoke --config … <tokenId>
 agora owner password --config … <handle>         # reads the new password from stdin
 agora world create --config … --file <world.json> [--owner <handle>]
+agora simulate [--seeds 50] [--days 56] [--ags 20] [--threads 8] [--levers <file>] [--out <file>] [--smoke]
 agora --version
 ```
 
@@ -134,6 +136,8 @@ def usage : String := "usage:
   agora token revoke --config <file> <tokenId>
   agora owner password --config <file> <handle>   (the password on standard input)
   agora world create --config <file> --file <world.json> [--owner <handle>]
+  agora simulate [--seeds <n>] [--days <n>] [--ags <n>] [--threads <n>] [--strategies <list>]
+                 [--mixes uniform,field,equilibrium] [--levers <file>] [--out <file>] [--smoke]
   agora --version"
 
 def withDb (a : Args) (act : Config → Db → IO UInt32) : IO UInt32 := do
@@ -161,6 +165,7 @@ def runCli (args : List String) : IO UInt32 := do
   | ["--version"] =>
     IO.println s!"agora {Agora.version}"
     return 0
+  | "simulate" :: rest => Simulate.run rest
   | "serve" :: rest =>
     let a := parseArgs rest
     serve (← Config.load (← a.flag "--config"))

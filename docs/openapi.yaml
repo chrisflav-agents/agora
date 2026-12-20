@@ -3025,6 +3025,12 @@ components:
             cashCents: { type: integer, minimum: 0, maximum: 1000000000000, default: 5000000 }
             ordersPerDay: { type: integer, minimum: 0, maximum: 10000, default: 48 }
             maxQty: { type: integer, minimum: 1, maximum: 100000000, default: 100 }
+            priceRangeBps:
+              description: Noise limits lie within ± this many bps of BVPS (design §5.8.3).
+              type: integer
+              minimum: 0
+              maximum: 5000
+              default: 200
         fundamental:
           type: object
           additionalProperties: false
@@ -3345,15 +3351,29 @@ components:
               symbol: { $ref: "#/components/schemas/Symbol" }
               score: { type: integer }
         house:
-          description: House funds, unranked.
+          description: House funds, unranked (design §5.8).
           type: array
           items:
             type: object
-            required: [holder, navCents, cashCents]
+            required: [holder, navCents, cashCents, budgetCents, pnlCents, positions]
             properties:
               holder: { $ref: "#/components/schemas/HolderId" }
               navCents: { $ref: "#/components/schemas/Cents" }
               cashCents: { $ref: "#/components/schemas/Cents" }
+              budgetCents:
+                description: The budget the fund received from the central bank so far (0 for the founding fund).
+                allOf: [{ $ref: "#/components/schemas/Cents" }]
+              pnlCents:
+                description: "`navCents − budgetCents`: what the fund gained (positive) or lost."
+                allOf: [{ $ref: "#/components/schemas/Cents" }]
+              positions:
+                type: array
+                items:
+                  type: object
+                  required: [symbol, quantity]
+                  properties:
+                    symbol: { $ref: "#/components/schemas/Symbol" }
+                    quantity: { $ref: "#/components/schemas/Quantity" }
 
     # ------------------------------------------------------------ playing
     Position:

@@ -233,7 +233,10 @@ def leaderboardJson (s : WorldState) (n : Names) : Json :=
       ("ownerHandle", Json.str (n.ownerHandle o.ownerId)), ("symbol", Json.str o.symbol),
       ("score", jInt o.score)])),
     ("house", Json.arr (v.house.map fun h => Json.mkObj [("holder", Json.str h.holder),
-      ("navCents", jInt h.nav), ("cashCents", jInt h.cash)]))]
+      ("navCents", jInt h.nav), ("cashCents", jInt h.cash), ("budgetCents", jNat h.budget),
+      ("pnlCents", jInt (h.nav - h.budget)),
+      ("positions", Json.arr (h.positions.map fun (sym, q) =>
+        Json.mkObj [("symbol", Json.str sym), ("quantity", jNat q)]))]))]
 
 /-- The valuation message of the event stream (§6.9). -/
 def valuationStreamJson (s : WorldState) (n : Names) (v : Valuation) : Json :=

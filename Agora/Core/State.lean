@@ -153,11 +153,14 @@ structure OwnerEntry where
   score : Int
   deriving Repr, BEq, Inhabited
 
-/-- One row of the unranked house table (§3.5). -/
+/-- One row of the unranked house table (§3.5): a house fund's NAV and cash, the budget it
+received from the bank (§5.8) and its positions. -/
 structure HouseEntry where
   holder : HolderId
   nav : Int
   cash : Int
+  budget : Nat := 0
+  positions : Array (Symbol × Nat) := #[]
   deriving Repr, BEq, Inhabited
 
 /-- The result of the last valuation point (§3.4, §3.5): every AG's figures, the leaderboard,

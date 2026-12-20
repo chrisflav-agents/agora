@@ -146,7 +146,9 @@ def compute (s : WorldState) (t : Time) (final : Bool) : Valuation := Id.run do
         status := c.status, disqualified := c.disqualified }
   let board := rankEntries entries
   let house := s.holders.foldl (init := #[]) fun acc hid h =>
-    if h.kind == .house then acc.push { holder := hid, nav := h.navAt d t price, cash := h.cash }
+    if h.kind == .house then
+      acc.push { holder := hid, nav := h.navAt d t price, cash := h.cash,
+                 budget := s.house.funded.getD hid 0, positions := h.positions.toArray }
     else acc
   return { asOf := t, final, companies, leaderboard := board, owners := ownerTable board, house }
 

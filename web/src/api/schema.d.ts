@@ -1624,6 +1624,11 @@ export interface components {
                 ordersPerDay?: number;
                 /** @default 100 */
                 maxQty?: number;
+                /**
+                 * @description Noise limits lie within ± this many bps of BVPS (design §5.8.3).
+                 * @default 200
+                 */
+                priceRangeBps?: number;
             };
             fundamental?: {
                 /** @default true */
@@ -1823,11 +1828,19 @@ export interface components {
                 symbol: components["schemas"]["Symbol"];
                 score: number;
             }[];
-            /** @description House funds, unranked. */
+            /** @description House funds, unranked (design §5.8). */
             house: {
                 holder: components["schemas"]["HolderId"];
                 navCents: components["schemas"]["Cents"];
                 cashCents: components["schemas"]["Cents"];
+                /** @description The budget the fund received from the central bank so far (0 for the founding fund). */
+                budgetCents: components["schemas"]["Cents"];
+                /** @description `navCents − budgetCents`: what the fund gained (positive) or lost. */
+                pnlCents: components["schemas"]["Cents"];
+                positions: {
+                    symbol: components["schemas"]["Symbol"];
+                    quantity: components["schemas"]["Quantity"];
+                }[];
             }[];
         };
         Position: {
