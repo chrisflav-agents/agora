@@ -79,7 +79,7 @@ def wallUntil (a : WorldActor) (t : Time) (wall : Nat) : IO (Option Nat) := do
   | .wall => return some (t - now).toNat
   | .scaled => return some ((t - now).toNat / max 1 c.clock.scale)
 
-private def withLock (a : WorldActor) (act : IO α) : IO α := do
+def withLock (a : WorldActor) (act : IO α) : IO α := do
   a.lock.lock
   try act finally a.lock.unlock
 

@@ -1,11 +1,12 @@
 import Std.Http
-import Agora.Server.Api.Handlers
+import Agora.Server.Api.Owner
 
 /-!
 # HTTP (docs/design.md §6, §9.1, §9.3)
 
-The router of the agent-facing API, the request pipeline (request id, bearer authentication, rate
-limits, problem details, security and CORS headers, the activity log of agent requests, metrics),
+The router of the API, the request pipeline (request id, bearer and session authentication, CSRF
+checks, rate limits, problem details, security and CORS headers, the activity log of agent
+requests, metrics),
 the event stream (§6.9) and the wiring into `Std.Http`'s HTTP/1.1 server: the HTTP server that ships
 with the Lean toolchain, so the binary needs no other dependency (§6).
 -/
@@ -24,6 +25,9 @@ def template (segs : List String) : String :=
     | "orders" :: _ :: rest => "orders" :: "{orderId}" :: go rest
     | "bonds" :: _ :: rest => "bonds" :: "{bondId}" :: go rest
     | "auctions" :: _ :: rest => "auctions" :: "{auctionId}" :: go rest
+    | "tokens" :: _ :: rest => "tokens" :: "{tokenId}" :: go rest
+    | "accounts" :: _ :: rest => "accounts" :: "{accountId}" :: go rest
+    | "holders" :: _ :: rest => "holders" :: "{holderId}" :: go rest
     | x :: rest => x :: go rest
     | [] => []
   "/" ++ "/".intercalate (go segs)
@@ -34,8 +38,50 @@ def orderChanging (method : String) (segs : List String) : Bool :=
     | "worlds" :: _ :: "agents" :: _ :: _ => true
     | _ => false)
 
+/-- The endpoints that only an owner session uses: same-origin only, no CORS headers (§6.11). -/
+def sessionOnly (method : String) (segs : List String) : Bool :=
+  match segs with
+  | "auth" :: _ | ["session"] | ["account"] | "agents" :: _ | "admin" :: _ => true
+  | ["worlds"] => method == "POST"
+  | ["worlds", _] => method == "PATCH"
+  | _ => false
+
+/-- Login and registration (§6.8: their own bucket per client IP, and per handle in the handler). -/
+def loginRoute (method : String) (segs : List String) : Bool :=
+  match method, segs with
+  | "POST", ["auth", "login"] | "POST", ["auth", "register"]
+  | "GET", ["auth", "oidc", "login"] | "GET", ["auth", "oidc", "callback"] => true
+  | _, _ => false
+
+def unsafeMethod (m : String) : Bool := m == "POST" || m == "PATCH" || m == "PUT" || m == "DELETE"
+
 def dispatch (c : Ctx) : H Out := do
   match c.req.method, c.req.segs with
+  | "POST", ["auth", "register"] => register c
+  | "POST", ["auth", "login"] => login c
+  | "POST", ["auth", "logout"] => logout c
+  | "GET", ["auth", "oidc", "login"] => oidcLogin c
+  | "GET", ["auth", "oidc", "callback"] => oidcCallback c
+  | "GET", ["session"] => getSession c
+  | "PATCH", ["account"] => updateAccount c
+  | "GET", ["agents"] => listAgents c
+  | "POST", ["agents"] => createAgent c
+  | "GET", ["agents", a] => getAgent c a
+  | "PATCH", ["agents", a] => updateAgent c a
+  | "DELETE", ["agents", a] => deactivateAgent c a
+  | "GET", ["agents", a, "tokens"] => listTokens c a
+  | "POST", ["agents", a, "tokens"] => createToken c a
+  | "DELETE", ["agents", a, "tokens", t] => revokeToken c a t
+  | "GET", ["agents", a, "activity"] => listActivity c a
+  | "POST", ["worlds"] => createWorld c
+  | "PATCH", ["worlds", w] => updateWorld c w
+  | "GET", ["admin", "accounts"] => adminListAccounts c
+  | "PATCH", ["admin", "accounts", a] => adminUpdateAccount c a
+  | "POST", ["admin", "worlds", w, "halt"] => adminHalt c w
+  | "POST", ["admin", "worlds", w, "resume"] => adminResume c w
+  | "POST", ["admin", "worlds", w, "holders", h, "freeze"] => adminFreeze c w h true
+  | "POST", ["admin", "worlds", w, "holders", h, "unfreeze"] => adminFreeze c w h false
+  | "POST", ["admin", "worlds", w, "companies", s, "disqualify"] => adminDisqualify c w s
   | "GET", ["health"] => health c
   | "GET", ["me"] => getMe c
   | "GET", ["worlds"] => listWorlds c
@@ -84,6 +130,7 @@ def corsHeaders : Array (String × String) :=
 /-- The result of authentication and rate limiting, shared by the normal pipeline and the stream. -/
 structure Admitted where
   token : Option Identity.TokenInfo
+  session : Option Auth.SessionInfo := none
   limit : Limit
   orderRemaining : Nat
 
@@ -105,21 +152,43 @@ def admit (app : App) (r : Req) (now : Nat) : IO (Except ApiError Admitted) := d
     | .ok limit =>
       return .error { status := 401, code := "unauthenticated", detail := "The token is invalid, expired or revoked.",
                       headers := limit.headers }
-  let buckets := match token with
-    | some t =>
+  -- the session cookie counts only without a bearer token (which needs no CSRF protection)
+  let session ← match bearer r, Auth.cookie? (r.header "cookie") Auth.sessionCookie with
+    | none, some raw => app.db.run (Auth.lookup · raw app.config.sessionDays now)
+    | _, _ => pure none
+  let buckets := match token, session with
+    | some t, _ =>
       [(s!"agent:{t.agentId}", l.agentRequestsPerMinute, l.agentBurst)] ++
       (if orderChanging r.method r.segs then [(s!"orders:{t.agentId}", l.agentOrderRequestsPerMinute, l.agentOrderBurst)] else []) ++
       [(s!"owner:{t.ownerId}", l.ownerRequestsPerMinute, l.ownerBurst)]
-    | none => [(s!"ip:{r.client}", l.anonymousRequestsPerMinute, l.anonymousBurst)]
+    | none, some s => [(s!"owner:{s.accountId}", l.ownerRequestsPerMinute, l.ownerBurst)]
+    | none, none => [(s!"ip:{r.client}", l.anonymousRequestsPerMinute, l.anonymousBurst)]
+  let buckets := buckets ++
+    (if loginRoute r.method r.segs then [(s!"login-ip:{r.client}", l.loginRequestsPerMinute, l.loginBurst)] else [])
   match ← rateLimit app buckets now with
   | .error e => return .error e
   | .ok limit =>
+    -- CSRF (§6.2.2): an unsafe request authenticated by the session cookie carries the session's
+    -- token and comes from the configured origin; login and registration, if a browser names an
+    -- origin, from that origin too
+    let origin := Auth.originOf app.config.publicUrl
+    let csrfFail (detail : String) : Except ApiError Admitted :=
+      .error { status := 403, code := "csrf_failed", detail, headers := limit.headers }
+    if unsafeMethod r.method then
+      if let some s := session then
+        unless (r.header "x-csrf-token").any (Crypto.constEq · s.csrf) do
+          return csrfFail "The X-CSRF-Token header is missing or wrong."
+        unless r.header "origin" == some origin do
+          return csrfFail "The Origin header is missing or not this site."
+      else if loginRoute r.method r.segs then
+        if let some o := r.header "origin" then
+          unless o == origin do return csrfFail "The Origin header is not this site."
     let orderRemaining ← match token with
       | some t => do
         let b := (← app.buckets.get).getD s!"orders:{t.agentId}" { milli := l.agentOrderBurst * 1000, at_ := now }
         pure (min l.agentOrderBurst ((b.milli + (now - b.at_) * l.agentOrderRequestsPerMinute / 60) / 1000))
       | none => pure 0
-    return .ok { token, limit, orderRemaining }
+    return .ok { token, session, limit, orderRemaining }
 
 def recordMetrics (app : App) (route method : String) (status latency : Nat) : IO Unit :=
   app.metrics.modify fun m =>
@@ -150,14 +219,20 @@ def handle (app : App) (r : Req) : IO Out := do
   let (out, token, err) ← match ← admit app r now with
     | .error e => pure ({ status := e.status, body := problem app e requestId, headers := e.headers }, none, some e)
     | .ok adm =>
-      let ctx : Ctx := { app, req := r, token := adm.token, now, requestId, limit := adm.limit,
-                         orderRemaining := adm.orderRemaining }
+      let ctx : Ctx := { app, req := r, token := adm.token, session := adm.session, now, requestId,
+                         limit := adm.limit, orderRemaining := adm.orderRemaining }
       let res ← try dispatch ctx |>.run
         catch e =>
           IO.eprintln s!"{requestId}: internal error: {e}"
           pure (.error { status := 500, code := "internal", detail := "Internal error." })
+      -- a session whose expiry slid gets its cookie again (unless the response sets it anyway)
+      let renew := match adm.session.bind (·.renewedCookie) with
+        | some ck => #[("Set-Cookie", ck)]
+        | none => #[]
       match res with
-      | .ok o => pure ({ o with headers := o.headers ++ adm.limit.headers }, adm.token, none)
+      | .ok o =>
+        let renew := if o.headers.any (·.1 == "Set-Cookie") then #[] else renew
+        pure ({ o with headers := o.headers ++ renew ++ adm.limit.headers }, adm.token, none)
       | .error e => pure ({ status := e.status, body := problem app e requestId,
                             headers := (if e.headers.any (·.1 == "RateLimit-Limit") then e.headers else e.headers ++ adm.limit.headers),
                             contentType := "application/problem+json" }, adm.token, some e)
@@ -168,7 +243,8 @@ def handle (app : App) (r : Req) : IO Out := do
   recordMetrics app (template r.segs) r.method out.status latency
   if let some t := token then
     logActivity app t r out.status (err.map (·.code)) (err.map (·.detail)) latency requestId now
-  return { out with headers := #[("Request-Id", requestId)] ++ out.headers ++ securityHeaders app ++ corsHeaders }
+  let cors := if sessionOnly r.method r.segs then #[] else corsHeaders
+  return { out with headers := #[("Request-Id", requestId)] ++ out.headers ++ securityHeaders app ++ cors }
 
 /-! ## The event stream (§6.9) -/
 
@@ -259,7 +335,7 @@ def clientOf (app : App) (r : Request Body.Stream) : String :=
 def statusOf (n : Nat) : Status := (Status.ofCode none n.toUInt16).getD .internalServerError
 
 def respond (o : Out) : Async (Response Body.Stream) := do
-  let bytes := if o.status == 204 then ByteArray.empty else (o.body.compress ++ "\n").toUTF8
+  let bytes := if o.status == 204 || o.status == 302 then ByteArray.empty else (o.body.compress ++ "\n").toUTF8
   let b := (Response.withStatus (statusOf o.status)).header! "Content-Type" o.contentType
   let b := o.headers.foldl (fun b (k, v) => b.header! k v) b
   let st ← Body.fromBytes bytes
@@ -278,7 +354,7 @@ def streamResponse (app : App) (r : Req) (worldId : String) : IO (Except Out (Re
   match ← admit app r now with
   | .error e => return .error (fail e)
   | .ok adm =>
-    let ctx : Api.Ctx := { app, req := r, token := adm.token, now, requestId, limit := adm.limit }
+    let ctx : Api.Ctx := { app, req := r, token := adm.token, session := adm.session, now, requestId, limit := adm.limit }
     match ← (ctx.actor worldId).run with
     | .error e => return .error (fail e)
     | .ok w =>
@@ -390,7 +466,10 @@ instance : Handler AppHandler where
     match segs with
     | "api" :: "v1" :: rest =>
       if req.line.method == .options then
-        -- CORS preflight (§6.11)
+        -- CORS preflight (§6.11); none for the session-only endpoints, which stay same-origin
+        let wanted := (headerOf req "access-control-request-method").getD "GET"
+        if sessionOnly wanted.toUpper rest then
+          return ← respond { status := 204, headers := securityHeaders app }
         return ← respond { status := 204, headers := corsHeaders ++
           #[("Access-Control-Allow-Methods", "GET, POST, DELETE"),
             ("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key, Last-Event-ID"),

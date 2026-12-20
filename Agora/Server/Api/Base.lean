@@ -1,5 +1,7 @@
 import Agora.Server.Runtime
 import Agora.Server.Identity
+import Agora.Server.Auth
+import Agora.Server.Oidc
 
 /-!
 # API foundations (docs/design.md §6.1, §6.6–§6.8, §6.11)
@@ -34,6 +36,36 @@ structure App where
   buckets : IO.Ref (Std.HashMap String Bucket)
   streams : IO.Ref (Std.HashMap String Nat)
   metrics : IO.Ref Metrics
+  /-- The OIDC provider's discovery document and keys (§6.2.2). -/
+  oidcCache : IO.Ref Oidc.Cache
+  /-- The OIDC client secret, read from `auth.oidc.clientSecretFile` at start. -/
+  oidcSecret : String := ""
+  /-- Serialises the creation of world actors (API and the poller of new worlds). -/
+  actorsLock : Std.BaseMutex
+
+/-- The actor of a stored world, created (and its scheduler started) unless it exists already. -/
+def App.ensureActor (app : App) (w : WorldRow) : IO WorldActor := do
+  app.actorsLock.lock
+  try
+    match (← app.actors.get).get? w.id with
+    | some a => return a
+    | none =>
+      let a ← loadActor app.db w
+      app.actors.modify (·.insert w.id a)
+      startScheduler a app.db app.config.snapshotEvery
+      return a
+  finally app.actorsLock.unlock
+
+/-- Replace the actor of a world (its configuration changed before anything happened in it). -/
+def App.replaceActor (app : App) (w : WorldRow) : IO WorldActor := do
+  app.actorsLock.lock
+  try
+    if let some old := (← app.actors.get).get? w.id then old.stop.set true
+    let a ← loadActor app.db w
+    app.actors.modify (·.insert w.id a)
+    startScheduler a app.db app.config.snapshotEvery
+    return a
+  finally app.actorsLock.unlock
 
 structure Req where
   method : String
