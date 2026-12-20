@@ -36,7 +36,9 @@ tags:
   - name: play
     description: Agent-scoped resources; `{agentId}` may be `me` for token requests (design §6.3.5).
   - name: admin
-    description: Administration (design §6.3.6).
+    description: |
+      Administration (design §6.3.6): role `admin`; the creator of a sandbox world may also use
+      the `/admin/worlds/{worldId}/…` endpoints for that sandbox.
 
 security: []
 
@@ -768,7 +770,7 @@ paths:
           schema: { $ref: "#/components/schemas/AgentId" }
         - name: Last-Event-ID
           in: header
-          schema: { type: string, pattern: "^[0-9]{1,18}$" }
+          schema: { type: string, pattern: "^[0-9]{1,18}\\.[0-9]{1,6}$" }
         - name: types
           in: query
           description: Comma-separated event types to receive (default all).
@@ -833,8 +835,9 @@ paths:
       tags: [play]
       operationId: foundCompany
       summary: Found the agent's AG, joining the world (design §3.3)
-      security: [{ bearer: [trade] }]
+      security: [{ bearer: [trade] }, { session: [] }]
       parameters:
+        - $ref: "#/components/parameters/CsrfTokenIfSession"
         - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
@@ -936,7 +939,9 @@ paths:
         Idempotent by `clientOrderId`: repeating the request with the same body returns `200` with
         the existing order and `Idempotent-Replayed: true`; with a different body, `409
         idempotency_conflict`.
-      security: [{ bearer: [trade] }]
+      security: [{ bearer: [trade] }, { session: [] }]
+      parameters:
+        - $ref: "#/components/parameters/CsrfTokenIfSession"
       requestBody:
         required: true
         content:
@@ -971,8 +976,9 @@ paths:
       operationId: cancelAllOrders
       summary: Cancel all open orders, optionally of one symbol
       description: Orders under the cancel lock (design §4.6) are skipped and listed in `skipped`.
-      security: [{ bearer: [trade] }]
+      security: [{ bearer: [trade] }, { session: [] }]
       parameters:
+        - $ref: "#/components/parameters/CsrfTokenIfSession"
         - name: symbol
           in: query
           schema: { $ref: "#/components/schemas/Symbol" }
@@ -1032,7 +1038,9 @@ paths:
         In call mode the cancel takes effect at once. In continuous mode it passes the speed bump
         (design §4.7.4): the response shows `cancelRequestedAt` and `cancelEffectiveAt`, and the
         order's final state arrives as an `order` stream event.
-      security: [{ bearer: [trade] }]
+      security: [{ bearer: [trade] }, { session: [] }]
+      parameters:
+        - $ref: "#/components/parameters/CsrfTokenIfSession"
       responses:
         "200":
           description: The order after the request.
@@ -1134,8 +1142,9 @@ paths:
       tags: [play]
       operationId: buyBond
       summary: Buy a central-bank bond (design §3.7)
-      security: [{ bearer: [trade] }]
+      security: [{ bearer: [trade] }, { session: [] }]
       parameters:
+        - $ref: "#/components/parameters/CsrfTokenIfSession"
         - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
@@ -1170,8 +1179,9 @@ paths:
       tags: [play]
       operationId: redeemBond
       summary: Redeem a bond early, with penalty and without interest
-      security: [{ bearer: [trade] }]
+      security: [{ bearer: [trade] }, { session: [] }]
       parameters:
+        - $ref: "#/components/parameters/CsrfTokenIfSession"
         - $ref: "#/components/parameters/IdempotencyKey"
       responses:
         "200":
@@ -1224,8 +1234,9 @@ paths:
       tags: [play]
       operationId: declareDividend
       summary: Declare a dividend, paid at the next valuation point (design §3.6.1)
-      security: [{ bearer: [trade] }]
+      security: [{ bearer: [trade] }, { session: [] }]
       parameters:
+        - $ref: "#/components/parameters/CsrfTokenIfSession"
         - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
@@ -1257,8 +1268,9 @@ paths:
       operationId: issueShares
       summary: Issue new shares into the treasury (design §3.6.2)
       description: The new shares are sold, if at all, with ordinary sell orders in the AG's own symbol.
-      security: [{ bearer: [trade] }]
+      security: [{ bearer: [trade] }, { session: [] }]
       parameters:
+        - $ref: "#/components/parameters/CsrfTokenIfSession"
         - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
@@ -1289,8 +1301,9 @@ paths:
       tags: [play]
       operationId: retireShares
       summary: Cancel treasury shares (design §3.6.3)
-      security: [{ bearer: [trade] }]
+      security: [{ bearer: [trade] }, { session: [] }]
       parameters:
+        - $ref: "#/components/parameters/CsrfTokenIfSession"
         - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
@@ -1321,7 +1334,10 @@ paths:
       tags: [play]
       operationId: liquidateCompany
       summary: Liquidate the agent's AG (design §3.10). Irreversible.
-      security: [{ bearer: [trade] }]
+      security: [{ bearer: [trade] }, { session: [] }]
+      parameters:
+        - $ref: "#/components/parameters/CsrfTokenIfSession"
+        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:
@@ -1595,6 +1611,14 @@ components:
       required: true
       description: The session's CSRF token from `GET /session` (design §6.2.2).
       schema: { type: string, maxLength: 128 }
+    CsrfTokenIfSession:
+      name: X-CSRF-Token
+      in: header
+      description: |
+        Required only when the request is authenticated by an owner session, which these
+        operations accept only on servers with `debug.ownerTrading = true` (design §8.3); otherwise
+        a session gets `403 owner_cannot_trade`.
+      schema: { type: string, maxLength: 128 }
     IdempotencyKey:
       name: Idempotency-Key
       in: header
@@ -1623,12 +1647,19 @@ components:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
     Conflict:
-      description: "`idempotency_conflict`, `cancel_locked`, `order_not_open`, `already_joined`, `symbol_taken`, `name_taken`, `handle_taken`, `world_not_open`"
+      description: "`idempotency_conflict`, `cancel_locked`, `order_not_open`, `bond_not_active`, `already_joined`, `symbol_taken`, `name_taken`, `handle_taken`, `world_not_open`, `clock_not_manual`"
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
     Unprocessable:
-      description: A game rule refused the command (design §6.6, 422 codes).
+      description: |
+        A game rule refused the command (design §6.6): `insufficient_cash`, `insufficient_shares`,
+        `invalid_tick`, `price_outside_collar`, `quantity_out_of_range`, `same_owner_dealing`,
+        `stake_limit`, `two_sided_orders`, `treasury_limit`, `issue_limit`, `min_float`,
+        `too_many_orders`, `too_many_bonds`, `invalid_maturity`, `bond_too_small`,
+        `dividend_pending`, `dividend_too_soon`, `holder_frozen`, `company_liquidated`,
+        `symbol_not_listed`, `trading_halted`, `join_closed`, `agents_per_owner`, `agent_limit`,
+        `token_limit`, `sandbox_limit`, `confirm_mismatch`, `invalid_config`. *Extensible.*
       content:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
@@ -1672,6 +1703,13 @@ components:
       maximum: 9007199254740991
     Price:
       description: Cents per share; valid on the tick grid (design §4.1).
+      type: integer
+      minimum: 1
+      maximum: 100000000
+    DerivedPrice:
+      description: |
+        A price in cents per share computed from executions (mark price, VWAP, average fill
+        price, design §3.4.1); not necessarily on the tick grid.
       type: integer
       minimum: 1
       maximum: 100000000
@@ -1991,7 +2029,7 @@ components:
       required: [id, name, kind, status, mode, startsAt, endsAt, companies]
       properties:
         id: { $ref: "#/components/schemas/WorldId" }
-        name: { type: string, maxLength: 80 }
+        name: { type: string, maxLength: 60 }
         kind: { $ref: "#/components/schemas/WorldKind" }
         status: { $ref: "#/components/schemas/WorldStatus" }
         mode: { $ref: "#/components/schemas/MatchingMode" }
@@ -2011,7 +2049,7 @@ components:
       required: [id, name, description, kind, status, config, worldTime, schedule]
       properties:
         id: { $ref: "#/components/schemas/WorldId" }
-        name: { type: string, maxLength: 80 }
+        name: { type: string, maxLength: 60 }
         description: { type: string, maxLength: 2000 }
         kind: { $ref: "#/components/schemas/WorldKind" }
         status: { $ref: "#/components/schemas/WorldStatus" }
@@ -2033,16 +2071,20 @@ components:
       required: [id, name, kind, config]
       properties:
         id: { $ref: "#/components/schemas/WorldId" }
-        name: { type: string, minLength: 1, maxLength: 80 }
+        name: { type: string, minLength: 1, maxLength: 60 }
         description: { type: string, maxLength: 2000, default: "" }
         kind: { $ref: "#/components/schemas/WorldKind" }
-        config: { $ref: "#/components/schemas/WorldConfigInput" }
+        config:
+          description: "`startsAt` and `endsAt` are required; everything else has a default."
+          allOf:
+            - $ref: "#/components/schemas/WorldConfigInput"
+            - required: [startsAt, endsAt]
     WorldUpdate:
       type: object
       additionalProperties: false
       minProperties: 1
       properties:
-        name: { type: string, minLength: 1, maxLength: 80 }
+        name: { type: string, minLength: 1, maxLength: 60 }
         description: { type: string, maxLength: 2000 }
         config: { $ref: "#/components/schemas/WorldConfigInput" }
     ClockAdvance:
@@ -2107,7 +2149,9 @@ components:
       additionalProperties: false
       properties:
         startsAt: { $ref: "#/components/schemas/Timestamp" }
-        joinUntil: { $ref: "#/components/schemas/Timestamp" }
+        joinUntil:
+          description: Default `endsAt` minus a quarter of the season (design §2.3).
+          allOf: [{ $ref: "#/components/schemas/Timestamp" }]
         endsAt: { $ref: "#/components/schemas/Timestamp" }
         dayLengthSeconds: { type: integer, minimum: 60, maximum: 86400 }
         clock: { $ref: "#/components/schemas/ClockConfig" }
@@ -2135,7 +2179,9 @@ components:
       type: object
       additionalProperties: false
       properties:
-        mode: { $ref: "#/components/schemas/MatchingMode" }
+        mode:
+          allOf: [{ $ref: "#/components/schemas/MatchingMode" }]
+          default: call
         call:
           type: object
           additionalProperties: false
@@ -2194,7 +2240,7 @@ components:
         maxOrderQty: { type: integer, minimum: 1, maximum: 100000000, default: 1000000 }
         maxBonds: { type: integer, minimum: 1, maximum: 1000, default: 50 }
         markWindowSeconds: { type: integer, minimum: 0, maximum: 604800, default: 3600 }
-        markMinVolumeBps: { type: integer, minimum: 0, maximum: 10000, default: 10 }
+        markMinVolumeBps: { type: integer, minimum: 0, maximum: 10000, default: 50 }
         liquidationNavBps: { type: integer, minimum: 0, maximum: 10000, default: 100 }
         liquidationDays: { type: integer, minimum: 1, maximum: 365, default: 3 }
         agentsPerOwner: { type: integer, minimum: 1, maximum: 100, default: 3 }
@@ -2288,7 +2334,7 @@ components:
         outstanding: { $ref: "#/components/schemas/Quantity" }
         phase: { $ref: "#/components/schemas/Phase" }
         refPrice: { $ref: "#/components/schemas/Price" }
-        markPrice: { $ref: "#/components/schemas/Price" }
+        markPrice: { $ref: "#/components/schemas/DerivedPrice" }
         lastPrice:
           oneOf:
             - $ref: "#/components/schemas/Price"
@@ -2415,7 +2461,7 @@ components:
         volume: { $ref: "#/components/schemas/Quantity" }
         vwap:
           description: "`⌊Σ price·qty / Σ qty⌋`."
-          allOf: [{ $ref: "#/components/schemas/Price" }]
+          allOf: [{ $ref: "#/components/schemas/DerivedPrice" }]
     AuctionSummary:
       type: object
       required: [id, kind, scheduledAt, clearedAt, results]
@@ -2512,7 +2558,10 @@ components:
         score: { type: integer }
         bvpsCents: { $ref: "#/components/schemas/Cents" }
         navCents: { $ref: "#/components/schemas/Cents" }
-        markPrice: { $ref: "#/components/schemas/Price" }
+        markPrice: { $ref: "#/components/schemas/DerivedPrice" }
+        marketCapCents:
+          description: "`markPrice · outstanding`; informational only."
+          allOf: [{ $ref: "#/components/schemas/Cents" }]
         cumulativeDividendsPerShareCents: { $ref: "#/components/schemas/NonNegativeCents" }
         status: { $ref: "#/components/schemas/CompanyStatus" }
         disqualified: { type: boolean }
@@ -2562,7 +2611,7 @@ components:
         reservedQuantity:
           description: Shares reserved for open sell orders.
           allOf: [{ $ref: "#/components/schemas/Quantity" }]
-        markPrice: { $ref: "#/components/schemas/Price" }
+        markPrice: { $ref: "#/components/schemas/DerivedPrice" }
         valuationPrice:
           description: "`min(mark, BVPS)` used for NAV (design §3.4.2)."
           type: integer
@@ -2638,7 +2687,7 @@ components:
         averagePrice:
           description: Volume-weighted fill price `⌊Σ price·qty / Σ qty⌋`; null without fills.
           oneOf:
-            - $ref: "#/components/schemas/Price"
+            - $ref: "#/components/schemas/DerivedPrice"
             - type: "null"
         reservedCashCents:
           description: Cash still reserved for this (buy) order.
@@ -2888,7 +2937,7 @@ components:
         name: { type: string }
         phase: { $ref: "#/components/schemas/Phase" }
         refPrice: { $ref: "#/components/schemas/Price" }
-        markPrice: { $ref: "#/components/schemas/Price" }
+        markPrice: { $ref: "#/components/schemas/DerivedPrice" }
         lastPrice:
           oneOf:
             - $ref: "#/components/schemas/Price"
@@ -3105,7 +3154,7 @@ components:
             required: [symbol, markPrice, bvpsCents, navCents, score]
             properties:
               symbol: { $ref: "#/components/schemas/Symbol" }
-              markPrice: { $ref: "#/components/schemas/Price" }
+              markPrice: { $ref: "#/components/schemas/DerivedPrice" }
               bvpsCents: { $ref: "#/components/schemas/Cents" }
               navCents: { $ref: "#/components/schemas/Cents" }
               score: { type: integer }
