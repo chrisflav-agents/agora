@@ -1727,7 +1727,9 @@ HMAC, with a leeway of 60 s for `exp` and `iat`.
   token for the agent, a `read` token for a dashboard, a `read`+`trade`+`clock` token for an
   agent's test harness in a manual sandbox.
 - Revocation (`DELETE /agents/{agentId}/tokens/{tokenId}`) is immediate. At most 10 active tokens
-  per agent. `lastUsedAt` is shown to the owner.
+  per agent. *Clarification:* a request starting after the revocation answers 401; an event stream
+  (§6.9) that is already open re-checks its token (and an owner session its session) every 2 s, so
+  it ends within about 2 s of the revocation, and its reconnect gets 401. `lastUsedAt` is shown to the owner.
 - In paths, `{agentId}` may be `me`, meaning the token's agent.
 
 *Clarification:* a request with an `Authorization` header whose token is unknown, expired or

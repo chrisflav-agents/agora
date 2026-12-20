@@ -286,6 +286,7 @@ def oidcLink (c : Ctx) : H Out := do
       | some h => (Password.verify pw h : IO Bool)
       | none => pure false
     unless okPw do fail 403 "forbidden" "The password is wrong." (some "password")
+    c.hashingDone
   let (url, cookie) ← c.startOidc cfg returnTo (some s.accountId)
   return { status := 200, body := Json.mkObj [("location", Json.str url)], headers := #[("Set-Cookie", cookie)] }
 
@@ -306,14 +307,17 @@ def listIdentities (c : Ctx) : H Out := do
   return ok (Json.mkObj [("items", Json.arr items)])
 
 /-- Unlink an identity from the session's account; never the last way in (`409 last_login_method`
-for the only identity of an account without a password). -/
+for the only identity of an account without a password). Only identities of the configured
+provider are ways in: one of another issuer (a provider configured before) can always go. -/
 def unlinkIdentity (c : Ctx) (id : String) : H Out := do
   let s ← c.requireSession
+  let issuer := c.app.config.oidc.map (·.issuer)
   let res ← c.withDb fun db => db.transaction (mode := .immediate) do
     let rows ← identityRows db s.accountId
     let some r := rows.find? (fun r => identityId r[0]!.str! r[1]!.str! == id) | return 404
     let hasPassword := ((← Auth.accountRow? db s.accountId).bind (·[6]!.str?)).isSome
-    if rows.size == 1 && !hasPassword then return 409
+    let usable := rows.filter fun x => some x[0]!.str! == issuer
+    if !hasPassword && some r[0]!.str! == issuer && usable.size == 1 then return 409
     Db.execP db "DELETE FROM oidc_identities WHERE issuer = ? AND subject = ? AND account_id = ?"
       #[r[0]!, r[1]!, .text s.accountId]
     return 204

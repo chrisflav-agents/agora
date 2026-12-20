@@ -118,6 +118,54 @@ describe("ApiClient", () => {
     expect(lost).toBe(1);
   });
 
+  it("reads the session again after csrf_failed and repeats the write once", async () => {
+    const session = (id: string, csrfToken: string) => ({ account: { id }, csrfToken, expiresAt: "2027-01-01T00:00:00Z" });
+    const f = fakeFetch([json(403, { code: "csrf_failed" }), json(200, session("acc_1", "fresh")), new Response(null, { status: 204 })]);
+    const c = new ApiClient({ fetch: f.fetch });
+    c.setCsrfToken("stale", "acc_1");
+    const seen: string[] = [];
+    c.onSession((s) => seen.push(s.csrfToken));
+    await c.post("/auth/logout", {});
+    expect(f.calls.map((x) => `${x.init.method} ${x.url}`)).toEqual([
+      "POST /api/v1/auth/logout",
+      "GET /api/v1/session",
+      "POST /api/v1/auth/logout",
+    ]);
+    expect(header(f.calls[0]!, "X-CSRF-Token")).toBe("stale");
+    expect(header(f.calls[2]!, "X-CSRF-Token")).toBe("fresh");
+    expect(seen).toEqual(["fresh"]);
+
+    // a second refusal is final
+    const g = fakeFetch([json(403, { code: "csrf_failed" }), json(200, session("acc_1", "t2")), json(403, { code: "csrf_failed" })]);
+    const c2 = new ApiClient({ fetch: g.fetch });
+    c2.setCsrfToken("stale", "acc_1");
+    const err = await c2.post("/auth/logout", {}).catch((e: unknown) => e);
+    expect((err as ApiError).code).toBe("csrf_failed");
+    expect(g.calls).toHaveLength(3);
+  });
+
+  it("does not repeat a write for another account", async () => {
+    const f = fakeFetch([
+      json(403, { code: "csrf_failed" }),
+      json(200, { account: { id: "acc_2" }, csrfToken: "other", expiresAt: "2027-01-01T00:00:00Z" }),
+    ]);
+    const c = new ApiClient({ fetch: f.fetch });
+    c.setCsrfToken("stale", "acc_1");
+    const err = await c.post("/auth/logout", {}).catch((e: unknown) => e);
+    expect((err as ApiError).code).toBe("csrf_failed");
+    expect(f.calls).toHaveLength(2);
+  });
+
+  it("reports a lost session found elsewhere only while a session is assumed", () => {
+    const c = new ApiClient({ fetch: fakeFetch([]).fetch });
+    let lost = 0;
+    c.onUnauthenticated(() => lost++);
+    c.reportUnauthenticated();
+    c.setCsrfToken("tok", "acc_1");
+    c.reportUnauthenticated();
+    expect(lost).toBe(1);
+  });
+
   it("maps network failures", async () => {
     const c = new ApiClient({
       fetch: (async () => {

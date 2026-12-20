@@ -3,7 +3,7 @@
 // score. The log is public once a public world has ended; before that only admins read it, and the
 // creator reads its sandboxes' logs at any time. Other callers get 403/404, which the pages show.
 
-import { api } from "./api/client";
+import { api, type ApiClient } from "./api/client";
 import type { WorldEvent } from "./api/types";
 
 export interface CompanyPoint {
@@ -67,18 +67,21 @@ export function parseValuationEvent(e: WorldEvent): ValuationPoint | null {
   };
 }
 
-/** Reads the whole log page by page (at most `maxPages` of 5 000 events) and keeps the valuations. */
-export async function loadValuationHistory(worldId: string, signal: AbortSignal, maxPages = 40): Promise<ValuationPoint[]> {
+/** Reads every `ValuationComputed` event of the log, page by page (the server filters by type), and
+ * keeps the valuations. There is no page limit, so the latest points are never left out. */
+export async function loadValuationHistory(worldId: string, signal: AbortSignal, client: ApiClient = api): Promise<ValuationPoint[]> {
+  const limit = 5000;
   const out: ValuationPoint[] = [];
   let afterSeq = 0;
-  for (let page = 0; page < maxPages; page++) {
-    const r = await api.get("/worlds/{worldId}/events", { path: { worldId }, query: { afterSeq, limit: 5000 }, signal });
+  for (;;) {
+    const r = await client.get("/worlds/{worldId}/events", { path: { worldId }, query: { afterSeq, type: "ValuationComputed", limit }, signal });
     for (const e of r.data.items) {
       const p = parseValuationEvent(e);
       if (p) out.push(p);
     }
     const last = r.data.items[r.data.items.length - 1];
-    if (!last || last.seq >= r.data.lastSeq) break;
+    // a filtered page shorter than `limit` is the last one
+    if (!last || r.data.items.length < limit || last.seq >= r.data.lastSeq) break;
     afterSeq = last.seq;
   }
   return out;

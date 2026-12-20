@@ -278,7 +278,9 @@ def migrations : Array String := #[
   -- 4: when a session last logged in with the OIDC provider (setting a first password needs a
   -- recent one), and how an account was created (only `create-admin` accounts become admins)
   "ALTER TABLE sessions ADD COLUMN oidc_auth_at INTEGER;
-   ALTER TABLE accounts ADD COLUMN origin TEXT NOT NULL DEFAULT 'unknown';"
+   ALTER TABLE accounts ADD COLUMN origin TEXT NOT NULL DEFAULT 'unknown';",
+  -- 5: the event log filtered by type (`GET /worlds/{id}/events?type=…`, e.g. the valuation history)
+  "CREATE INDEX events_type ON events (world_id, type, seq);"
 ]
 
 def bindAll (stmt : SQLite.Stmt) (ps : Array SqlVal) : IO Unit := do

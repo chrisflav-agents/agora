@@ -27,6 +27,9 @@ structure Ctx where
   limit : Limit
   /-- Remaining requests of the agent's order bucket (for the snapshot's `limits`). -/
   orderRemaining : Nat := 0
+  /-- Frees the request's thread slot for password hashing (`Password.takeThread`) once it has
+  hashed, so that what follows (e.g. a lookup at the login provider) does not hold it. -/
+  hashingDone : IO Unit := pure ()
 
 def Ctx.db (c : Ctx) : Db := c.app.db
 
@@ -305,11 +308,15 @@ def getLeaderboard (c : Ctx) (id : WorldId) : H Out := do
   return withSeq s (ok (leaderboardJson s (← c.names)))
 
 /-- The raw event log (§6.3.4): a sandbox's creator's agents with `read`; everybody once a public
-world has ended. -/
+world has ended. `type` keeps only the events of that type (the valuation history of the UI reads
+only `ValuationComputed`). -/
 def listEvents (c : Ctx) (id : WorldId) : H Out := do
   let a ← c.actor id
   let afterSeq ← qNat c.req "afterSeq" 0 1000000000000 0
   let limit ← qNat c.req "limit" 1 5000 1000
+  let type := c.req.param "type"
+  if let some t := type then
+    unless 0 < t.length && t.length ≤ 64 && t.all Char.isAlphanum do badParam "Invalid event type." (some "type")
   let s ← a.state.get
   -- a session that sees a sandbox is its creator's or an admin's (`mayView`)
   if a.row.kind == .sandbox then
@@ -318,8 +325,12 @@ def listEvents (c : Ctx) (id : WorldId) : H Out := do
       else notFound
   else if s.status != .ended && !(c.token.isNone && c.session.any (·.isAdmin)) then
     fail 403 "forbidden" "The event log of a public world is published when the world has ended."
-  let rows ← c.withDb fun db => Db.queryP db "SELECT payload FROM events WHERE world_id = ? AND seq > ? ORDER BY seq LIMIT ?"
-    #[.text id, .int afterSeq, .int limit]
+  let rows ← c.withDb fun db => match type with
+    | none => Db.queryP db "SELECT payload FROM events WHERE world_id = ? AND seq > ? ORDER BY seq LIMIT ?"
+        #[.text id, .int afterSeq, .int limit]
+    | some t => Db.queryP db
+        "SELECT payload FROM events WHERE world_id = ? AND type = ? AND seq > ? ORDER BY seq LIMIT ?"
+        #[.text id, .text t, .int afterSeq, .int limit]
   let items := rows.filterMap fun r => (Json.parse r[0]!.str!).toOption.map fun j =>
     let get (k : String) := (j.getObjVal? k).toOption.getD Json.null
     let payload := match j with

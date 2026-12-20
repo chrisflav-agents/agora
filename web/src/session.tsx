@@ -2,7 +2,7 @@
 // browser; the UI only keeps the CSRF token from `GET /session` in memory and sends it with every
 // write. Nothing about the session is stored in localStorage.
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, ApiError } from "./api/client";
 import type { Session } from "./api/types";
 import { clearCache } from "./data";
@@ -24,12 +24,23 @@ const SessionContext = createContext<SessionApi | null>(null);
 
 const anonymous: SessionState = { status: "anonymous", session: null };
 
+/** The delay before asking for the session again after a failure that was not 401: 1 s doubling to 30 s. */
+export function sessionRetryMs(attempt: number): number {
+  return Math.min(30_000, 1000 * 2 ** attempt);
+}
+
 export function SessionProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<SessionState>({ status: "loading", session: null });
+  const account = useRef<string | null>(null);
+  const settled = useRef(false);
 
   const adopt = useCallback((s: Session | null) => {
-    api.setCsrfToken(s?.csrfToken ?? null);
-    if (!s) clearCache();
+    const id = s?.account.id ?? null;
+    api.setCsrfToken(s?.csrfToken ?? null, id);
+    // private data must outlive neither the session nor pass on to another account
+    if (!s || (account.current !== null && account.current !== id)) clearCache();
+    account.current = id;
+    settled.current = true;
     setState(s ? { status: "authenticated", session: s } : anonymous);
   }, []);
 
@@ -37,18 +48,37 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     try {
       adopt((await api.get("/session", {})).data);
     } catch (e) {
+      // anything but 401 says nothing about the session
       if (e instanceof ApiError && e.status === 401) adopt(null);
-      else setState((s) => (s.status === "loading" ? anonymous : s));
     }
   }, [adopt]);
 
   useEffect(() => {
-    api.get("/session", {}).then(
-      (r) => adopt(r.data),
-      // 401: no session; any other failure: treat the visitor as anonymous until a page asks again
-      () => adopt(null),
-    );
-    return api.onUnauthenticated(() => adopt(null));
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ask = (attempt: number) => {
+      api.get("/session", {}).then(
+        (r) => {
+          if (!stopped && !settled.current) adopt(r.data);
+        },
+        (e: unknown) => {
+          if (stopped || settled.current) return;
+          if (e instanceof ApiError && e.status === 401) adopt(null);
+          // 503 or a network failure: the cookie may well be valid, so ask again rather than
+          // treating the visitor as logged out (which would send owner pages to the login page)
+          else timer = setTimeout(() => ask(attempt + 1), sessionRetryMs(attempt));
+        },
+      );
+    };
+    ask(0);
+    const offUnauthenticated = api.onUnauthenticated(() => adopt(null));
+    const offSession = api.onSession(adopt);
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      offUnauthenticated();
+      offSession();
+    };
   }, [adopt]);
 
   const login = useCallback(

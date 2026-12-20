@@ -13,7 +13,7 @@ implementation rather than one written for this project. Verification reads the 
 the stored string, so they can be raised later; `needsRehash` tells when a stored hash uses weaker
 ones. Hashing takes 64 MiB and on the order of 100 ms, so at most `hashSlots` run at once and at
 most `hashQueueMax` wait or run (`gate`): beyond that, `hash` and `verify` throw (`isBusy`) instead of
-queueing, which the API answers with `503 unavailable`. The request pipeline runs the endpoints
+queueing, which the API answers with `503 unavailable`. The request pipeline runs the requests
 that hash on dedicated threads, so a queue of logins never holds the threads that serve the rest of
 the API; it checks the rate limits (§6.8) first, which bound how often each client gets to hash,
 and starts at most `threadsMax` such threads at once (`takeThread`), answering `503` beyond.

@@ -662,8 +662,11 @@ details.debug {
   align-items: center;
 }
 
+/* the charts draw in a 640-unit wide viewBox, so their text scales with them: bounded in width,
+   tick labels stay within about 1.25 times their size on wide screens */
 .plot {
   width: 100%;
+  max-width: 800px;
   height: auto;
   display: block;
   touch-action: pan-y;

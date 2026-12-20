@@ -62,10 +62,15 @@ def loginRoute (method : String) (segs : List String) : Bool :=
   | _, _ => false
 
 /-- The endpoints that hash passwords (Argon2id): run on a dedicated thread (`Password.gate`). -/
-def hashingRoute (method : String) (segs : List String) : Bool :=
-  match method, segs with
-  | "POST", ["auth", "login"] | "POST", ["auth", "register"] | "PATCH", ["account"]
-  | "POST", ["auth", "oidc", "link"] => true
+def hashingRequest (r : Req) : Bool :=
+  -- a password in the body: only then do these hash (a change of the display name or a link with a
+  -- recent provider login does not, and a link's provider lookup should not hold a thread slot)
+  let hasPassword := match Json.parse r.body with
+    | .ok (.obj kvs) => kvs.contains "password"
+    | _ => false
+  match r.method, r.segs with
+  | "POST", ["auth", "login"] | "POST", ["auth", "register"] => true
+  | "PATCH", ["account"] | "POST", ["auth", "oidc", "link"] => hasPassword
   | _, _ => false
 
 def unsafeMethod (m : String) : Bool := m == "POST" || m == "PATCH" || m == "PUT" || m == "DELETE"
@@ -237,7 +242,7 @@ def hashingBusy : ApiError :=
 /-- Run the pipeline for one API request; `run` runs the endpoint itself, after authentication,
 rate limits and CSRF checks (on another thread, for the endpoints that hash). -/
 def handleWith {m : Type → Type} [Monad m] [MonadLiftT IO m] (app : App) (r : Req)
-    (run : IO (Except ApiError Out) → m (Except ApiError Out)) : m Out := do
+    (run : IO (Except ApiError Out) → m (Except ApiError Out)) (hashingDone : IO Unit := pure ()) : m Out := do
   let requestId := "req_" ++ (← (Crypto.randomAlnum 20 : IO String))
   let start ← (IO.monoMsNow : IO Nat)
   let now ← (wallNow : IO Nat)
@@ -245,7 +250,7 @@ def handleWith {m : Type → Type} [Monad m] [MonadLiftT IO m] (app : App) (r : 
     | .error e => pure ({ status := e.status, body := problem app e requestId, headers := e.headers }, none, some e)
     | .ok adm =>
       let ctx : Ctx := { app, req := r, token := adm.token, session := adm.session, now, requestId,
-                         limit := adm.limit, orderRemaining := adm.orderRemaining }
+                         limit := adm.limit, orderRemaining := adm.orderRemaining, hashingDone }
       let res ← run do
         try dispatch ctx |>.run
         catch e =>
@@ -542,20 +547,25 @@ instance : Handler AppHandler where
           let st ← Body.stream gen
           return builder.body st
       | _, _ =>
-        if hashingRoute r.method r.segs then
+        if hashingRequest r then
           -- Argon2id may wait for a permit and takes 64 MiB and ~100 ms: not on a worker thread.
           -- The rate limits are checked before (`handleWith`), and the threads are bounded, so a
           -- flood of logins neither starts a thread per request nor waits for one.
-          let o ← handleWith (m := Async) app r fun act => do
+          -- The slot is freed when the request ends, or earlier once it has hashed (`hashingDone`).
+          let held ← (IO.mkRef false : BaseIO (IO.Ref Bool))
+          let release : IO Unit := do if ← held.modifyGet (·, false) then Password.releaseThread
+          let o ← handleWith (m := Async) (hashingDone := release) app r fun act => do
             unless ← (Password.takeThread : BaseIO Bool) do return .error hashingBusy
-            let res ← Async.ofIOTask (IO.asTask (prio := .dedicated) (try act finally Password.releaseThread))
+            held.set true
+            let res ← Async.ofIOTask (IO.asTask (prio := .dedicated) (try act finally release))
             IO.ofExcept res
           respond o
         else respond (← (handle app r : IO Out))
     | _ =>
+      let requestId := "req_" ++ (← (Crypto.randomAlnum 20 : IO String))
       let nf : Out := {
-        status := 404, contentType := "application/problem+json"
-        body := problem app { status := 404, code := "not_found", detail := "Not found." } "req_0" }
+        status := 404, contentType := "application/problem+json", headers := #[("Request-Id", requestId)]
+        body := problem app { status := 404, code := "not_found", detail := "Not found." } requestId }
       let isApi := match segs with
         | "api" :: _ => true
         | _ => false

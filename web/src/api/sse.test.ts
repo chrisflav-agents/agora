@@ -76,6 +76,31 @@ describe("openWorldStream", () => {
     expect(statuses.at(-1)).toBe("failed");
   });
 
+  it("reports a 401 as the end of the session and stops", async () => {
+    let lost = 0;
+    let calls = 0;
+    const statuses: string[] = [];
+    await new Promise<void>((resolve) => {
+      openWorldStream({
+        worldId: "w1",
+        fetch: (async () => {
+          calls++;
+          return new Response(null, { status: 401 });
+        }) as unknown as typeof fetch,
+        sleep: async () => undefined,
+        onMessage: () => undefined,
+        onStatus: (s) => {
+          statuses.push(s);
+          if (s === "failed") setTimeout(resolve, 0);
+        },
+        onUnauthenticated: () => lost++,
+      });
+    });
+    expect(lost).toBe(1);
+    expect(calls).toBe(1);
+    expect(statuses.at(-1)).toBe("failed");
+  });
+
   it("reports a gap when it reconnects without a position", async () => {
     let gaps = 0;
     let calls = 0;
