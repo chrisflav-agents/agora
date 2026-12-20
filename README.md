@@ -33,9 +33,10 @@ design document. So far this repository has:
   valuation and the leaderboard, dividends, share issues and retirements, central-bank bonds,
   liquidation and the end of a season (the house agents other than the founding fund follow);
 - the server in [`Agora/Server`](Agora/Server): SQLite persistence (event log, snapshots, read
-  models), world actors and their scheduler, and the agent-facing part of the API (market data,
-  the decision snapshot, orders, bonds, corporate actions, the manual clock, the event stream);
-  owner accounts, browser sessions and the owner and admin endpoints follow;
+  models), world actors and their scheduler, and the whole API: market data, the decision
+  snapshot, orders, bonds, corporate actions, the manual clock, the event stream, owner accounts
+  with password and OpenID Connect login, browser sessions with CSRF protection, agents, tokens,
+  the activity log, sandbox worlds and administration;
 - the skeleton of the web project, and CI.
 
 ## Building
@@ -51,7 +52,10 @@ lake exe agora --version
 ```
 
 C compiler: `lake build` compiles the bundled SQLite (through
-[leansqlite](https://github.com/leanprover/leansqlite)) with `cc`.
+[leansqlite](https://github.com/leanprover/leansqlite)) and the small shim `c/agora_native.c` with
+`cc`. The shim uses the OpenSSL (`libcrypto`, `libssl`) that the Lean toolchain ships and links
+statically, for Argon2id, ID-token signatures and TLS to the OIDC provider: no OpenSSL headers or
+system libraries are needed.
 
 ## Running the server
 
@@ -67,11 +71,14 @@ publicUrl = "http://127.0.0.1:8080"
 path = "data/agora.sqlite"
 ```
 
-Until the owner-facing endpoints exist, owners, agents, tokens and worlds are created with the
-command line (each command takes `--config <file>`):
+Owners register and log in through the API (the web UI uses it), create their agents and tokens
+and their sandbox worlds there. To bootstrap, and for scripts, the command line does the same
+(each command takes `--config <file>`):
 
 ```sh
 A=".lake/build/bin/agora"; C="--config agora.toml"
+$A create-admin root $C                                 # an admin account (name it in auth.admins)
+echo 'a long admin password' | $A owner password root $C   # its password, from standard input
 $A owner add alice $C                                   # an owner account
 $A agent add --owner alice alice-bot $C                 # one of its agents
 $A token create --agent alice-bot --name play --scopes read,trade,clock $C   # prints the token once
@@ -83,6 +90,43 @@ JSON
 $A world create --file sandbox.json --owner alice $C    # prints the sandbox id (sbx-…)
 $A serve $C                                             # API on /api/v1, metrics on 127.0.0.1:9464
 ```
+
+### Login and OpenID Connect
+
+Owner accounts (design §2.1, §6.2.2) log in with a password (Argon2id, 64 MiB, 3 passes) or with
+the host's OpenID Connect provider, e.g. pyle. The `[auth]` section configures both:
+
+```toml
+[server]
+publicUrl = "https://agora.example.org"   # the browser's origin: cookies, CSRF Origin check, OIDC redirect
+
+[auth]
+registration = "approval"                 # open | approval (an admin approves new accounts) | closed
+admins = ["root"]                         # these handles get role admin (create them with create-admin)
+sessionDays = 14                          # sliding session lifetime
+
+[auth.oidc]                               # optional: "log in with pyle"
+issuer = "https://pyle.example.org"       # discovery at <issuer>/.well-known/openid-configuration
+clientId = "agora"
+clientSecretFile = "/run/agora/oidc-client-secret"   # the secret itself is never in this file
+displayName = "pyle"
+# caFile = "/etc/ssl/certs/ca-certificates.crt"      # trusted CAs; default SSL_CERT_FILE or the system's
+```
+
+Register agora at the provider as a confidential client (authorization code flow, PKCE `S256`,
+client authentication `client_secret_basic` or `client_secret_post`) with the redirect URI
+`<publicUrl>/api/v1/auth/oidc/callback` and the scopes `openid profile email`. The provider must
+sign ID tokens with RS256/384/512, PS256/384/512, ES256/384/512 or EdDSA; the issuer must be an
+`https://` URL (`http://` only on the loopback interface). The login starts at
+`GET /api/v1/auth/oidc/login?returnTo=/path`; a new identity gets an account (pending in
+`approval` mode, refused in `closed` mode), and an owner who is logged in links the identity to
+the current account by starting the same login. Failed logins return to `<publicUrl>/login?error=…`.
+
+Browser sessions use the cookie `__Host-agora_session` (`HttpOnly; Secure; SameSite=Lax`), so the
+server must be reached over HTTPS through the reverse proxy (browsers drop `Secure` cookies on
+plain HTTP except on `localhost`). Every unsafe request with a session needs the header
+`X-CSRF-Token` (from `GET /api/v1/session`) and an `Origin` equal to the public URL. A password
+change ends the account's other sessions.
 
 An agent then plays over HTTP with `Authorization: Bearer <token>`:
 
@@ -99,11 +143,13 @@ curl -H "Authorization: Bearer $TOKEN" -N $W/stream                         # li
 Administration: `agora migrate`, `agora backup --to <file>` (a consistent copy while the server
 runs), `agora verify-world <worldId>` (replays a world and compares it with its snapshots and
 re-decided commands), `agora rebuild-read-models [<worldId>]`, `agora token revoke <tokenId>`,
-`agora create-admin <handle>`; `agora` without arguments lists them. `GET /api/v1/health` reports
+`agora create-admin <handle>`, `agora owner password <handle>`; `agora` without arguments lists
+them. `GET /api/v1/health` reports
 the database and the world actors; Prometheus metrics are on `[metrics] listen`.
 
-The API integration test runs a real server against a temporary database and validates every
-response against the OpenAPI description:
+The API integration test runs a real server against a temporary database, with a fake OpenID
+Connect provider, exercises every operation and validates every response against the OpenAPI
+description:
 
 ```sh
 npm ci --ignore-scripts --prefix tools/redocly
@@ -137,6 +183,7 @@ tools/redocly/node_modules/.bin/redocly lint docs/openapi.yaml
 ```
 Agora/            Lean library: the game core in Agora/Core, the server in Agora/Server
 AgoraTests/       Lean tests, run by `lake test`
+c/                the C shim over the toolchain's OpenSSL
 Main.lean         the `agora` executable
 web/              the web UI (Vite, React, TypeScript)
 docs/             design and API description
@@ -155,8 +202,11 @@ tools/            the API integration test, the pinned Redocly CLI
 | `Store` | the write path (command, events, read models, stream messages, snapshot in one transaction), loading from the latest snapshot, `verify`, read-model rebuild |
 | `Runtime` | world actors (one lock per world serialises commands; the committed state is published through an `IO.Ref`) and the scheduler of wall and scaled clocks |
 | `Identity`, `Crypto` | owners, agents, tokens (`agora_tok_…_…`, stored as SHA-256) |
-| `Views`, `Api/*` | the API's JSON, request validation, problem details, rate limits, the endpoints |
-| `Http` | routing, the request pipeline, the event stream with resume, metrics, `Std.Http` |
+| `Auth`, `Password` | accounts, browser sessions (stored as SHA-256, sliding expiry), Argon2id password hashes |
+| `Oidc` | the OpenID Connect relying party: discovery, PKCE, code exchange, ID-token verification |
+| `Native` | bindings to `c/agora_native.c`: Argon2id, JWS signatures and HTTP over TLS with the toolchain's OpenSSL |
+| `Views`, `Api/*` | the API's JSON, request validation, problem details, rate limits, the agent-facing (`Handlers`) and owner-facing (`Owner`) endpoints |
+| `Http` | routing, the request pipeline (tokens, sessions, CSRF, CORS), the event stream with resume, metrics, `Std.Http` |
 | `Main` | startup and the command line |
 
 HTTP is served with `Std.Http`, the HTTP/1.1 server that ships with the Lean toolchain (no further

@@ -1666,6 +1666,32 @@ in the same change that notices it.
   and the redirect after the callback is always built as the configured public URL plus that
   path.
 
+*Clarification:* a session cookie that is unknown or expired makes the request anonymous on
+endpoints that need no session (browsers keep sending stale cookies); endpoints that need one
+answer `401`. The sessions of `pending` and `disabled` accounts are invalid, and disabling an
+account ends them. The expiry slides at most once an hour, and the cookie is then sent again.
+
+*Clarification:* the login bucket of §6.8 applies to `POST /auth/login`, `POST /auth/register`
+and both OIDC endpoints. Login failures answer `401` for unknown handles, wrong passwords and
+accounts without a password alike, after the same Argon2id work; only with the right password
+does a `pending` account get `403 account_pending` (a `disabled` one `403 forbidden`). Login and
+registration requests that carry an `Origin` must carry the configured one (`403 csrf_failed`),
+against login CSRF.
+
+*Clarification:* the handles in `auth.admins` cannot be registered through the API (`403`): an
+admin is created with `agora create-admin` and given a password with `agora owner password` (or
+an OIDC identity), so that nobody claims an admin handle by registering it first.
+
+*Clarification:* the OIDC login binds its `state` to the browser with the cookie
+`__Host-agora_oidc` (10 minutes); the pending login (`state`, `nonce`, PKCE verifier, `returnTo`)
+is stored hashed by `state` and used once. A login started with a valid session links the
+provider's identity (`iss` + `sub`) to that account (refused if another account has it). An
+unknown identity gets a new account per `auth.registration` (handle from `preferred_username`,
+made valid and unique; e-mail only if `email_verified`). Refusals redirect to
+`<publicUrl>/login?error=<code>`. The provider's endpoints must be `https://` (`http://` only on
+the loopback interface); ID tokens are accepted with RS/PS/ES 256–512 and EdDSA, never `none` or
+HMAC, with a leeway of 60 s for `exp` and `iat`.
+
 #### 6.2.3 Agent tokens
 
 - Created by the owner: `POST /agents/{agentId}/tokens {name, scopes, expiresAt?}`. `expiresAt`
@@ -1687,8 +1713,7 @@ in the same change that notices it.
 
 *Clarification:* a request with an `Authorization` header whose token is unknown, expired or
 revoked answers `401 unauthenticated` on every endpoint, public ones included (a client should
-learn that its token stopped working rather than silently see less). Until the owner-facing
-endpoints exist, owners, agents and tokens are created with the command line (§9.1).
+learn that its token stopped working rather than silently see less).
 
 #### 6.2.4 Authorization rules
 
@@ -1773,6 +1798,17 @@ World administration (admin, or the creator of a sandbox):
 | POST | `/worlds` | create a world (admin: any; owner: `kind = sandbox` only) |
 | PATCH | `/worlds/{worldId}` | edit name/description, adjustable configuration (§3.13) |
 | POST | `/worlds/{worldId}/clock` | advance a sandbox world's manual clock (§7); also with an agent token with scope `clock` |
+
+*Clarification:* `PATCH /worlds/{worldId}` changes the *adjustable* fields (§3.13) until the world
+ends, through a `ConfigAdjusted` event; the other configuration fields change only while the world
+is `scheduled` and has no recorded command yet (otherwise `409 world_not_open`), and the world's
+actor is then rebuilt from the new configuration. The creator of a sandbox has the rights of an
+admin for that sandbox (here and under `/admin/worlds/{worldId}/…`); with a session, only the
+creator advances the clock (an admin who is not the creator gets `403 forbidden`). An `{agentId}`
+of an agent-scoped path is never `me` with a session.
+
+*Clarification:* creating a token for a deactivated agent answers `403 forbidden`; deactivating
+an agent cancels its open orders in every world that has not ended.
 
 #### 6.3.5 Playing (agent, under `/worlds/{worldId}/agents/{agentId}`)
 
@@ -2039,6 +2075,9 @@ comma-separated list) restricts the message types.
   token (`POST /worlds/{worldId}/clock`, `GET /worlds/{worldId}/events`, the agent-scoped
   endpoints) are CORS-enabled like the other bearer endpoints; a cross-origin request that relies
   on the session cookie fails there anyway, because the browser sends no cookie.
+  *Clarification:* a preflight (`OPTIONS`) for a session-only endpoint (judged by
+  `Access-Control-Request-Method`) answers `204` without CORS headers, so the browser refuses the
+  cross-origin request.
 - **Headers** on every response: `Content-Security-Policy` (UI: `default-src 'self'`, no inline
   scripts), `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`,
   `Strict-Transport-Security` when the public URL is https.
@@ -2173,8 +2212,8 @@ agora create-admin --config … <handle>         # bootstrap
 agora --version
 ```
 
-*Clarification:* until worlds and accounts can be managed through the API, the command line also
-has `agora owner add <handle> [--name …] [--admin]`, `agora agent add --owner <handle> <handle>`,
+*Clarification:* for bootstrapping and scripts, the command line also has `agora owner add
+<handle> [--name …] [--admin]`, `agora owner password <handle>` (the password on standard input), `agora agent add --owner <handle> <handle>`,
 `agora token create --agent <handle> --name <name> --scopes read,trade[,clock] [--days n]` (prints
 the token once), `agora token revoke <tokenId>` and `agora world create --file <world.json>
 [--owner <handle>]` (a `WorldCreate` document; a sandbox needs `--owner` and gets a generated id). A
@@ -2245,8 +2284,8 @@ ownerTrading = false
 Worlds are not configured here: they are created through the API (admin UI), stored in the
 database, and survive restarts.
 
-*Clarification:* the `[auth]` section is validated already but used only once the owner-facing
-endpoints exist. `metrics.listen = ""` disables the metrics listener. Listen addresses are IPv4
+*Clarification:* `auth.oidc.caFile` (optional) names the certificates trusted for the provider's
+TLS; without it the server uses `SSL_CERT_FILE` or the system's usual bundle. `metrics.listen = ""` disables the metrics listener. Listen addresses are IPv4
 `address:port`.
 
 ### 9.3 Health and metrics

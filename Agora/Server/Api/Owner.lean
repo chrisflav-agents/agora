@@ -247,7 +247,7 @@ def freshHandle (c : Ctx) (db : SQLite) (claims : Oidc.Claims) : IO String := do
   return "user-" ++ (← Crypto.randomAlnum 16)
 
 def oidcCallback (c : Ctx) : H Out := do
-  let cfg ← c.oidcConfig
+  let some cfg := c.app.config.oidc | badParam "OpenID Connect login is not configured on this server."
   let base := Auth.baseUrl c.app.config.publicUrl
   let clear := Auth.clearCookie Auth.oidcCookie
   let refuse (code : String) : H Out := return redirect s!"{base}/login?error={code}" #[clear]

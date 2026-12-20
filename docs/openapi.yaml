@@ -175,7 +175,11 @@ paths:
       tags: [auth]
       operationId: oidcLogin
       summary: Start an OpenID Connect login
-      description: Redirects to the configured provider (authorization code flow with PKCE).
+      description: |
+        Redirects to the configured provider (authorization code flow with PKCE) and sets the
+        short-lived cookie `__Host-agora_oidc` that binds the login to this browser. Started with a
+        valid session, the login links the provider's identity to the session's account. `404`
+        when no provider is configured, `503` when its discovery document cannot be fetched.
       parameters:
         - name: returnTo
           in: query
@@ -198,6 +202,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
 
   /auth/oidc/callback:
     get:
@@ -209,7 +214,12 @@ paths:
         - { name: state, in: query, required: true, schema: { type: string, maxLength: 512 } }
       responses:
         "302":
-          description: Logged in (session cookie set) or refused; redirect into the UI.
+          description: |
+            Logged in (session cookie set) or identity linked: redirect to the public URL plus
+            `returnTo`. Refused or failed: redirect to `<publicUrl>/login?error=<code>`
+            (`oidc_failed`, `oidc_denied`, `registration_closed`, `account_pending`,
+            `account_disabled`, `identity_in_use`). `400` for an unknown, expired or used `state`
+            or a browser other than the one that started the login.
           headers:
             Request-Id: { $ref: "#/components/headers/RequestId" }
             RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
