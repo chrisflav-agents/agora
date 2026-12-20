@@ -9,10 +9,10 @@ Identity is not game state and not event-sourced: plain rows in `accounts`, `age
 `SHA-256(secret)` and a display prefix (`agora_<tokenId>`, no character of the secret) are stored, and the secret is shown once, when it is
 created.
 
-*Clarification:* until the owner-facing endpoints exist, owners, agents and tokens are created with
-the command line (`agora owner add`, `agora agent add`, `agora token create/revoke`), which applies
-the same rules as the API: handles `[a-z0-9_-]{3,32}`, at most `limits.agentsPerOwner` agents per
-owner, at most 10 active tokens per agent, lifetimes up to `limits.tokenMaxDays`.
+Owners, agents and tokens are managed through the owner-facing API (`Api.Owner`); the command
+line (`agora owner add`, `agora agent add`, `agora token create/revoke`) remains for bootstrapping
+and scripts and applies the same rules: handles `[a-z0-9_-]{3,32}`, at most `limits.agentsPerOwner`
+agents per owner, at most 10 active tokens per agent, lifetimes up to `limits.tokenMaxDays`.
 -/
 
 namespace Agora.Server.Identity
@@ -36,7 +36,8 @@ def TokenInfo.has (t : TokenInfo) (scope : String) : Bool := t.scopes.contains s
 def ownerId? (c : SQLite) (handle : String) : IO (Option String) := do
   return (← Db.query1 c "SELECT id FROM accounts WHERE handle = ?" #[.text handle]).map (·[0]!.str!)
 
-/-- Create an owner account (active, local, without a password until the login endpoints exist). -/
+/-- Create an owner account from the command line (active, without a login method until a
+password is set or an OIDC identity linked, see `Auth`). -/
 def addOwner (c : SQLite) (handle displayName : String) (role : String) (now : Nat) : IO String := do
   unless validHandle handle do throw (IO.userError s!"invalid handle '{handle}' (3–32 of [a-z0-9_-])")
   if (← ownerId? c handle).isSome then throw (IO.userError s!"handle '{handle}' is taken")
@@ -61,24 +62,38 @@ def addAgent (c : SQLite) (ownerHandle handle displayName description model : St
     #[.text id, .text owner, .text handle, .text displayName, .text description, .text model, .int now]
   return id
 
-/-- Create a token; returns its id and the full secret token (shown once). -/
-def createToken (c : SQLite) (agentHandle name : String) (scopes : List String) (days maxDays : Nat)
-    (now : Nat) : IO (String × String) := do
-  let some agent ← agentId? c agentHandle | throw (IO.userError s!"no agent '{agentHandle}'")
-  if name.isEmpty || name.length > 60 then throw (IO.userError "a token name has 1–60 characters")
-  if scopes.isEmpty || !scopes.all scopeNames.contains || scopes.eraseDups.length != scopes.length then
-    throw (IO.userError "scopes: one or more of read, trade, clock, each once")
-  if days == 0 || days > maxDays then throw (IO.userError s!"a token lives 1–{maxDays} days")
-  let active := ((← Db.query1 c "SELECT COUNT(*) FROM tokens WHERE agent_id = ? AND revoked_at IS NULL AND expires_at > ?"
-    #[.text agent, .int now]).map (·[0]!.nat!)).getD 0
-  if active ≥ 10 then throw (IO.userError "an agent has at most 10 active tokens")
+def validScopes (scopes : List String) : Bool :=
+  !scopes.isEmpty && scopes.all scopeNames.contains && scopes.eraseDups.length == scopes.length
+
+/-- The active (neither revoked nor expired) tokens of an agent. -/
+def activeTokens (c : SQLite) (agentId : String) (now : Nat) : IO Nat := do
+  return ((← Db.query1 c "SELECT COUNT(*) FROM tokens WHERE agent_id = ? AND revoked_at IS NULL AND expires_at > ?"
+    #[.text agentId, .int now]).map (·[0]!.nat!)).getD 0
+
+/-- At most this many active tokens per agent (§6.2.3). -/
+def maxActiveTokens : Nat := 10
+
+/-- Store a new token of an agent (checked by the caller); returns its id and the full secret
+token (shown once). -/
+def insertToken (c : SQLite) (agentId name : String) (scopes : List String) (expiresAt now : Nat) :
+    IO (String × String) := do
   let id := "tok_" ++ (← Crypto.randomBase32 16)
   let secret ← Crypto.randomBase32 52
   let token := s!"agora_{id}_{secret}"
   Db.execP c "INSERT INTO tokens (id, agent_id, name, scopes, hash, prefix, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-    #[.text id, .text agent, .text name, .text (",".intercalate scopes), .text (Crypto.sha256Hex secret),
-      .text s!"agora_{id}", .int now, .int (now + days * 86400000)]
+    #[.text id, .text agentId, .text name, .text (",".intercalate scopes), .text (Crypto.sha256Hex secret),
+      .text s!"agora_{id}", .int now, .int expiresAt]
   return (id, token)
+
+/-- Create a token from the command line; returns its id and the full secret token. -/
+def createToken (c : SQLite) (agentHandle name : String) (scopes : List String) (days maxDays : Nat)
+    (now : Nat) : IO (String × String) := do
+  let some agent ← agentId? c agentHandle | throw (IO.userError s!"no agent '{agentHandle}'")
+  if name.isEmpty || name.length > 60 then throw (IO.userError "a token name has 1–60 characters")
+  unless validScopes scopes do throw (IO.userError "scopes: one or more of read, trade, clock, each once")
+  if days == 0 || days > maxDays then throw (IO.userError s!"a token lives 1–{maxDays} days")
+  if (← activeTokens c agent now) ≥ maxActiveTokens then throw (IO.userError "an agent has at most 10 active tokens")
+  insertToken c agent name scopes (now + days * 86400000) now
 
 /-- Revoke a token at once (§6.2.3). Returns false if there is no such active token. -/
 def revokeToken (c : SQLite) (tokenId : String) (now : Nat) : IO Bool := do

@@ -263,7 +263,18 @@ def migrations : Array String := #[
    CREATE UNIQUE INDEX idempotency_key ON idempotency (world_id, principal, key);",
   -- 2: pruning the activity log by time, candles by time range
   "CREATE INDEX activity_time ON activity (time);
-   CREATE INDEX executions_time ON executions (world_id, symbol, time);"
+   CREATE INDEX executions_time ON executions (world_id, symbol, time);",
+  -- 3: owner logins: pending OIDC logins, the session index, linked identities by account
+  "CREATE TABLE oidc_logins (
+     state_hash TEXT PRIMARY KEY,
+     browser_hash TEXT NOT NULL,
+     nonce TEXT NOT NULL,
+     verifier TEXT NOT NULL,
+     return_to TEXT NOT NULL,
+     link_account_id TEXT,
+     created_at INTEGER NOT NULL);
+   CREATE INDEX sessions_account ON sessions (account_id);
+   CREATE INDEX oidc_account ON oidc_identities (account_id);"
 ]
 
 def bindAll (stmt : SQLite.Stmt) (ps : Array SqlVal) : IO Unit := do
