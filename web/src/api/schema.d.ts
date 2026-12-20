@@ -662,6 +662,8 @@ export interface paths {
          *     sandbox's log is readable at any time by its creator's session and by tokens with `read`
          *     scope of agents owned by its creator; for everybody else a sandbox answers `404`. Oldest
          *     first. Event payloads are the engine's events (design §5.5), versioned by their `v` field.
+         *     With `type`, only the events of that type are listed (e.g. `ValuationComputed` for the
+         *     valuation history); a page with fewer than `limit` items is then the last one.
          */
         get: operations["listWorldEvents"];
         put?: never;
@@ -3670,6 +3672,8 @@ export interface operations {
         parameters: {
             query?: {
                 afterSeq?: number;
+                /** @description Only events of this type (the `type` of `WorldEvent`). */
+                type?: string;
                 limit?: number;
             };
             header?: never;

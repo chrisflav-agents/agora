@@ -4,7 +4,8 @@ import { maxVolumeRange } from "./charts/AuctionCurves";
 import { cumulate } from "./charts/DepthChart";
 import { parseConfig } from "./config";
 import { isNewer, throttle } from "./data";
-import { parseValuationEvent, scoreSeries } from "./history";
+import { ApiClient } from "./api/client";
+import { loadValuationHistory, parseValuationEvent, scoreSeries } from "./history";
 import { clockNow, clockRate, newestClock } from "./live";
 import { expiryFor } from "./pages/AgentDetail";
 import { applyValuation } from "./pages/Market";
@@ -86,6 +87,24 @@ describe("valuation history", () => {
     expect(p?.asOf).toBe(1_800_000_000_000);
     expect(p?.companies[0]).toEqual({ symbol: "ABC", mark: 1010, bvps: 999, nav: 99_900_000, score: 10_100, outstanding: 100_000 });
     expect(parseValuationEvent({ ...ev, type: "OrderAccepted" })).toBeNull();
+  });
+  it("pages through the type-filtered log until the last page, keeping every point", async () => {
+    const urls: string[] = [];
+    const page = (from: number, n: number) => Array.from({ length: n }, (_, k) => ({ ...ev, seq: from + k }));
+    const pages = [page(1, 5000), page(5001, 3)];
+    const client = new ApiClient({
+      fetch: (async (url: string) => {
+        urls.push(url);
+        return new Response(JSON.stringify({ items: pages.shift() ?? [], lastSeq: 90_000 }), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    const points = await loadValuationHistory("w1", new AbortController().signal, client);
+    expect(points).toHaveLength(5003);
+    expect(points[points.length - 1]?.seq).toBe(5003);
+    expect(urls).toEqual([
+      "/api/v1/worlds/w1/events?afterSeq=0&type=ValuationComputed&limit=5000",
+      "/api/v1/worlds/w1/events?afterSeq=5000&type=ValuationComputed&limit=5000",
+    ]);
   });
   it("builds score series per symbol", () => {
     const p = parseValuationEvent(ev)!;

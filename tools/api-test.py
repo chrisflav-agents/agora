@@ -853,6 +853,12 @@ listen = ""
         api.call("GET", f"{W}/auctions/auc_99999999", token=tok, expect=404)
         api.call("GET", f"{W}/leaderboard", token=tok, expect=200)
         api.call("GET", f"{W}/events?afterSeq=0&limit=10", token=tok_read, expect=200)
+        _, _, vals = api.call("GET", f"{W}/events?type=ValuationComputed&limit=5000", token=tok_read, expect=200)
+        assert vals["items"] and all(e["type"] == "ValuationComputed" for e in vals["items"]), vals["items"][:3]
+        _, _, vals2 = api.call("GET", f"{W}/events?type=ValuationComputed&afterSeq={vals['items'][0]['seq']}&limit=1",
+                               token=tok_read, expect=200)
+        assert [e["seq"] for e in vals2["items"]] == [e["seq"] for e in vals["items"][1:2]], vals2
+        api.call("GET", f"{W}/events?type=Bad-Type", token=tok_read, expect=400)
         api.call("GET", f"{W}/events", token=tok_trade, expect=403)
 
         # bonds (§3.7)
