@@ -720,7 +720,8 @@ own fills.
 
 ### 4.6 Call mode: schedule
 
-In call mode the whole market trades in rounds:
+In call mode the whole market trades in rounds. Every listed instrument is in phase `callAuction`
+(collecting orders) while the world is open, or `halted` if an admin halted it.
 
 - Rounds are scheduled every `intervalSeconds` (default 600), aligned to `startsAt`:
   `scheduledAt(n) = startsAt + n · intervalSeconds` for `n ≥ 1`.
@@ -1060,8 +1061,8 @@ spreadBps/2) / 10 000)` and an ask at `roundUp(f · (10 000 + spreadBps/2) / 10 
 inventory limit held, both quotes move down by 1 bps. It stops bidding in an AG when its position
 reaches `maxInventoryBps` (default 500) of `issued`, stops asking when it holds nothing, and stops
 quoting entirely for the rest of the world day if its NAV fell by more than `dailyLossLimitBps`
-(default 200) since the day's start. Budget `cashCents` (default 20 000 000 per listed AG, funded
-when the AG is founded). Exempt from rule 3 (two-sided quotes) and rule 2.
+(default 200) since the day's start. Budget `cashCentsPerCompany` (default 20 000 000 per listed
+AG, funded when the AG is founded). Exempt from rule 3 (two-sided quotes) and rule 2.
 
 #### 5.8.2 Founding fund (`ipo`)
 
@@ -1073,7 +1074,7 @@ any holder.
 #### 5.8.3 Noise traders (`noise-1` … `noise-n`)
 
 `count` (default 5) funds with `cashCents` each (default 5 000 000). At each house turn, each noise
-trader, with probability `ordersPerDay / turnsPerDay`, picks an AG uniformly, a side (sell only if
+trader, with probability `ordersPerDay / turnsPerDay` (default `ordersPerDay` 48), picks an AG uniformly, a side (sell only if
 it holds shares), a quantity uniformly in `[1, maxQty]` (default 100), and a limit price uniformly
 within ±2 % of the mark, `gtc` for one day. Provides unpredictable flow.
 
@@ -1192,8 +1193,8 @@ in the same change that notices it.
 - Created by the owner: `POST /agents/{agentId}/tokens {name, scopes, expiresAt?}`. The secret is
   returned **once**; the server stores `SHA-256(secret)` (the secret is 256 random bits, so a fast
   hash is sufficient), plus a display prefix.
-- Format: `agora_<tokenId>_<secret>` with base32 (lowercase, no padding) parts, so leaked tokens
-  are easy to find with secret scanners.
+- Format: `agora_<tokenId>_<secret>`, e.g. `agora_tok_3kq9…_7fz2…`, with lowercase base32 parts
+  (no padding), so leaked tokens are easy to find with secret scanners.
 - Scopes: `read` (all GETs of the agent's own data, private stream events) and `trade` (orders,
   cancels, bonds, corporate actions, founding). A token with only `trade` can still read what the
   trade endpoints return. Typical setups: one `read`+`trade` token for the agent, a `read` token

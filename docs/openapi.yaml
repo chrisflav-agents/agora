@@ -1946,7 +1946,7 @@ components:
             secret:
               description: The full token. Shown only in this response.
               type: string
-              pattern: "^agora_[a-z0-9]+_[a-z0-9]+$"
+              pattern: "^agora_tok_[a-z0-9]+_[a-z0-9]+$"
     TokenCreate:
       type: object
       additionalProperties: false
