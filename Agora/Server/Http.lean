@@ -1,0 +1,439 @@
+import Std.Http
+import Agora.Server.Api.Handlers
+
+/-!
+# HTTP (docs/design.md §6, §9.1, §9.3)
+
+The router of the agent-facing API, the request pipeline (request id, bearer authentication, rate
+limits, problem details, security and CORS headers, the activity log of agent requests, metrics),
+the event stream (§6.9) and the wiring into `Std.Http`'s HTTP/1.1 server: the HTTP server that ships
+with the Lean toolchain, so the binary needs no other dependency (§6).
+-/
+
+open Std.Http Std.Http.Server Std.Async Std.Net Lean
+
+namespace Agora.Server.Api
+
+/-- The route template of a path (for logs, metrics and the activity log). -/
+def template (segs : List String) : String :=
+  let rec go : List String → List String
+    | "worlds" :: _ :: rest => "worlds" :: "{worldId}" :: go rest
+    | "agents" :: _ :: rest => "agents" :: "{agentId}" :: go rest
+    | "companies" :: _ :: rest => "companies" :: "{symbol}" :: go rest
+    | "orders" :: "by-client-id" :: _ :: rest => "orders" :: "by-client-id" :: "{clientOrderId}" :: go rest
+    | "orders" :: _ :: rest => "orders" :: "{orderId}" :: go rest
+    | "bonds" :: _ :: rest => "bonds" :: "{bondId}" :: go rest
+    | "auctions" :: _ :: rest => "auctions" :: "{auctionId}" :: go rest
+    | x :: rest => x :: go rest
+    | [] => []
+  "/" ++ "/".intercalate (go segs)
+
+/-- Whether a request changes orders (the second bucket of §6.8). -/
+def orderChanging (method : String) (segs : List String) : Bool :=
+  method != "GET" && (match segs with
+    | "worlds" :: _ :: "agents" :: _ :: _ => true
+    | _ => false)
+
+def dispatch (c : Ctx) : H Out := do
+  match c.req.method, c.req.segs with
+  | "GET", ["health"] => health c
+  | "GET", ["me"] => getMe c
+  | "GET", ["worlds"] => listWorlds c
+  | "GET", ["worlds", w] => getWorld c w
+  | "POST", ["worlds", w, "clock"] => advanceClock c w
+  | "GET", ["worlds", w, "companies"] => listCompanies c w
+  | "GET", ["worlds", w, "companies", s] => getCompany c w s
+  | "GET", ["worlds", w, "companies", s, "book"] => getBook c w s
+  | "GET", ["worlds", w, "companies", s, "executions"] => listExecutions c w s
+  | "GET", ["worlds", w, "companies", s, "candles"] => listCandles c w s
+  | "GET", ["worlds", w, "auctions"] => listAuctions c w
+  | "GET", ["worlds", w, "auctions", a] => getAuction c w a
+  | "GET", ["worlds", w, "leaderboard"] => getLeaderboard c w
+  | "GET", ["worlds", w, "events"] => listEvents c w
+  | "POST", ["worlds", w, "agents", a, "company"] => foundCompany c w a
+  | "GET", ["worlds", w, "agents", a, "snapshot"] => snapshot c w a
+  | "GET", ["worlds", w, "agents", a, "orders"] => listOrders c w a
+  | "POST", ["worlds", w, "agents", a, "orders"] => placeOrder c w a
+  | "DELETE", ["worlds", w, "agents", a, "orders"] => cancelAll c w a
+  | "GET", ["worlds", w, "agents", a, "orders", "by-client-id", o] => getOrder c w a o true
+  | "GET", ["worlds", w, "agents", a, "orders", o] => getOrder c w a o false
+  | "DELETE", ["worlds", w, "agents", a, "orders", o] => cancelOrder c w a o
+  | "GET", ["worlds", w, "agents", a, "fills"] => listFills c w a
+  | "GET", ["worlds", w, "agents", a, "bonds"] => listBonds c w a
+  | "POST", ["worlds", w, "agents", a, "bonds"] => bondCreate c w a
+  | "POST", ["worlds", w, "agents", a, "bonds", b, "redeem"] => bondRedeem c w a b
+  | "GET", ["worlds", w, "agents", a, "ledger"] => listLedger c w a
+  | "POST", ["worlds", w, "agents", a, "company", "dividends"] => corporate c w a "dividend"
+  | "POST", ["worlds", w, "agents", a, "company", "issues"] => corporate c w a "issue"
+  | "POST", ["worlds", w, "agents", a, "company", "retirements"] => corporate c w a "retirement"
+  | "POST", ["worlds", w, "agents", a, "company", "liquidation"] => liquidateCompany c w a
+  | _, _ => notFound
+
+def securityHeaders (app : App) : Array (String × String) :=
+  let base := #[("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "same-origin"),
+    ("X-Frame-Options", "DENY"), ("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'"),
+    ("Cache-Control", "no-store")]
+  if app.config.publicUrl.startsWith "https://" then
+    base.push ("Strict-Transport-Security", "max-age=31536000")
+  else base
+
+def corsHeaders : Array (String × String) :=
+  #[("Access-Control-Allow-Origin", "*"),
+    ("Access-Control-Expose-Headers", "Request-Id, Agora-World-Seq, Idempotent-Replayed, RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset, Retry-After")]
+
+/-- The result of authentication and rate limiting, shared by the normal pipeline and the stream. -/
+structure Admitted where
+  token : Option Identity.TokenInfo
+  limit : Limit
+  orderRemaining : Nat
+
+def bearer (r : Req) : Option String := do
+  let h ← r.header "authorization"
+  if h.startsWith "Bearer " then some (h.drop 7).toString.trimAscii.toString else none
+
+def admit (app : App) (r : Req) (now : Nat) : IO (Except ApiError Admitted) := do
+  let token ← match bearer r with
+    | some t => app.db.run (Identity.authenticate · t now)
+    | none => pure none
+  if (bearer r).isSome && token.isNone then
+    return .error { status := 401, code := "unauthenticated", detail := "The token is invalid, expired or revoked." }
+  let l := app.config.limits
+  let buckets := match token with
+    | some t =>
+      [(s!"agent:{t.agentId}", l.agentRequestsPerMinute, l.agentBurst)] ++
+      (if orderChanging r.method r.segs then [(s!"orders:{t.agentId}", l.agentOrderRequestsPerMinute, l.agentOrderBurst)] else []) ++
+      [(s!"owner:{t.ownerId}", l.ownerRequestsPerMinute, l.ownerBurst)]
+    | none => [(s!"ip:{r.client}", l.anonymousRequestsPerMinute, l.anonymousBurst)]
+  match ← rateLimit app buckets now with
+  | .error e => return .error e
+  | .ok limit =>
+    let orderRemaining ← match token with
+      | some t => do
+        let b := (← app.buckets.get).getD s!"orders:{t.agentId}" { milli := l.agentOrderBurst * 1000, at_ := now }
+        pure (min l.agentOrderBurst ((b.milli + (now - b.at_) * l.agentOrderRequestsPerMinute / 60) / 1000))
+      | none => pure 0
+    return .ok { token, limit, orderRemaining }
+
+def recordMetrics (app : App) (route method : String) (status latency : Nat) : IO Unit :=
+  app.metrics.modify fun m =>
+    let (n, total) := m.requests.getD (route, method, status) (0, 0)
+    { m with requests := m.requests.insert (route, method, status) (n + 1, total + latency) }
+
+def logActivity (app : App) (t : Identity.TokenInfo) (r : Req) (status : Nat) (code detail : Option String)
+    (latency : Nat) (requestId : String) (now : Nat) : IO Unit := do
+  let world : Option String := match r.segs with
+    | "worlds" :: w :: _ => some w
+    | _ => none
+  app.db.run fun c => do
+    Db.execP c ("INSERT INTO activity (agent_id, token_id, time, method, route, world_id, status, error_code, error_detail, latency_ms, request_id) " ++
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      #[.text t.agentId, .text t.tokenId, .int now, .text r.method, .text (template r.segs), (world : SqlVal), .int status,
+        (code : SqlVal), (detail : SqlVal), .int latency, .text requestId]
+    -- retained 30 days (§5.9)
+    Db.execP c "DELETE FROM activity WHERE time < ?" #[.int ((now : Int) - 30 * 86400000)]
+
+/-- Run the pipeline for one API request. -/
+def handle (app : App) (r : Req) : IO Out := do
+  let requestId := "req_" ++ (← Crypto.randomAlnum 20)
+  let start ← IO.monoMsNow
+  let now ← wallNow
+  let (out, token, err) ← match ← admit app r now with
+    | .error e => pure ({ status := e.status, body := problem app e requestId, headers := e.headers }, none, some e)
+    | .ok adm =>
+      let ctx : Ctx := { app, req := r, token := adm.token, now, requestId, limit := adm.limit,
+                         orderRemaining := adm.orderRemaining }
+      let res ← try dispatch ctx |>.run
+        catch e =>
+          IO.eprintln s!"{requestId}: internal error: {e}"
+          pure (.error { status := 500, code := "internal", detail := "Internal error." })
+      match res with
+      | .ok o => pure ({ o with headers := o.headers ++ adm.limit.headers }, adm.token, none)
+      | .error e => pure ({ status := e.status, body := problem app e requestId,
+                            headers := (if e.headers.any (·.1 == "RateLimit-Limit") then e.headers else e.headers ++ adm.limit.headers),
+                            contentType := "application/problem+json" }, adm.token, some e)
+  let out := if err.isSome then { out with contentType := "application/problem+json" } else out
+  let out := if out.headers.any (·.1 == "RateLimit-Limit") then out
+    else { out with headers := out.headers ++ ({ limit := 0, remaining := 0, reset := 0 } : Limit).headers }
+  let latency := (← IO.monoMsNow) - start
+  recordMetrics app (template r.segs) r.method out.status latency
+  if let some t := token then
+    logActivity app t r out.status (err.map (·.code)) (err.map (·.detail)) latency requestId now
+  return { out with headers := #[("Request-Id", requestId)] ++ out.headers ++ securityHeaders app ++ corsHeaders }
+
+/-! ## The event stream (§6.9) -/
+
+structure StreamPos where
+  seq : Nat
+  k : Nat
+  deriving Inhabited, BEq
+
+def parseLastEventId (s : String) : Option StreamPos := do
+  let parts := s.splitOn "."
+  guard (parts.length == 2)
+  return { seq := ← parts[0]!.toNat?, k := ← parts[1]!.toNat? }
+
+def frame (id : Option StreamPos) (type : String) (data : Json) : String :=
+  let idLine := match id with
+    | some p => s!"id: {p.seq}.{p.k}\n"
+    | none => ""
+  s!"{idLine}event: {type}\ndata: {data.compress}\n\n"
+
+/-- The messages after `pos` that a subscriber with `holder` may see (public ones and the
+holder's private ones), in `(seq, k)` order, with order and bond messages filled in. -/
+def messagesAfter (db : SQLite) (w : WorldActor) (pos : StreamPos) (holder : Option HolderId) (types : Option (List String)) :
+    IO (Array (StreamPos × String × Json)) := do
+  let rows ← Db.queryP db
+    "SELECT seq, k, holder, type, data FROM stream WHERE world_id = ? AND (seq > ? OR (seq = ? AND k > ?)) ORDER BY seq, k LIMIT 500"
+    #[.text w.row.id, .int pos.seq, .int pos.seq, .int pos.k]
+  let s ← w.state.get
+  let mut out := #[]
+  for r in rows do
+    let p : StreamPos := { seq := r[0]!.nat!, k := r[1]!.nat! }
+    let h := r[2]!.str?
+    let ty := r[3]!.str!
+    if h.isSome && h != holder then
+      out := out.push (p, "", Json.null)  -- position only: skipped
+      continue
+    if let some ts := types then
+      if !ts.contains ty then
+        out := out.push (p, "", Json.null)
+        continue
+    let data := (Json.parse r[4]!.str!).toOption.getD Json.null
+    let data ← match ty with
+      | "order" =>
+        let oid := (data.getObjValAs? Nat "orderId").toOption.getD 0
+        let row ← orderRow? db w.row.id (h.getD "") oid
+        pure (Json.mkObj [("type", "order"), ("order", (row.map orderJson).getD Json.null)])
+      | "bond" =>
+        let bid := (data.getObjValAs? Nat "bondId").toOption.getD 0
+        let row ← Db.query1 db ("SELECT " ++ bondCols ++ " FROM bonds WHERE world_id = ? AND id = ?") #[.text w.row.id, .int bid]
+        pure (Json.mkObj [("type", "bond"), ("bond", (row.map (bondJson s)).getD Json.null)])
+      | _ => pure data
+    out := out.push (p, ty, data)
+  return out
+
+/-- Whether `pos` can be resumed from: it lies within the retained messages (§6.9). -/
+def resumable (db : SQLite) (w : WorldActor) (pos : StreamPos) (current : Nat) : IO Bool := do
+  if pos.seq > current then return false
+  if pos.seq == current then return true
+  let oldest ← Db.query1 db "SELECT MIN(seq) FROM stream WHERE world_id = ?" #[.text w.row.id]
+  match oldest with
+  | some r => match r[0]! with
+    | .null => return false
+    | v => return v.nat! ≤ pos.seq + 1
+  | none => return false
+
+end Agora.Server.Api
+
+namespace Agora.Server
+
+open Api
+
+structure AppHandler where
+  app : App
+
+def headerOf (r : Request Body.Stream) (name : String) : Option String :=
+  (Header.Name.ofString? name).bind (r.line.headers.get? ·) |>.map toString
+
+def clientOf (app : App) (r : Request Body.Stream) : String :=
+  match r.extensions.get Server.RemoteAddr with
+  | some peer =>
+    let ip := toString peer.addr.ipAddr
+    if app.config.trustedProxies.contains ip then
+      match headerOf r "x-forwarded-for" with
+      | some fwd => (((fwd.splitOn ",").getLast?.map (·.trimAscii.toString)).getD ip)
+      | none => ip
+    else ip
+  | none => "unknown"
+
+def statusOf (n : Nat) : Status := (Status.ofCode none n.toUInt16).getD .internalServerError
+
+def respond (o : Out) : Async (Response Body.Stream) := do
+  let bytes := if o.status == 204 then ByteArray.empty else (o.body.compress ++ "\n").toUTF8
+  let b := (Response.withStatus (statusOf o.status)).header! "Content-Type" o.contentType
+  let b := o.headers.foldl (fun b (k, v) => b.header! k v) b
+  let st ← Body.fromBytes bytes
+  return b.body st
+
+/-- The streaming response of `GET /worlds/{worldId}/stream`. -/
+def streamResponse (app : App) (r : Req) (worldId : String) : IO (Except Out (Response.Builder × (Body.Stream → Async Unit))) := do
+  let requestId := "req_" ++ (← Crypto.randomAlnum 20)
+  let now ← wallNow
+  let fail (e : ApiError) : Out :=
+    { status := e.status, body := problem app e requestId, contentType := "application/problem+json",
+      headers := #[("Request-Id", requestId)] ++ e.headers ++ securityHeaders app ++ corsHeaders }
+  match ← admit app r now with
+  | .error e => return .error (fail e)
+  | .ok adm =>
+    let ctx : Api.Ctx := { app, req := r, token := adm.token, now, requestId, limit := adm.limit }
+    match ← (ctx.actor worldId).run with
+    | .error e => return .error (fail e)
+    | .ok w =>
+      -- concurrent streams per agent and per IP (§6.8)
+      let l := app.config.limits
+      let keys := [(s!"ip:{r.client}", l.sseStreamsPerIp)] ++
+        (match adm.token with | some t => [(s!"agent:{t.agentId}", l.sseStreamsPerAgent)] | none => [])
+      let m ← app.streams.get
+      if keys.any (fun (k, n) => m.getD k 0 ≥ n) then
+        return .error (fail { status := 429, code := "rate_limited", detail := "Too many open streams.",
+                              headers := #[("Retry-After", "5")] })
+      app.streams.modify fun m => keys.foldl (fun m (k, _) => m.insert k (m.getD k 0 + 1)) m
+      app.metrics.modify fun m => { m with sseOpen := m.sseOpen + 1 }
+      let types := (r.param "types").map fun v => (v.splitOn ",").map (·.trimAscii.toString)
+      let reader := adm.token.filter (·.has "read")
+      let last := (r.header "last-event-id").bind parseLastEventId
+      let lastRaw := r.header "last-event-id"
+      let builder := (Response.withStatus .ok).header! "Content-Type" "text/event-stream"
+        |>.header! "Cache-Control" "no-cache" |>.header! "X-Accel-Buffering" "no"
+        |>.header! "Request-Id" requestId
+      let builder := (adm.limit.headers ++ securityHeaders app ++ corsHeaders).foldl
+        (fun b (k, v) => if k == "Cache-Control" then b else b.header! k v) builder
+      let gen (out : Body.Stream) : Async Unit := do
+        let send (s : String) : Async Unit := out.send (Chunk.ofByteArray s.toUTF8)
+        try
+          let s ← (w.state.get : IO WorldState)
+          let holderNow : IO (Option HolderId) := do
+            match reader with
+            | some t => return (← w.state.get).agents.get? t.agentId
+            | none => return none
+          let wt ← (w.worldTime (← (wallNow : IO Nat)) : IO Time)
+          send (frame none "hello" (Json.mkObj [("type", "hello"), ("worldId", Json.str worldId), ("seq", jNat s.seq),
+            ("serverTime", jTime (← (wallNow : IO Nat))), ("worldTime", jTime (max wt s.time)),
+            ("private", match reader with | some t => Json.str t.agentId | none => Json.null)]))
+          let start : StreamPos ← match last, lastRaw with
+            | some p, _ =>
+              if ← (app.db.run (resumable · w p s.seq) : IO Bool) then pure p
+              else
+                send (frame none "resync" (Json.mkObj [("type", "resync"), ("seq", jNat s.seq)]))
+                pure { seq := s.seq, k := 1000000 }
+            | none, some _ =>
+              send (frame none "resync" (Json.mkObj [("type", "resync"), ("seq", jNat s.seq)]))
+              pure { seq := s.seq, k := 1000000 }
+            | none, none => pure { seq := s.seq, k := 1000000 }
+          let mut pos := start
+          let mut lastBeat ← (IO.monoMsNow : IO Nat)
+          let mut books : Std.HashMap Symbol String := {}
+          let wantsBook := (types.map (·.contains "book")).getD true
+          while true do
+            let holder ← (holderNow : IO (Option HolderId))
+            let msgs ← (app.db.run (messagesAfter · w pos holder types) : IO _)
+            for (p, ty, data) in msgs do
+              if !ty.isEmpty then send (frame (some p) ty data)
+              pos := p
+            -- the book of every symbol whose top 5 changed (derived, coalesced per poll)
+            if wantsBook then
+              let st ← (w.state.get : IO WorldState)
+              for sym in st.companies.keys do
+                let b := (bookJson st sym 5).setObjVal! "type" (Json.str "book")
+                let enc := b.compress
+                if books.get? sym != some enc then
+                  if books.contains sym || !(MarketData.book st sym 1).bids.isEmpty || !(MarketData.book st sym 1).asks.isEmpty then
+                    send (frame none "book" b)
+                  books := books.insert sym enc
+            let t ← (IO.monoMsNow : IO Nat)
+            if t - lastBeat ≥ 15000 then
+              let st ← (w.state.get : IO WorldState)
+              let wt ← (w.worldTime (← (wallNow : IO Nat)) : IO Time)
+              send (frame none "heartbeat" (Json.mkObj [("type", "heartbeat"), ("worldTime", jTime (max wt st.time))]))
+              lastBeat := t
+            if msgs.size < 500 then Std.Async.sleep 250
+        finally
+          (app.streams.modify fun m => keys.foldl (fun m (k, _) => m.insert k (m.getD k 1 - 1)) m : IO Unit)
+          (app.metrics.modify fun m => { m with sseOpen := m.sseOpen - 1 } : IO Unit)
+      return .ok (builder, gen)
+
+def toReq (app : App) (r : Request Body.Stream) (segs : List String) (body : String) : Req :=
+  { method := toString r.line.method
+    segs
+    query := r.line.uri.query.toArray.toList.filterMap fun (k, v) => do
+      let k ← k.decode
+      return (k, (v.bind (·.decode)).getD "")
+    header := fun n => headerOf r n
+    body
+    client := clientOf app r }
+
+instance : Handler AppHandler where
+  ResponseBody := Body.Stream
+  onRequest h req := do
+    let app := h.app
+    let segs := (req.line.uri.path.toDecodedSegments.filter (· ≠ "")).toList
+    match segs with
+    | "api" :: "v1" :: rest =>
+      if req.line.method == .options then
+        -- CORS preflight (§6.11)
+        return ← respond { status := 204, headers := corsHeaders ++
+          #[("Access-Control-Allow-Methods", "GET, POST, DELETE"),
+            ("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key, Last-Event-ID"),
+            ("Access-Control-Max-Age", "600")] }
+      let body ← try
+          let b : String ← req.body.readAll (maximumSize := some (maxBody + 1).toUInt64)
+          pure (some b)
+        catch _ => pure none
+      let tooLarge : Out := {
+        status := 413, contentType := "application/problem+json"
+        body := problem app { status := 413, code := "payload_too_large", detail := "The request body exceeds 64 KiB." } "req_0" }
+      let some body := body | respond tooLarge
+      let r := toReq app req rest body
+      match req.line.method, rest with
+      | .get, ["worlds", w, "stream"] =>
+        match ← (streamResponse app r w : IO _) with
+        | .error o => respond o
+        | .ok (builder, gen) =>
+          let st ← Body.stream gen
+          return builder.body st
+      | _, _ => respond (← (handle app r : IO Out))
+    | _ =>
+      -- the built UI (§9.1) is served by the reverse proxy or a later version; only the API here
+      let nf : Out := {
+        status := 404, contentType := "application/problem+json"
+        body := problem app { status := 404, code := "not_found", detail := "Not found." } "req_0" }
+      respond nf
+  onFailure _ err := do
+    IO.eprintln s!"connection error: {err}"
+
+/-! ## Metrics (§9.3) -/
+
+def metricsText (app : App) : IO String := do
+  let m ← app.metrics.get
+  let mut out := "# TYPE agora_http_requests_total counter\n"
+  for ((route, method, status), (n, _)) in m.requests.toList do
+    out := out ++ s!"agora_http_requests_total\{route=\"{route}\",method=\"{method}\",status=\"{status}\"} {n}\n"
+  out := out ++ "# TYPE agora_http_request_duration_ms_sum counter\n"
+  for ((route, method, status), (_, total)) in m.requests.toList do
+    out := out ++ s!"agora_http_request_duration_ms_sum\{route=\"{route}\",method=\"{method}\",status=\"{status}\"} {total}\n"
+  out := out ++ s!"# TYPE agora_rate_limited_total counter\nagora_rate_limited_total {m.rateLimited}\n"
+  out := out ++ s!"# TYPE agora_sse_connections gauge\nagora_sse_connections {m.sseOpen}\n"
+  out := out ++ "# TYPE agora_world_seq gauge\n# TYPE agora_world_lag_ms gauge\n# TYPE agora_world_orders_open gauge\n"
+  for (id, a) in (← app.actors.get).toList do
+    let s ← a.state.get
+    out := out ++ s!"agora_world_seq\{world=\"{id}\"} {s.seq}\n"
+    out := out ++ s!"agora_world_lag_ms\{world=\"{id}\"} {← a.currentLag}\n"
+    out := out ++ s!"agora_world_orders_open\{world=\"{id}\"} {s.orders.size}\n"
+  return out
+
+structure MetricsHandler where
+  app : App
+
+instance : Handler MetricsHandler where
+  ResponseBody := Body.Stream
+  onRequest h _ := do
+    let text ← (metricsText h.app : IO String)
+    let st ← Body.fromBytes text.toUTF8
+    return (Response.withStatus .ok).header! "Content-Type" "text/plain; version=0.0.4" |>.body st
+
+def socketAddr (listen : String) : Option SocketAddress := do
+  let (host, port) ← Config.parseListen listen
+  let ip ← IPv4Addr.ofString host
+  return .v4 { addr := ip, port }
+
+/-- Start the API listener (and the metrics listener, if configured). -/
+def serveHttp (app : App) : Async Std.Http.Server := do
+  let some addr := socketAddr app.config.listen | throw (IO.userError s!"cannot listen on {app.config.listen}")
+  let httpConfig : Std.Http.Config := { maxHeaders := 100 }
+  let server ← Std.Http.Server.serve addr (AppHandler.mk app) httpConfig
+  if !app.config.metricsListen.isEmpty then
+    if let some maddr := socketAddr app.config.metricsListen then
+      let _ ← Std.Http.Server.serve maddr (MetricsHandler.mk app) {}
+  return server
+
+end Agora.Server

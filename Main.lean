@@ -1,12 +1,8 @@
-import Agora
+import Agora.Server.Main
 
-/-- Entry point. The server is not implemented yet; see docs/design.md §11. -/
+/-- Entry point: the server and its administration commands (docs/design.md §9.1). -/
 def main (args : List String) : IO UInt32 := do
-  match args with
-  | ["--version"] =>
-    IO.println s!"agora {Agora.version}"
-    return 0
-  | _ =>
-    IO.eprintln s!"agora {Agora.version}: the server is not implemented yet (see docs/design.md)"
-    IO.eprintln "usage: agora --version"
-    return 2
+  try Agora.Server.runCli args
+  catch e =>
+    IO.eprintln s!"agora: {e}"
+    return 1
