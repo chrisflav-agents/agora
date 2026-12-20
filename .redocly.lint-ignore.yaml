@@ -1,0 +1,10 @@
+# Findings of `redocly lint` that are intended (see .github/workflows/ci.yml).
+# - The OIDC endpoints answer with redirects only, never 2xx.
+# - StreamEvent describes the `data` of server-sent events; OpenAPI 3.1 cannot reference a schema
+#   from a `text/event-stream` body, so it is linked through `x-agora-message-schema`.
+docs/openapi.yaml:
+  operation-2xx-response:
+    - '#/paths/~1auth~1oidc~1login/get/responses'
+    - '#/paths/~1auth~1oidc~1callback/get/responses'
+  no-unused-components:
+    - '#/components/schemas/StreamEvent'

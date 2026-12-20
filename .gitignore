@@ -1,0 +1,18 @@
+# Lean / lake
+/.lake/
+# Web
+node_modules/
+/web/dist/
+/web/coverage/
+*.tsbuildinfo
+# Local runtime data and configuration
+/data/
+/agora.toml
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+# Editors / OS
+.DS_Store
+.vscode/
+.idea/
