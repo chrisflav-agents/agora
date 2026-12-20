@@ -5,6 +5,7 @@ import Agora.Core.Schedule
 import Agora.Core.Auction
 import Agora.Core.Corporate
 import Agora.Core.Valuation
+import Agora.Core.House
 
 /-!
 # Deciding commands (§5.1, §5.4)
@@ -248,9 +249,126 @@ def ipoTurnFor (sym : Symbol) : M Unit := do
     houseOrder { holder := HolderId.ipo, clientOrderId := s!"{ipoOfferPrefix sym}{s.nextIds.accept}",
                  symbol := sym, side := .sell, quantity := target, limitPrice := some price }
 
-/-- A house turn (§5.8). In 2a only the founding fund acts. -/
-def houseTurn : M Unit := do
+/-! ## Market maker, noise traders, fundamental trader (§5.8.1, §5.8.3, §5.8.4) -/
+
+/-- Cancel a house order, unless its cancel is already on its way or cancels are locked. -/
+def houseCancel (o : Order) : M Unit := do
+  if o.cancelRequestedAt.isSome then return
+  if (← state).cancelLocked (← now) then return
+  requestCancel o
+
+/-- Place a house order under a fresh client order id. A rejection is recorded as
+`HouseOrderRejected` (§5.8.2), or dropped if `quiet` (noise traders, §5.8.3). -/
+def housePlace (p : PlaceOrder) (quiet : Bool := false) : M Unit := do
+  let s ← state
+  let p := { p with clientOrderId := s!"{p.holder}-{s.nextIds.accept}" }
+  match s.validateOrder (← now) p with
+  | .ok o => acceptOrder o
+  | .error r => if !quiet then emit (.houseOrderRejected p r.code r.message)
+
+/-- Keep one order of a house fund on one side of `sym` at its target: an order that matches is
+kept; otherwise the orders on that side are cancelled and, once they are gone (at once in call
+mode, after the speed bump in continuous mode), the target is placed. -/
+def keepOne (holder : HolderId) (sym : Symbol) (side : Side) (target : Option HouseTarget)
+    (tif : TimeInForce := .gtc) : M Unit := do
+  let mine := ((← state).ordersOf holder).filter fun o => o.symbol == sym && o.side == side
+  match target, mine with
+  | some t, [o] => if o.limit == t.limit && o.remaining == t.quantity && o.cancelRequestedAt.isNone then return
+  | none, [] => return
+  | _, _ => pure ()
+  for o in mine do houseCancel o
+  let left := ((← state).ordersOf holder).any fun o => o.symbol == sym && o.side == side
+  if left then return
+  if let some t := target then
+    housePlace { holder, clientOrderId := "", symbol := sym, side, quantity := t.quantity,
+                 limitPrice := some t.limit, tif }
+
+/-- The cash a house fund can spend on its buy order in `sym`: its available cash plus the
+reservation of the buy orders the new one would replace. -/
+def freeCashFor (s : WorldState) (h : Holder) (sym : Symbol) : Int :=
+  h.availableCash + ((s.ordersOf h.id).filter (fun o => o.symbol == sym && o.side == .buy)).foldl
+    (fun acc o => acc + (o.reservedCash : Int)) 0
+
+/-- The market maker's turn (§5.8.1): unless it has stopped for the day, it checks its daily loss
+limit and then quotes both sides of every listed AG around book value. -/
+def marketMakerTurn : M Unit := do
+  let s ← state
+  let cfg := s.config.house.marketMaker
+  if !cfg.enabled then return
+  let some h := s.holder? HolderId.mm | return
+  if h.frozen || s.house.mmStopped then return
+  let nav := s.houseNav h (← now)
+  if MarketMaker.overLossLimit cfg s.house.mmDayStartNav nav then
+    emit (.marketMakerStopped nav)
+    for o in (← state).ordersOf HolderId.mm do houseCancel o
+    return
+  for sym in s.houseSymbols do
+    let st ← state
+    let h := st.holder HolderId.mm
+    let (bid, ask) := MarketMaker.quotes cfg st sym h (freeCashFor st h sym)
+    keepOne HolderId.mm sym .buy bid
+    keepOne HolderId.mm sym .sell ask
+
+/-- The noise traders' turn (§5.8.3). In continuous mode they act only during trading hours. -/
+def noiseTurn : M Unit := do
+  let s ← state
+  let cfg := s.config.house.noiseTraders
+  if cfg.count == 0 then return
+  if s.config.matching.mode == .continuous &&
+      !(s.schedule.marketPhase == .continuous || s.schedule.marketPhase == .closingAuction) then return
+  let syms := s.houseSymbols.toArray
+  if syms.isEmpty then return
+  let turns := NoiseTrader.turnsPerDay s.config
+  for i in [1:cfg.count + 1] do
+    let id := HolderId.noise i
+    let some h := (← state).holder? id | continue
+    if h.frozen then continue
+    let n ← withPrng (NoiseTrader.count cfg turns)
+    for _ in [0:n] do
+      let st ← state
+      let p? ← withPrng (NoiseTrader.draw cfg st syms (st.holder id))
+      if let some p := p? then housePlace p (quiet := true)
+
+/-- The fundamental trader's turn (§5.8.4): a buy below book where the mark is below its threshold,
+within its daily quota; a sell of its holdings at book value. -/
+def fundamentalTurn : M Unit := do
+  let s ← state
+  let cfg := s.config.house.fundamental
+  if !cfg.enabled then return
+  let some h := s.holder? HolderId.fundamental | return
+  if h.frozen then return
+  for sym in s.houseSymbols do
+    let st ← state
+    let h := st.holder HolderId.fundamental
+    let (buy, sell) := Fundamental.targets cfg st sym h (freeCashFor st h sym)
+    keepOne HolderId.fundamental sym .buy buy .day
+    keepOne HolderId.fundamental sym .sell sell
+
+/-- Pay a house fund's budget from the bank (§5.8), unless that would take the bank's cash below
+`−maxAmountCents` (§3.1). -/
+def fundHouse (h : HolderId) (amount : Nat) : M Unit := do
+  let s ← state
+  if amount == 0 || !s.holders.contains h then return
+  if (s.holder HolderId.bank).cash - amount < -maxAmountCents then return
+  emit (.cashTransferred HolderId.bank h amount .houseBudget)
+
+/-- A world day starts for the house agents: the base of the market maker's daily loss limit and
+the fundamental trader's quotas (§5.8.1, §5.8.4). -/
+def houseDay : M Unit := do
+  let s ← state
+  let h := s.config.house
+  if !h.marketMaker.enabled && !h.fundamental.enabled then return
+  emit (.houseDayStarted ((s.holder? HolderId.mm).map (s.houseNav · (← now)) |>.getD 0))
+
+/-- A house turn (§5.8): the founding fund, the market maker, the noise traders (only at the
+periodic turns: after each call round, every `turnSeconds` in continuous mode) and the
+fundamental trader. -/
+def houseTurn (periodic : Bool := true) : M Unit := do
+  if (← state).status != .open then return
   for sym in (← state).companies.keys do ipoTurnFor sym
+  marketMakerTurn
+  if periodic then noiseTurn
+  fundamentalTurn
 
 /-! ## Valuation points, dividends, bonds and liquidation (§3.4, §3.6.1, §3.7, §3.10) -/
 
@@ -367,6 +485,11 @@ def openWorld : M Unit := do
       scheduleNow ph 1 next
   emit (.worldOpened sched (s.dayStartOf t + s.config.dayMs)
     (t + s.config.house.turnSeconds * 1000))
+  -- the house funds' budgets (§5.8); the market maker's comes with each AG
+  let h := s.config.house
+  for i in [1:h.noiseTraders.count + 1] do fundHouse (HolderId.noise i) h.noiseTraders.cashCents
+  if h.fundamental.enabled then fundHouse HolderId.fundamental h.fundamental.cashCents
+  houseDay
   houseTurn
 
 def drawMarket : M Unit := do
@@ -417,7 +540,7 @@ def clearMarket : M Unit := do
       emit (.phaseChanged none (scheduleNow .continuous st.schedule.round
         (st.nextDayOffset t ((m.closeSecondOfDay - m.closingAuctionSeconds) * 1000))))
       for sym in listedSymbols (← state) do checkCrossed sym none
-    houseTurn
+    houseTurn (periodic := false)
   | .closingAuction =>
     for sym in listedSymbols s do
       if (← state).phaseOf sym != .closingAuction then continue
@@ -428,7 +551,7 @@ def clearMarket : M Unit := do
     let st ← state
     emit (.phaseChanged none (scheduleNow .closed st.schedule.round
       (st.nextDayOffset t ((m.openSecondOfDay - m.openingAuctionSeconds) * 1000))))
-    houseTurn
+    houseTurn (periodic := false)
   | _ =>
     -- a call-mode round (§4.6)
     for sym in listedSymbols s do
@@ -456,7 +579,7 @@ def clearVolatility (sym : Symbol) : M Unit := do
   expireIoc sym
   valuationPoint
   checkCrossed sym (some va.band)
-  houseTurn
+  houseTurn (periodic := false)
 
 def marketPhase : M Unit := do
   let s ← state
@@ -484,6 +607,7 @@ def dayBoundary : M Unit := do
     if o.tif == .day then cancelNow o .expired
   emit (.worldDayStarted s.schedule.nextDay (s.schedule.nextDay + s.config.dayMs))
   if s.config.matching.mode == .continuous then valuationPoint
+  houseDay
   let s ← state
   let floor := s.config.economics.startingCashCents * s.config.rules.liquidationNavBps
   for (sym, c) in s.companies do
@@ -601,7 +725,8 @@ def foundCompany (env : Envelope) (agentId ownerId name sym : String) : ExceptT 
   if !validSymbol sym then lift (reject .invalidRequest "symbol must match ^[A-Z]{3,5}$" "symbol")
   if s.companies.contains sym then lift (reject .symbolTaken "the symbol is taken" "symbol")
   let grant := cfg.economics.startingCashCents
-  if (s.holder HolderId.bank).cash - grant < -maxAmountCents then
+  let mmBudget := if s.holders.contains HolderId.mm then cfg.house.marketMaker.cashCentsPerCompany else 0
+  if (s.holder HolderId.bank).cash - grant - mmBudget < -maxAmountCents then
     lift (reject .amountLimit "the central bank's balance would exceed the amount limit")
   let p0 := cfg.initialPrice
   let c : Company := { symbol := sym, name, agentId, ownerId, foundedAt := t, initialPrice := p0,
@@ -609,6 +734,8 @@ def foundCompany (env : Envelope) (agentId ownerId name sym : String) : ExceptT 
   emit (.companyFounded c)
   emit (.cashTransferred HolderId.bank sym grant .grant)
   emit (.sharesIssued sym cfg.economics.initialShares HolderId.ipo)
+  -- the market maker's budget for the new AG (§5.8.1)
+  fundHouse HolderId.mm mmBudget
   -- the founding fund offers the first allowance at once (Clarification, §3.3)
   ipoTurnFor sym
 

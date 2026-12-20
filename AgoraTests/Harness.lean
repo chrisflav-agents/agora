@@ -36,9 +36,16 @@ def minute : Int := 60000
 def hour : Int := 3600000
 def day : Int := 86400000
 
-/-- A call-mode world starting at `t0 + 1 h`, with the defaults of §3.13. -/
+/-- House agents other than the founding fund disabled, so that hand-computed scenarios see only
+the orders they place (§5.8). -/
+def noHouse : HouseConfig :=
+  { marketMaker := { enabled := false }, noiseTraders := { count := 0 }, fundamental := { enabled := false } }
+
+/-- A call-mode world starting at `t0 + 1 h`, with the defaults of §3.13 except that only the
+founding fund of the house agents is active. -/
 def callConfig (seed : Nat := 1) : WorldConfig :=
-  { startsAt := t0 + hour, joinUntil := t0 + 30 * day, endsAt := t0 + 56 * day, seed := seedOf seed }
+  { startsAt := t0 + hour, joinUntil := t0 + 30 * day, endsAt := t0 + 56 * day, seed := seedOf seed,
+    house := noHouse }
 
 /-- A continuous-mode world with the default trading day, starting at `t0` (midnight). -/
 def continuousConfig (seed : Nat := 1) : WorldConfig :=

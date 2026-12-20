@@ -105,6 +105,8 @@ structure NoiseTradersConfig where
   cashCents : Nat := 5000000
   ordersPerDay : Nat := 48
   maxQty : Nat := 100
+  /-- Noise limits lie within `±priceRangeBps` of BVPS (§5.8.3). -/
+  priceRangeBps : Nat := 200
   deriving Repr, BEq, Inhabited
 
 structure FundamentalConfig where
@@ -259,6 +261,7 @@ def validate (c : WorldConfig) : Except String Unit := do
   inRange "house.noiseTraders.cashCents" h.noiseTraders.cashCents 0 1000000000000
   inRange "house.noiseTraders.ordersPerDay" h.noiseTraders.ordersPerDay 0 10000
   inRange "house.noiseTraders.maxQty" h.noiseTraders.maxQty 1 100000000
+  inRange "house.noiseTraders.priceRangeBps" h.noiseTraders.priceRangeBps 0 5000
   inRange "house.fundamental.cashCents" h.fundamental.cashCents 0 1000000000000
   inRange "house.fundamental.buyBelowBps" h.fundamental.buyBelowBps 0 10000
 

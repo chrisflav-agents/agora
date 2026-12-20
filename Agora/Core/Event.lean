@@ -137,6 +137,12 @@ inductive EventBody where
   | tradingResumed (symbol : Option Symbol)
   | worldDayStarted (dayStart : Time) (nextDay : Time)
   | houseTurn (nextHouseTurn : Time)
+  /-- A world day starts for the house agents (§5.8): the market maker's NAV is the base of its
+  daily loss limit, the fundamental trader's daily quotas start again. -/
+  | houseDayStarted (marketMakerNav : Int)
+  /-- The market maker lost more than its daily loss limit and stops quoting for the rest of the
+  world day (§5.8.1). -/
+  | marketMakerStopped (marketMakerNav : Int)
   | prngAdvanced (prng : Prng)
   | clockAdvanced (to : Time)
   deriving Repr, BEq, Inhabited

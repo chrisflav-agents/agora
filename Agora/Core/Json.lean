@@ -46,7 +46,7 @@ deriving instance ToJson, FromJson for HolderKind, Bond, Holder, CompanyStatus, 
   Company, HoldingsNotice, CompanyValuation, LeaderboardEntry, OwnerEntry, HouseEntry, Valuation,
   MaturityKey, Side, OrderType, TimeInForce, OrderStatus, Order, Phase, BookKey, Execution,
   VolatilityAuction, Instrument, WorldStatus, BumpKey, PendingKey, PendingAction, ClientKey,
-  Schedule, IdCounters, WorldState
+  Schedule, HouseState, IdCounters, WorldState
 deriving instance ToJson, FromJson for Actor, PlaceOrder, Command, Envelope, ErrorCode
 deriving instance ToJson, FromJson for CancelReason, TransferReason, RedemptionReason,
   DividendPayment, AuctionKind, CurvePoint,

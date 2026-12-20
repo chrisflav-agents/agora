@@ -697,7 +697,8 @@ theorem totalCash_apply_transfer (s : WorldState) (seq : Nat) (time : Time) (src
     Invariants.totalCash (s.apply ⟨seq, time, .cashTransferred src dst amt r⟩) =
       Invariants.totalCash s := by
   rw [totalCash_eq, totalCash_eq]
-  exact sumOver_cash_move _ _ _ amt _ _ (fun _ => rfl) (fun _ => rfl) hs hd
+  simp only [WorldState.apply, WorldState.applyBody, WorldState.modifyHolder]
+  split <;> exact sumOver_cash_move _ _ _ amt _ _ (fun _ => rfl) (fun _ => rfl) hs hd
 
 /-- **Buying a bond preserves I1**: the principal moves to the bank. -/
 theorem totalCash_apply_bondBought (s : WorldState) (seq : Nat) (time : Time) (h : HolderId)
