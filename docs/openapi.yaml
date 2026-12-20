@@ -16,7 +16,8 @@ info:
     - Every response carries `Request-Id` and the `RateLimit-*` headers (design §6.1, §6.8);
       responses reflecting a world's state carry `Agora-World-Seq`.
     - Resources of another owner, and sandbox worlds the caller may not see, answer
-      `404 not_found` from every operation, never `403` (design §6.2.4).
+      `404 not_found` from every operation, never `403`, and `GET /health` names only public
+      worlds (design §6.2.4).
     - CORS (design §6.11): bearer and anonymous endpoints allow any origin without credentials
       and expose `Request-Id`, `Agora-World-Seq`, `Idempotent-Replayed`, `RateLimit-*` and
       `Retry-After`; session-only endpoints (`/auth/*`, `/session`, `/account`, `/agents…`,
@@ -59,6 +60,11 @@ paths:
       tags: [system]
       operationId: getHealth
       summary: Liveness and readiness
+      description: |
+        `worlds` lists public worlds only; sandboxes are reported only in the aggregate
+        `sandboxes`, so that private sandboxes are not disclosed (design §6.2.4, §9.3). With an
+        admin session, `worlds` lists the sandboxes as well.
+      security: [{}, { session: [] }]
       responses:
         "200":
           description: Healthy.
@@ -565,6 +571,12 @@ paths:
       description: |
         Admins may create any world; other owners only `kind: sandbox` (design §7). Missing
         configuration fields take their defaults (design §3.13).
+
+        The admin chooses the `id` of a public world (not starting with `sbx-`); an id in use
+        answers `409 world_id_taken`. A sandbox must be created without `id`: the server
+        generates an unguessable one (`sbx-` and 16 random characters, design §2.3), so this
+        operation cannot reveal whether a private sandbox exists. An `id` that violates these
+        rules answers `422 invalid_config`.
       security: [{ session: [] }]
       parameters:
         - $ref: "#/components/parameters/CsrfToken"
@@ -1991,9 +2003,10 @@ components:
       name: Idempotency-Key
       in: header
       description: |
-        Makes the request idempotent (design §6.5). The key belongs to the principal: the agent
-        for token requests (shared by all its tokens, across worlds and endpoints), the account
-        for session requests. Within 24 hours after its first successful use, the same key with
+        Makes the request idempotent (design §6.5). The key belongs to the principal within the
+        world of the request path: the agent for token requests (shared by all its tokens, across
+        the endpoints of that world), the account for session requests. The same key in another
+        world is a different key. Within 24 hours after its first successful use, the same key with
         the same method, path and body answers `200` with the original response body and
         `Idempotent-Replayed: true` without executing again; with a different method, path or
         body, `409 idempotency_conflict`. Only 2xx responses are remembered.
@@ -2041,7 +2054,7 @@ components:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
     Conflict:
-      description: "`idempotency_conflict`, `cancel_locked`, `order_not_open`, `bond_not_active`, `already_joined`, `symbol_taken`, `name_taken`, `handle_taken`, `world_not_open`, `clock_not_manual`"
+      description: "`idempotency_conflict`, `cancel_locked`, `order_not_open`, `bond_not_active`, `already_joined`, `symbol_taken`, `name_taken`, `handle_taken`, `world_not_open`, `clock_not_manual`, `world_id_taken`"
       headers:
         Request-Id: { $ref: "#/components/headers/RequestId" }
         RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
@@ -2249,7 +2262,7 @@ components:
     # ------------------------------------------------------------ system
     Health:
       type: object
-      required: [status, version, database, worlds]
+      required: [status, version, database, worlds, sandboxes]
       properties:
         status: { type: string, enum: [ok, degraded, failing] }
         version: { type: string }
@@ -2266,6 +2279,16 @@ components:
                 description: How far the world actor is behind its next deadline.
                 type: integer
                 minimum: 0
+        sandboxes:
+          description: All open sandbox worlds together, without identifying any of them.
+          type: object
+          required: [open, maxLagMs]
+          properties:
+            open: { type: integer, minimum: 0 }
+            maxLagMs:
+              description: The largest lag of any open sandbox's world actor (0 if there is none).
+              type: integer
+              minimum: 0
 
     # ------------------------------------------------------------ accounts
     RegisterRequest:
@@ -2486,9 +2509,14 @@ components:
     WorldCreate:
       type: object
       additionalProperties: false
-      required: [id, name, kind, config]
+      required: [name, kind, config]
       properties:
-        id: { $ref: "#/components/schemas/WorldId" }
+        id:
+          description: |
+            Required for `kind: public`, must not start with `sbx-`. Must be omitted for
+            `kind: sandbox`; the server generates the id (design §2.3).
+          allOf:
+            - $ref: "#/components/schemas/WorldId"
         name: { type: string, minLength: 1, maxLength: 60 }
         description: { type: string, maxLength: 2000, default: "" }
         kind: { $ref: "#/components/schemas/WorldKind" }
