@@ -196,7 +196,23 @@ def sessionStreamCheckTest : IO Unit := do
     Auth.endSession c s.idHash
     expect (!(← Auth.sessionStillValid c s.idHash none now)) "logged out"
 
+/-- Requests that may hash take a thread slot first: at most `threadsMax`, and none while the gate
+is full. -/
+def hashThreadsTest : IO Unit := do
+  for _ in [0:Password.threadsMax] do
+    expect (← Password.takeThread) "a free slot"
+  expect (!(← Password.takeThread)) "all slots taken"
+  Password.releaseThread
+  expect (← Password.takeThread) "a released slot"
+  for _ in [0:Password.threadsMax] do Password.releaseThread
+  Password.gate.inUse.set Password.gate.cap
+  expect (!(← Password.takeThread)) "the gate is full"
+  Password.gate.inUse.set 0
+  expect (← Password.takeThread) "the gate has room"
+  Password.releaseThread
+
 def tests : List Test := [
+  test "password hashing: the threads of hashing requests are bounded" hashThreadsTest,
   test "owner accounts: only create-admin accounts become admins" adminPromotionTest,
   test "owner sessions: what an open stream re-checks" sessionStreamCheckTest,
   test "API timestamps: RFC 3339 with milliseconds, both ways" do

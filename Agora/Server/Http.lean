@@ -27,6 +27,7 @@ def template (segs : List String) : String :=
     | "auctions" :: _ :: rest => "auctions" :: "{auctionId}" :: go rest
     | "tokens" :: _ :: rest => "tokens" :: "{tokenId}" :: go rest
     | "accounts" :: _ :: rest => "accounts" :: "{accountId}" :: go rest
+    | "identities" :: _ :: rest => "identities" :: "{identityId}" :: go rest
     | "holders" :: _ :: rest => "holders" :: "{holderId}" :: go rest
     | x :: rest => x :: go rest
     | [] => []
@@ -41,22 +42,24 @@ def orderChanging (method : String) (segs : List String) : Bool :=
 /-- The endpoints that only an owner session uses: same-origin only, no CORS headers (§6.11). -/
 def sessionOnly (method : String) (segs : List String) : Bool :=
   match segs with
-  | "auth" :: _ | ["session"] | ["account"] | "agents" :: _ | "admin" :: _ => true
+  | "auth" :: _ | ["session"] | "account" :: _ | "agents" :: _ | "admin" :: _ => true
   | ["worlds"] => method == "POST"
   | ["worlds", _] => method == "PATCH"
   | _ => false
 
-/-- Login and registration (§6.8: their own bucket per client IP, and per handle in the handler). -/
+/-- Login, registration and linking (§6.8: their own bucket per client IP, and per handle in the
+handler). -/
 def loginRoute (method : String) (segs : List String) : Bool :=
   match method, segs with
-  | "POST", ["auth", "login"] | "POST", ["auth", "register"]
+  | "POST", ["auth", "login"] | "POST", ["auth", "register"] | "POST", ["auth", "oidc", "link"]
   | "GET", ["auth", "oidc", "login"] | "GET", ["auth", "oidc", "callback"] => true
   | _, _ => false
 
 /-- The endpoints that hash passwords (Argon2id): run on a dedicated thread (`Password.gate`). -/
 def hashingRoute (method : String) (segs : List String) : Bool :=
   match method, segs with
-  | "POST", ["auth", "login"] | "POST", ["auth", "register"] | "PATCH", ["account"] => true
+  | "POST", ["auth", "login"] | "POST", ["auth", "register"] | "PATCH", ["account"]
+  | "POST", ["auth", "oidc", "link"] => true
   | _, _ => false
 
 def unsafeMethod (m : String) : Bool := m == "POST" || m == "PATCH" || m == "PUT" || m == "DELETE"
@@ -68,8 +71,11 @@ def dispatch (c : Ctx) : H Out := do
   | "POST", ["auth", "logout"] => logout c
   | "GET", ["auth", "oidc", "login"] => oidcLogin c
   | "GET", ["auth", "oidc", "callback"] => oidcCallback c
+  | "POST", ["auth", "oidc", "link"] => oidcLink c
   | "GET", ["session"] => getSession c
   | "PATCH", ["account"] => updateAccount c
+  | "GET", ["account", "identities"] => listIdentities c
+  | "DELETE", ["account", "identities", i] => unlinkIdentity c i
   | "GET", ["agents"] => listAgents c
   | "POST", ["agents"] => createAgent c
   | "GET", ["agents", a] => getAgent c a
