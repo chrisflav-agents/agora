@@ -4,8 +4,9 @@ import Agora.Core.Step
 # Invariants (docs/design.md §5.7)
 
 `check` tests the invariants of one state that concern cash, shares and orders (I1–I6, I8, I9
-for orders). `checkStep` tests what can only be seen across a step: fills balance (I7),
-executions within the band in force (I9), monotonic time and sequence (I10) and replay (I11).
+for orders). `checkStep` tests what can only be seen across a step: fills balance and auction
+allocations follow §4.5, recomputed from the orders (I7), executions lie within the band in
+force and go to executable orders (I9), monotonic time and sequence (I10) and replay (I11).
 The tests run both after every step. I8's rules for corporate actions (retirements,
 liquidation distributions) are added with those actions.
 -/

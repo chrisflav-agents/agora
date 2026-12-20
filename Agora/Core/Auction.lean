@@ -177,7 +177,8 @@ def giveBonus : Nat → List Item → List Item
 
 /-- Give `k` more shares to the orders in list order, as many as each has room for. Never adds
 anything to allocations from `baseAllocation` and `giveBonus` (they already sum to `V`); it
-makes exactness provable without the pro-rata arithmetic. -/
+makes exactness provable without the pro-rata arithmetic. Because it would also hide a wrong
+pro-rata step, `greedyTopUp` measures it and `Invariants.checkStep` requires it to be zero. -/
 def fillGreedy : Nat → List Item → List Item
   | _, [] => []
   | k, x :: xs =>

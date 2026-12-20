@@ -288,7 +288,9 @@ open Alloc Auction in
 /-- **Allocation (§4.5, §5.7).** `allocate` lists every executable order exactly once with its
 quantity (a permutation of the input), never allocates an order more than its remaining
 quantity, and allocates exactly `v` shares in total whenever the executable orders hold at least
-`v`. -/
+`v`. It does not prove the pro-rata rule of §4.5 itself: the last steps of `allocate` (`clip`,
+`fillGreedy`) make the total exact whatever the pro-rata steps computed. `Invariants.checkStep`
+recomputes §4.5 at run time and flags any top-up (`Auction.greedyTopUp`). -/
 theorem allocate_spec (isBuy : Bool) (ex : Array Auction.AOrder) (v : Nat) (g : Prng) :
     let xs := (Auction.allocate isBuy ex v g).1
     (xs.map fun x => (x.id, x.q)).Perm (ex.toList.map fun o => (o.id, o.qty)) ∧
