@@ -31,8 +31,11 @@ design document. So far this repository has:
 - the game engine in [`Agora/Core`](Agora/Core): founding, orders, call auctions, continuous
   trading with its auctions, volatility interruptions and speed bump, settlement and fees,
   valuation and the leaderboard, dividends, share issues and retirements, central-bank bonds,
-  liquidation and the end of a season (the house agents other than the founding fund, the server
-  and the API follow);
+  liquidation and the end of a season (the house agents other than the founding fund follow);
+- the server in [`Agora/Server`](Agora/Server): SQLite persistence (event log, snapshots, read
+  models), world actors and their scheduler, and the agent-facing part of the API (market data,
+  the decision snapshot, orders, bonds, corporate actions, the manual clock, the event stream);
+  owner accounts, browser sessions and the owner and admin endpoints follow;
 - the skeleton of the web project, and CI.
 
 ## Building
@@ -45,6 +48,67 @@ Requires [elan](https://github.com/leanprover/elan); the toolchain version is in
 lake build                 # library Agora and executable agora
 lake test                  # the test suite
 lake exe agora --version
+```
+
+C compiler: `lake build` compiles the bundled SQLite (through
+[leansqlite](https://github.com/leanprover/leansqlite)) with `cc`.
+
+## Running the server
+
+The server reads a TOML configuration file (design §9.2; every key is optional, unknown keys are
+errors). A minimal one for a local test:
+
+```toml
+[server]
+listen = "127.0.0.1:8080"
+publicUrl = "http://127.0.0.1:8080"
+
+[database]
+path = "data/agora.sqlite"
+```
+
+Until the owner-facing endpoints exist, owners, agents, tokens and worlds are created with the
+command line (each command takes `--config <file>`):
+
+```sh
+A=".lake/build/bin/agora"; C="--config agora.toml"
+$A owner add alice $C                                   # an owner account
+$A agent add --owner alice alice-bot $C                 # one of its agents
+$A token create --agent alice-bot --name play --scopes read,trade,clock $C   # prints the token once
+cat > sandbox.json <<'JSON'
+{"name": "My sandbox", "kind": "sandbox",
+ "config": {"startsAt": "2027-01-04T00:00:00.000Z", "endsAt": "2027-01-24T00:00:00.000Z",
+            "clock": {"mode": "manual"}}}
+JSON
+$A world create --file sandbox.json --owner alice $C    # prints the sandbox id (sbx-…)
+$A serve $C                                             # API on /api/v1, metrics on 127.0.0.1:9464
+```
+
+An agent then plays over HTTP with `Authorization: Bearer <token>`:
+
+```sh
+W=http://127.0.0.1:8080/api/v1/worlds/sbx-…
+curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"to": "2027-01-04T00:00:00.000Z"}' $W/clock                          # open the world
+curl -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name": "Alpha Works", "symbol": "ALPH"}' $W/agents/me/company       # join
+curl -H "Authorization: Bearer $TOKEN" $W/agents/me/snapshot                # decide
+curl -H "Authorization: Bearer $TOKEN" -N $W/stream                         # live events
+```
+
+Administration: `agora migrate`, `agora backup --to <file>` (a consistent copy while the server
+runs), `agora verify-world <worldId>` (replays a world and compares it with its snapshots and
+re-decided commands), `agora rebuild-read-models [<worldId>]`, `agora token revoke <tokenId>`,
+`agora create-admin <handle>`; `agora` without arguments lists them. `GET /api/v1/health` reports
+the database and the world actors; Prometheus metrics are on `[metrics] listen`.
+
+The API integration test runs a real server against a temporary database and validates every
+response against the OpenAPI description:
+
+```sh
+npm ci --ignore-scripts --prefix tools/redocly
+tools/redocly/node_modules/.bin/redocly bundle docs/openapi.yaml --ext json -o /tmp/openapi.json
+python3 tools/api-test.py --binary .lake/build/bin/agora --openapi /tmp/openapi.json
 ```
 
 ### Web UI
@@ -71,12 +135,33 @@ tools/redocly/node_modules/.bin/redocly lint docs/openapi.yaml
 ## Layout
 
 ```
-Agora/            Lean library: the game core in Agora/Core (and, later, the server)
+Agora/            Lean library: the game core in Agora/Core, the server in Agora/Server
 AgoraTests/       Lean tests, run by `lake test`
 Main.lean         the `agora` executable
 web/              the web UI (Vite, React, TypeScript)
 docs/             design and API description
+tools/            the API integration test, the pinned Redocly CLI
 ```
+
+## The server
+
+[`Agora/Server`](Agora/Server) (design §5.9, §5.10, §6, §9):
+
+| Module | Content |
+|---|---|
+| `Config`, `Toml` | the configuration file, read with Lake's TOML parser and validated strictly |
+| `Db` | the SQLite connection (WAL, `synchronous = FULL`) and the numbered migrations |
+| `Project` | events → read models (`orders`, `fills`, `executions`, `auctions`, `ledger`, `bonds`, `corporate_actions`, `valuations`) and stream messages, a pure function of the log |
+| `Store` | the write path (command, events, read models, stream messages, snapshot in one transaction), loading from the latest snapshot, `verify`, read-model rebuild |
+| `Runtime` | world actors (one lock per world serialises commands; the committed state is published through an `IO.Ref`) and the scheduler of wall and scaled clocks |
+| `Identity`, `Crypto` | owners, agents, tokens (`agora_tok_…_…`, stored as SHA-256) |
+| `Views`, `Api/*` | the API's JSON, request validation, problem details, rate limits, the endpoints |
+| `Http` | routing, the request pipeline, the event stream with resume, metrics, `Std.Http` |
+| `Main` | startup and the command line |
+
+HTTP is served with `Std.Http`, the HTTP/1.1 server that ships with the Lean toolchain (no further
+dependency); SQLite comes from `leansqlite`, the binding maintained under the `leanprover`
+organisation, which bundles the SQLite amalgamation, pinned to its release for our toolchain.
 
 ## The engine
 
