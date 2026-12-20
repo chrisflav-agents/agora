@@ -1,0 +1,154 @@
+import Std.Data.TreeSet
+import Agora.Core.Bonds
+
+/-!
+# Valuation, score and leaderboard (docs/design.md §3.4, §3.5)
+
+`Valuation.compute` is one pass over the holders, as §3.4.2 describes: new marks from the
+executions of the trailing window (§3.4.1), the valuation price `v X = min(mark X, BVPS_prev X)`,
+every holder's NAV, every AG's BVPS and score, then the leaderboard, the owner table and the house
+table. It reads the state only; the engine records the result in a `ValuationComputed` event.
+
+Positions enter the NAV as signed products (`(p : Int) · v`), through `Holder.holdingsValue`
+alone, so that position kinds added later (short positions, derivatives) need one more case there
+and nothing else.
+-/
+
+namespace Agora
+
+open Std
+
+namespace Valuation
+
+/-- The mark price of AG `c` at world time `t` (§3.4.1): the VWAP of the executions in the
+trailing `markWindowSeconds`, rounded down, if their volume reaches
+`⌈outstanding · markMinVolumeBps / 10 000⌉` (and is not zero); the stored mark otherwise. The
+executions and the stored mark are already ex-dividend adjusted (§3.6.1). -/
+def markOf (s : WorldState) (c : Company) (t : Time) : Nat :=
+  match s.instrument? c.symbol with
+  | none => c.mark
+  | some inst =>
+    let w : Int := s.config.rules.markWindowSeconds * 1000
+    let (q, pq) := inst.executions.foldl (init := (0, 0)) fun (q, pq) e =>
+      if e.time ≥ t - w && e.time ≤ t then (q + e.qty, pq + e.price * e.qty) else (q, pq)
+    let need := ceilDiv (s.outstanding c.symbol * s.config.rules.markMinVolumeBps) 10000
+    if q > 0 && q ≥ need then pq / q else c.mark
+
+/-- The valuation price `v X = min(mark X, BVPS_prev X)` (§3.4.2). -/
+def valuationPrice (mark : Nat) (bvpsPrev : Int) : Nat := min mark bvpsPrev.toNat
+
+/-- `⌊(BVPS + cumulativeDividendsPerShare) · 10 000 / P₀⌋` in bps (§3.5). -/
+def score (bvps : Int) (cumDividendsPerShare : Nat) (initialPrice : Nat) : Int :=
+  if initialPrice = 0 then 0 else (bvps + cumDividendsPerShare) * 10000 / initialPrice
+
+/-- Whether entry `a` is listed before `b`: score, then NAV, descending; then symbol, which is
+display order only (§3.5). -/
+def before (a b : LeaderboardEntry) : Bool :=
+  a.score > b.score || (a.score == b.score && (a.nav > b.nav || (a.nav == b.nav && a.symbol < b.symbol)))
+
+/-- Standard competition ranking (1, 2, 2, 4) of a sorted array by a key: equal keys share the
+rank of the first of them. -/
+def competitionRanks {α β} [Inhabited α] [BEq β] (xs : Array α) (key : α → β) : Array Nat := Id.run do
+  let mut out : Array Nat := #[]
+  for i in [0:xs.size] do
+    let r := match xs[i - 1]?, out.back? with
+      | some p, some rp => if i > 0 && key p == key xs[i]! then rp else i + 1
+      | _, _ => i + 1
+    out := out.push r
+  return out
+
+/-- The leaderboard (§3.5): the AGs that are `active` and not disqualified, ranked by score and
+NAV with shared ranks, followed by the liquidated and disqualified ones, unranked. -/
+def rankEntries (entries : Array LeaderboardEntry) : Array LeaderboardEntry :=
+  let isRanked (e : LeaderboardEntry) := e.status == .active && !e.disqualified
+  let ranked := (entries.filter isRanked).qsort before
+  let ranks := competitionRanks ranked fun e => (e.score, e.nav)
+  let ranked := ranked.mapIdx fun i e => { e with rank := some ranks[i]! }
+  let unranked := (entries.filter (!isRanked ·)).qsort before |>.map ({ · with rank := none })
+  ranked ++ unranked
+
+/-- The owner leaderboard (§3.5): each owner's best-ranked AG, in leaderboard order; owners whose
+best AGs are equal in score and NAV share a rank. -/
+def ownerTable (board : Array LeaderboardEntry) : Array OwnerEntry := Id.run do
+  let mut seen : TreeSet OwnerId := {}
+  let mut best : Array LeaderboardEntry := #[]
+  for e in board do
+    if e.rank.isSome && !seen.contains e.ownerId then
+      seen := seen.insert e.ownerId
+      best := best.push e
+  let ranks := competitionRanks best fun e => (e.score, e.nav)
+  return best.mapIdx fun i e =>
+    { rank := ranks[i]!, ownerId := e.ownerId, symbol := e.symbol, score := e.score }
+
+/-- Holders with at least 3 % of an AG's issued shares, other than the AG itself (§3.12), by
+symbol; in ascending holder id. -/
+def holdingsNotices (s : WorldState) : TreeMap Symbol (Array HoldingsNotice) := Id.run do
+  let mut out : TreeMap Symbol (Array HoldingsNotice) := {}
+  for (hid, h) in s.holders do
+    for (sym, p) in h.positions do
+      if sym == hid then continue
+      let issued := s.issued sym
+      if issued > 0 && p * 10000 ≥ issued * 300 then
+        let n : HoldingsNotice := { holder := hid, holderKind := h.kind, quantity := p,
+                                    shareBps := p * 10000 / issued }
+        out := out.insert sym ((out.getD sym #[]).push n)
+  return out
+
+end Valuation
+
+namespace Holder
+
+/-- The value of a holder's shares of other AGs, each at its valuation price; treasury shares
+count 0 (§3.4.2). -/
+def holdingsValue (h : Holder) (price : Symbol → Nat) : Int :=
+  h.positions.foldl (init := (0 : Int)) fun (acc : Int) (sym : Symbol) (p : Nat) =>
+    if sym == h.id then acc else acc + Int.ofNat p * Int.ofNat (price sym)
+
+/-- `NAV h = cash + Σ bond values + Σ_{X ≠ h} position h X · v X` (§3.4.2). -/
+def navAt (h : Holder) (dayMs : Int) (t : Time) (price : Symbol → Nat) : Int :=
+  h.cash + h.bondsValue dayMs t + h.holdingsValue price
+
+end Holder
+
+namespace Valuation
+
+/-- The valuation prices of the listed AGs at `t`: `min(new mark, BVPS_prev)`. -/
+def prices (s : WorldState) (t : Time) : TreeMap Symbol Nat :=
+  s.companies.foldl (init := {}) fun m sym c =>
+    if c.status == .active then m.insert sym (valuationPrice (markOf s c t) c.bvpsPrev) else m
+
+/-- A valuation point at world time `t` (§3.4): one pass over the holders with the previous
+BVPS, then the leaderboard. Liquidated AGs keep the figures of their last valuation point. -/
+def compute (s : WorldState) (t : Time) (final : Bool) : Valuation := Id.run do
+  let d := s.config.dayMs
+  let vs := prices s t
+  let price (sym : Symbol) : Nat := vs.getD sym 0
+  let ns := holdingsNotices s
+  let mut companies : Array CompanyValuation := #[]
+  let mut entries : Array LeaderboardEntry := #[]
+  for (sym, c) in s.companies do
+    let cv : CompanyValuation ←
+      if c.status == .active then
+        let nav := (s.holder sym).navAt d t price
+        let out := s.outstanding sym
+        let bvps : Int := if out = 0 then 0 else nav / out
+        pure { symbol := sym, mark := markOf s c t, bvps, nav,
+               score := score bvps c.cumDividendsPerShare c.initialPrice, outstanding := out,
+               notices := ns.getD sym #[] }
+      else
+        pure { symbol := sym, mark := c.mark, bvps := c.bvpsPrev, nav := c.nav, score := c.score,
+               outstanding := 0 }
+    companies := companies.push cv
+    entries := entries.push
+      { rank := none, symbol := sym, agentId := c.agentId, ownerId := c.ownerId, score := cv.score,
+        nav := cv.nav, bvps := cv.bvps, mark := cv.mark,
+        marketCap := (cv.mark * cv.outstanding : Nat), cumDividendsPerShare := c.cumDividendsPerShare,
+        status := c.status, disqualified := c.disqualified }
+  let board := rankEntries entries
+  let house := s.holders.foldl (init := #[]) fun acc hid h =>
+    if h.kind == .house then acc.push { holder := hid, nav := h.navAt d t price, cash := h.cash }
+    else acc
+  return { asOf := t, final, companies, leaderboard := board, owners := ownerTable board, house }
+
+end Valuation
+end Agora

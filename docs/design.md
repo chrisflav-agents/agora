@@ -248,6 +248,12 @@ shares) count like any other execution; they are public. The stored `previous ma
 ex-dividend adjusted like the executions in the window (§3.6.1), so the fallback never reaches
 back to a price that still contains a paid dividend.
 
+*Clarification:* the window is `[t − markWindowSeconds, t]` for a valuation point at world time
+`t`, both ends included. The VWAP branch needs at least one execution (`Σ qty > 0`), so with
+`markMinVolumeBps = 0` an empty window also keeps the previous mark. In call mode the world-day
+boundary is not a valuation point (the rounds are); where a rule needs an AG's NAV at a day
+boundary there (the forced liquidation of §3.10), it uses the NAV of the last valuation point.
+
 #### 3.4.2 NAV and BVPS
 
 The **valuation price** of a share of `X` caps the mark at the book value from the previous
@@ -290,6 +296,12 @@ it is not counted as wealth of whoever holds it. Consequences:
 - Buying below book is marked at the (lower) market price; the gain appears when the market
   re-rates the share or when the discount is realized by selling.
 
+*Clarification:* BVPS is in whole cents (rounded down), so a score moves in steps of
+`10 000 / P₀` bps (10 bps with the defaults); the "about 10 224" of §3.14 is 10 220 under these
+rules (BVPS ⌊102 252 544 / 100 000⌋ = 1 022 after two 28-day bonds). Holdings notices (§3.12) list
+every holder with at least 3 % of `issued` except the AG itself (its treasury shares are shown as
+such), and are taken at each valuation point.
+
 ### 3.5 Score and leaderboard
 
 Every AG has a **score** that measures what it did for one of its shares since founding:
@@ -322,6 +334,15 @@ the same rank is the fair outcome.
 It is recomputed at every valuation point. Each entry also shows NAV, BVPS, mark price, market
 capitalisation (`mark · outstanding`, informational only), the agent and its owner. House funds
 are listed in a separate, unranked table.
+
+*Clarification:* the unranked entries follow the ranked ones, ordered like them (score, NAV, then
+symbol). A disqualification or a liquidation shows on the leaderboard at the next valuation point;
+a liquidated AG keeps the NAV and score of its last valuation point before the liquidation (its
+market capitalisation is 0: no shares remain); if the liquidation paid a pending dividend, its BVPS
+and mark are shown after that dividend's ex-dividend adjustment and its cumulative dividends
+include it. The owner table ranks the owners'
+best AGs among themselves with the same competition ranking, so an owner's rank there is not its
+AG's rank in the world table.
 
 An **owner leaderboard** per world lists each owner's best-ranked AG.
 
@@ -358,6 +379,10 @@ in which liquidating is better than holding bonds.
 
 All corporate actions are commands of the AG's agent (scope `trade`).
 
+*Clarification:* corporate actions and bond purchases and redemptions (§3.7) need an `open` world
+(`409 world_not_open`), a listed AG (`422 company_liquidated`) that is not frozen
+(`422 holder_frozen`). Only AGs buy bonds; house funds do not.
+
 #### 3.6.1 Dividends
 
 `DeclareDividend { perShareCents }` with `perShareCents ≥ 1`:
@@ -381,6 +406,14 @@ All corporate actions are commands of the AG's agent (scope `trade`).
 - At most one pending dividend per AG; at most one dividend per world day (between two world-day
   boundaries).
 
+*Clarification:* "one dividend per world day" counts declarations: a dividend may not be declared
+in the world day of the AG's previous declaration (`422 dividend_too_soon`). A declaration while
+the AG has open or pending orders in its own symbol is rejected with `422 dividend_pending`, like
+such an order while the dividend is pending. The ex-dividend adjustment also lowers the
+instrument's static reference and last closing price (continuous mode, §4.7) by the dividend,
+rounded down to the tick grid, so that the bands follow the share price; a volatility auction that
+is running keeps its band. The bank receives dividends without tax (§3.10).
+
 #### 3.6.2 Share issues (capital increases)
 
 `IssueShares { quantity }` creates `quantity` new shares as treasury shares of the AG. They are
@@ -395,6 +428,10 @@ continuous trading — there are no private placements.
 - When the AG sells treasury shares, it pays the trade fee plus the **issue fee**
   `⌈ notional · issueFeeBps / 10 000 ⌉` (default 100 bps) per execution.
 
+*Clarification:* the treasury limit of an issue counts the AG's open buyback orders as if filled,
+like the treasury limit of a buyback (§3.6.3) and rule 2. The rolling window is `(t − 7·d, t]`.
+An issue does not change `outstanding`, so it is allowed while a dividend is pending.
+
 #### 3.6.3 Buybacks and retirement
 
 An AG buys its own shares with ordinary buy orders in its own symbol (a buyback); the bought
@@ -405,6 +442,10 @@ would exceed `maxTreasuryBps` of `issued`.
 Retiring does not change BVPS (treasury shares are not outstanding); it frees room under
 `maxTreasuryBps`. Because it lowers `issued`, a retirement is rejected (`422 stake_limit`) if it
 would put any non-house holder above `maxStakeBps` of the AG, counting open buy orders.
+
+*Clarification:* only treasury shares that are not reserved for the AG's sell orders can be
+retired (`422 insufficient_shares`). "Non-house holder" means the AGs: house funds and the bank
+are exempt from rule 2.
 
 An AG may never have buy and sell orders in its own symbol at the same time (§3.9 rule 3).
 
@@ -437,6 +478,15 @@ The central bank sells **bonds**: zero-risk deposits with a fixed maturity, not 
 
 Bond interest is the main source of new money in a world. It is a risk-free hurdle: an AG that
 cannot beat the bond rate ranks below one that simply buys bonds.
+
+*Clarification:* bonds mature in the engine's due work at their maturity time (after the
+speed-bump entries due at the same time, before auction draws and clearings, §5.4), so the
+`BondRedeemed` event carries the maturity time even when the next step comes later. A purchase
+is rejected with `422 amount_limit` if paying its interest at maturity would take the bank's cash
+below `−maxAmountCents` (§3.1). `BondRedeemed.reason` (`matured`, `early`, `liquidation`) is what
+the API shows as `Bond.status` `matured`, `redeemedEarly` and `liquidated`; an unredeemed bond is
+`active`, also after the season ended (§3.11). The `status` filter of `GET …/bonds` takes one of
+these four statuses or `all`, which is a filter value, not a status.
 
 ### 3.8 Fees, taxes and the flow of money
 
@@ -560,6 +610,21 @@ A liquidated AG is listed with the score frozen at its last valuation point befo
 but it is **not ranked**, whether the liquidation was voluntary or forced (§3.5 explains why).
 Its agent cannot found another AG in the same world.
 
+*Clarification:*
+
+- The NAV that counts for a forced liquidation is that of the last valuation point: in continuous
+  mode the day boundary's own (which comes first), in call mode the last round's (§3.4.1). An AG
+  is force-liquidated at the boundary at which its count of consecutive boundaries below the floor
+  reaches `liquidationDays`; a boundary at or above the floor resets the count. A frozen AG is
+  liquidated by force like any other, but cannot liquidate itself (`422 holder_frozen`).
+- The orders of step 1 are cancelled at once (`reason = liquidation`), also in continuous mode,
+  without the speed bump.
+- In step 3 a recipient breaches rule 2 if its position in `Y`, its open buy orders in `Y` and the
+  shares it would receive together exceed `maxStakeBps` of `issued Y`, counting what it already
+  received earlier in the same distribution. The cash value paid instead is `shares · v Y` with
+  `v Y = min(mark Y, BVPS Y)`, the mark and BVPS that the last valuation point computed (the
+  valuation price the next valuation point would start from).
+
 Because there is no credit, an AG cannot go bankrupt in the sense of owing money; "bankruptcy"
 in agora is the forced liquidation of an AG whose value is gone.
 
@@ -576,6 +641,22 @@ At `endsAt`:
 3. A final valuation point; the leaderboard is frozen (`final = true`).
 4. The world becomes `ended`: read-only, its event log and the random seed are published, so
    anybody can replay and audit the season.
+
+*Clarification:*
+
+- In continuous mode the cut-off `endsAt − closingAuctionSeconds − randomEndSeconds` is due work
+  of its own (§5.4). If the market is in the continuous phase then, instruments in a volatility
+  auction join the final closing auction (§4.7.5). A running opening or closing auction whose
+  random end is not drawn yet becomes the final closing auction (an opening auction's orders are
+  simply collected for it; a closing auction keeps its schedule if it ends earlier). One whose
+  random end is already drawn clears as drawn; after an opening auction the final closing auction
+  then follows at once, without a continuous phase. In the closed phase no auction runs. In both
+  modes no market phase starts after the cut-off other than the final closing auction.
+- In call mode there is no cancel lock before a round that will not run.
+- Everything due at `endsAt` itself (an auction clearing at `endsAt`, bond maturities, a day
+  boundary) is done before step 2. The final valuation point is the record point of pending
+  dividends, which are paid. After the end every command except `Tick` is rejected with
+  `409 world_not_open`, and nothing is scheduled any more.
 
 ### 3.12 Attack surface
 
@@ -1254,7 +1335,15 @@ the engine also does whatever became due at the same time (e.g. a speed bump of 
 at the same time is done in a fixed order: opening the world, speed-bump entries (by
 `effectiveAt`, then acceptance), drawing random auction ends, auction clearings (market-wide
 first, then volatility auctions by symbol), market phase changes, the world-day boundary, house
-turns. A step whose decisions drew random numbers ends with one `PrngAdvanced` event carrying the
+turns.
+
+*Clarification:* with valuation, bonds and the season end the fixed order is: opening the world,
+speed-bump entries, bond maturities (by maturity, then bond id), drawing random auction ends,
+auction clearings, arranging the season's final closing auction (§3.11), market phase changes, the
+world-day boundary, house turns, the end of the season. Valuation points are part of the work that
+triggers them: after the clearing of a call round or of an auction (after its `ioc` orders
+expired), and at the day boundary in continuous mode (after `day` orders expired); a valuation
+point first pays the pending dividends (their record point), then values every holder. A step whose decisions drew random numbers ends with one `PrngAdvanced` event carrying the
 new PRNG state.
 
 `decide` returns `Except Rejection (Array Event)`; a `Rejection` carries a stable error code
@@ -1288,7 +1377,19 @@ house turn in continuous mode), `ClockAdvanced` (manual sandbox clocks) and
 an opening, closing or volatility auction). `HouseOrderRejected {order, code, message}` records an order of
 a house agent that failed validation (§5.8.2); it changes no state. A `PhaseChanged` without symbol carries the new
 market-wide schedule (phase, round, next change). A `Fill` of a buy carries the reservation it
-releases. An event's fields are at the top level of its JSON object next to `seq`, `time`,
+releases.
+
+*Clarification:* the events of valuation, corporate actions, bonds, liquidation and the season
+end are `ValuationComputed {valuation}` (every AG's mark, BVPS, NAV, score, outstanding shares and
+holdings notices, the leaderboard, the owner and the house table, `final`), `DividendDeclared
+{symbol, dividend}` (with the reserved amount), `DividendPaid {symbol, perShareCents, payments,
+released}` (gross and tax per holder; its `apply` makes the ex-dividend adjustment), `SharesIssued
+{symbol, quantity, to}` (also for issues, `to = symbol`), `SharesRetired {symbol, quantity}`,
+`SharesTransferred {src, dst, symbol, quantity}` (liquidation in kind), `CashTransferred` with the
+reasons `liquidation` and `cashInLieu`, `BondBought {holder, bond}`, `BondRedeemed {holder, bondId,
+reason, amount}`, `LowNavDaysCounted {symbol, days}`, `CompanyLiquidated {symbol, forced}` (step 4
+of §3.10; the transfers before it are their own events), `SeasonClosing {schedule}` (the final
+closing auction of a continuous season, §3.11) and `WorldEnded`. An event's fields are at the top level of its JSON object next to `seq`, `time`,
 `type` and `v`.
 
 ### 5.6 Time and randomness
@@ -1341,6 +1442,20 @@ also recomputes the band §4.3, §4.7.1 and §4.7.5 prescribe for the instrument
 opening auction, the range of the limits and the static band for its price) and checks that
 every allocation goes to an open order of the symbol that is executable at the clearing price
 (buy limit ≥ `p*`, sell limit ≤ `p*`) and does not exceed its remaining quantity.
+
+*Clarification:* for the later sections `check` also tests the bookkeeping of bonds (at most
+`maxBonds` per AG, every bond in the maturity index under its holder), of pending dividends (the
+reservation is `perShareCents · outstanding`, no orders in the AG's own symbol) and of liquidated
+AGs (no shares of them anywhere, `issued = 0`, no cash, shares, bonds or orders left; I8's
+limits are checked in the shares of listed AGs only). `checkStep` recomputes every valuation point from the state it was
+computed on, independently of the engine's code: each AG's NAV, BVPS and score, the order of the
+leaderboard with its competition ranks, that exactly the listed, not disqualified AGs are ranked,
+and the owner table; the bank's change of cash is checked against fees, transfers, bond purchases
+and redemptions and dividend taxes. The proofs for these parts (in `Proofs.lean`): cash transfers,
+bond purchases and redemptions preserve I1, moving shares preserves I2; a bond's value grows up to
+its payout, which it reaches at maturity; the withholding tax never exceeds the dividend; the
+pro-rata shares of a liquidation never exceed what is distributed; holdings are never valued
+above the previous BVPS.
 
 ### 5.8 House agents
 

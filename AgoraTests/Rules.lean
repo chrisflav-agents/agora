@@ -33,6 +33,12 @@ def buyFromFund (sim : Sim) (sym : String) (qty : Nat) (n : Nat := 3) (holder :=
   let sim ← sim.place (opensAt + minute) n holder sym .buy qty (some 1000) (owner := n)
   sim.tick (round1 + minute)
 
+/-- Move `cents` of cash from the bank to `h` (or back, if negative), outside the rules: a test's
+way of changing an AG's book value without breaking cash conservation (I1). -/
+def shiftCash (sim : Sim) (h : HolderId) (cents : Int) : Sim :=
+  let s := sim.s.modifyHolder h fun x => { x with cash := x.cash + cents }
+  { sim with s := s.modifyHolder HolderId.bank fun x => { x with cash := x.cash - cents } }
+
 /-- The founding fund's open orders in `sym`. -/
 def fundOrders (sim : Sim) (sym : String) : List Order := (sim.ordersOf "ipo").filter (·.symbol == sym)
 
@@ -118,14 +124,15 @@ def tests : List Test := [
   test "§3.3 the founding fund never sells below roundUp(max(P₀, BVPS)) and follows BVPS" do
     let sim ← fourAGs
     let sim ← sim.tick opensAt
-    -- book value rose to 12.34 (valuation is part of a later change; set it directly)
-    let sim := { sim with s := sim.s.modifyCompany "AAA" ({ · with bvpsPrev := 1234 }) }
+    -- book value rises to 12.34 at the next valuation point
+    let sim := shiftCash sim "AAA" 23400000
     let sim ← sim.tick (round1 + minute)
     let os := (sim.ordersOf "ipo").filter (·.symbol == "AAA")
     expectEq (os.map (·.limit)) [1234] "replaced at the new book value"
     expectEq (os.map (·.quantity)) [10000] "same quantity"
-    let sim := { sim with s := sim.s.modifyCompany "AAA" ({ · with bvpsPrev := 800 }) }
+    let sim := shiftCash sim "AAA" (-43400000)
     let sim ← sim.tick (round1 + 11 * minute)
+    expectEq (sim.s.company? "AAA").get!.bvpsPrev 800 "book value 8.00"
     expectEq (((sim.ordersOf "ipo").filter (·.symbol == "AAA")).map (·.limit)) [1000] "never below P₀",
   test "§3.1 no balance may exceed maxAmountCents: founding grants are refused beyond it" do
     let cfg : WorldConfig := { callConfig with economics := { startingCashCents := 1000000000000, initialShares := 100000000 },
@@ -340,7 +347,7 @@ def tests : List Test := [
     let sim ← sim.tick opensAt
     -- an order of a house actor goes through the same validation; the fund's own offers too
     let sim := { sim with s := sim.s.modifyHolder "ipo" fun h => h.setReserved "AAA" 200000 }
-    let sim := { sim with s := sim.s.modifyCompany "AAA" ({ · with bvpsPrev := 1234 }) }
+    let sim := shiftCash sim "AAA" 23400000
     match step sim.s { time := round1 + minute, actor := .system, command := .tick } with
     | .error r => throw (IO.userError r.message)
     | .ok (es, _) =>

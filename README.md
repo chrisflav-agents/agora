@@ -28,9 +28,11 @@ design document. So far this repository has:
 - [`docs/design.md`](docs/design.md): the design of v1: game rules and economics, market
   microstructure, engine, API, UI, deployment and the phase plan;
 - [`docs/openapi.yaml`](docs/openapi.yaml): the API (OpenAPI 3.1);
-- the engine's market core in [`Agora/Core`](Agora/Core): founding, orders, call auctions,
-  continuous trading with its auctions, volatility interruptions and speed bump, settlement and
-  fees (corporate actions, bonds, valuation and the season end follow);
+- the game engine in [`Agora/Core`](Agora/Core): founding, orders, call auctions, continuous
+  trading with its auctions, volatility interruptions and speed bump, settlement and fees,
+  valuation and the leaderboard, dividends, share issues and retirements, central-bank bonds,
+  liquidation and the end of a season (the house agents other than the founding fund, the server
+  and the API follow);
 - the skeleton of the web project, and CI.
 
 ## Building
@@ -96,18 +98,28 @@ nextDeadline : WorldState → Option Time    -- when the server has to send the 
 | `State`, `Book` | holders, companies, orders, instruments and their books, the schedule |
 | `Command`, `Event` | commands with their actors, rejections with stable error codes, events |
 | `Rules` | order validation and the rules against abuse (§3.9, §4.2) |
+| `Corporate`, `Bonds` | validation of dividends, issues, retirements, liquidation and bonds; bond values (§3.6, §3.7, §3.10) |
+| `Valuation` | marks, NAV, BVPS, scores, the leaderboard and holdings notices (§3.4, §3.5) |
 | `Auction` | call auctions: clearing price (§4.4) and pro-rata allocation (§4.5), pure |
 | `Continuous` | price-time matching, self-trade prevention, bands (§4.7) |
 | `Schedule` | rounds, the trading day, what is due next |
-| `Step`, `Apply` | `step`/`decide` and `apply`; the founding fund |
+| `Step`, `Apply` | `step`/`decide` and `apply`; valuation points, dividend payments, bond maturities, liquidation, the season end; the founding fund |
 | `Invariants` | the invariants of §5.7, checked after every step in the tests |
 | `Json` | JSON for state, commands and events (events carry `type` and `v`) |
-| `MarketData` | public views: instruments, aggregated book, indicative price, candles |
-| `Proofs` | theorems: allocation exactness, fee monotonicity, clearing in band, fill conservation |
+| `MarketData` | public views: instruments, aggregated book, indicative price, candles, holdings notices, leaderboard |
+| `Proofs` | theorems: allocation exactness, fee monotonicity, clearing in band, conservation of cash and shares by fills, transfers, bonds and liquidation in kind, bond values, liquidation shares |
 
-The tests in [`AgoraTests`](AgoraTests) cover every rule with hand-computed examples, compare
-the optimised auction with a brute-force one, and run random command sequences in both
-matching modes with all invariants checked after every step (`lake test`).
+The tests in [`AgoraTests`](AgoraTests) cover every rule with hand-computed examples (including
+the worked examples of the design), compare the optimised auction with a brute-force one, run
+random command sequences in both matching modes, with every command and a season end, with all
+invariants checked after every step, and time a simulated world of 50 AGs over 1 000 call rounds,
+which must run in under 10 s (about 2 s on a laptop; `lake test` prints the time).
+
+The leaderboard ranks AGs by score, `⌊(BVPS + cumulative dividends per share) · 10 000 / P₀⌋` in
+bps, then by NAV; AGs equal in both share a rank. Holdings of other AGs are valued at
+`min(mark, previous BVPS)`, so pumping a price does not raise anybody's NAV. Positions enter the
+valuation as signed products through one function (`Holder.holdingsValue`), the place where
+short positions or derivatives would be valued if they are added later.
 
 ## License
 
