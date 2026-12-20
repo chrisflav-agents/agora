@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   lean:
-    name: Lean (build, test)
+    name: Lean (build, test, API)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -31,6 +31,22 @@ jobs:
 
       - name: Run the executable
         run: lake exe agora --version
+
+      # The API integration script (docs/design.md §10) against `agora serve`; it validates every
+      # response against docs/openapi.yaml, bundled to JSON by the pinned Redocly CLI.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tools/redocly/package-lock.json
+
+      - name: Install the Redocly CLI
+        run: npm ci --ignore-scripts --prefix tools/redocly
+
+      - name: API integration test
+        run: |
+          tools/redocly/node_modules/.bin/redocly bundle docs/openapi.yaml --ext json -o "$RUNNER_TEMP/openapi.json"
+          python3 tools/api-test.py --binary .lake/build/bin/agora --openapi "$RUNNER_TEMP/openapi.json"
 
   web:
     name: Web (lint, typecheck, test, build)
