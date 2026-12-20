@@ -66,7 +66,13 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: tools/redocly/package-lock.json
 
-      # Exact version; intended findings are listed in .redocly.lint-ignore.yaml.
+      # The CLI and all its dependencies are pinned by tools/redocly/package-lock.json.
+      - name: Install the Redocly CLI
+        run: npm ci --ignore-scripts --prefix tools/redocly
+
+      # Intended findings are listed in .redocly.lint-ignore.yaml.
       - name: Lint docs/openapi.yaml
-        run: npx --yes @redocly/cli@2.97.0 lint docs/openapi.yaml
+        run: tools/redocly/node_modules/.bin/redocly lint docs/openapi.yaml

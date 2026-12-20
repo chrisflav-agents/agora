@@ -1,0 +1,8 @@
+{
+  "name": "agora-tools-redocly",
+  "private": true,
+  "description": "Pinned Redocly CLI for linting docs/openapi.yaml; installed with `npm ci` so all transitive dependencies come from package-lock.json.",
+  "devDependencies": {
+    "@redocly/cli": "2.97.0"
+  }
+}

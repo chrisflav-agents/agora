@@ -59,7 +59,8 @@ npm run build              # production build into web/dist
 ### API description
 
 ```sh
-npx @redocly/cli@2.97.0 lint docs/openapi.yaml
+npm ci --ignore-scripts --prefix tools/redocly
+tools/redocly/node_modules/.bin/redocly lint docs/openapi.yaml
 ```
 
 ## Layout
