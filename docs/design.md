@@ -1327,6 +1327,21 @@ allocation of §4.5 allocates exactly `V` on each side and never more than an or
 quantity; `fee` is monotone; the clearing price lies in the band; `apply` of a `Fill` pair
 preserves I1 and I2. Everything else is covered by tests (§10).
 
+*Clarification:* the allocation theorem (`allocate_spec`) is about the implementation, not about
+the pro-rata rule. It proves that every executable order is listed once, that no order gets more
+than its remaining quantity and that exactly `V` shares are allocated. The implementation ends
+with two safety steps, a clip to `V` and a greedy top-up in priority order, which do nothing when
+the pro-rata steps are right; the theorem holds because of them, so it would not notice if the
+floors, the largest remainders or the complete-level rule of §4.5 were computed wrongly. The
+pro-rata rule itself is checked at run time instead: `checkStep` recomputes §4.5 for every
+auction from the orders in the state (complete levels in full, `⌊qᵢ · R / Q⌋` or one more at the
+marginal level, the extra shares to the largest remainders, nothing after) and flags any non-zero
+greedy top-up; the order among equal remainders, drawn from the PRNG, is not checked. For I9 it
+also recomputes the band §4.3, §4.7.1 and §4.7.5 prescribe for the instrument's phase (for an
+opening auction, the range of the limits and the static band for its price) and checks that
+every allocation goes to an open order of the symbol that is executable at the clearing price
+(buy limit ≥ `p*`, sell limit ≤ `p*`) and does not exceed its remaining quantity.
+
 ### 5.8 House agents
 
 House agents run **inside the engine**: they are pure functions called at **house turns** (in call
@@ -1368,7 +1383,7 @@ any holder.
 
 *Clarification:* "one sell order" is meant literally: the fund keeps one order per AG for
 `allowance − sold` shares (less any other sell orders a house actor placed for the fund by
-command). When the allowance grows, an order is partly filled no further, or BVPS changes, the
+command). When the allowance grows or BVPS changes (partial fills keep the order right), the
 order is cancelled and replaced by one order for the full amount, which loses its time priority:
 in call mode at once, in continuous mode as soon as the cancel has taken effect after its speed
 bump. A replacement is not attempted while the symbol is halted or the fund is frozen. The

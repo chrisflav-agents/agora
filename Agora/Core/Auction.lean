@@ -255,6 +255,19 @@ def allocate (isBuy : Bool) (executable : Array AOrder) (v : Nat) (g : Prng) :
     let base := base.map fun x => { x with bonus := winners.contains x.id }
     (finalize v base, g')
 
+/-- How many shares `fillGreedy` adds in `allocate` (no PRNG needed: the leftover shares go to
+exactly `k` orders of the marginal level, all of which have room). Zero whenever the pro-rata
+steps are right; `Invariants.checkStep` flags anything else, because `allocate_spec` alone would
+not notice it. -/
+def greedyTopUp (isBuy : Bool) (executable : Array AOrder) (v : Nat) : Nat :=
+  let (base, marginal) := baseAllocation (levels isBuy executable) v
+  let bonus := match marginal with
+    | none => 0
+    | some (r, rems) =>
+      let total := (rems.map (·.1.qty)).sum
+      min (r - (rems.map (fun (o, _) => o.qty * r / total)).sum) rems.length
+  v - (sumA (clip v base) + bonus)
+
 /-- The executable orders of a side at `p`. -/
 def executable (isBuy : Bool) (orders : Array AOrder) (p : Nat) : Array AOrder :=
   orders.filter fun o => if isBuy then o.limit ≥ p else o.limit ≤ p

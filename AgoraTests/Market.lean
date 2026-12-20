@@ -355,6 +355,46 @@ def allocTests : List Test := [
         expectR (xs.map (·.a)).sum r.volume "allocated volume"
         expect (xs.all fun x => x.a ≤ x.q) "within the order quantity"
         expectR xs.length ex.size "every executable order listed"
+        expectR (Auction.greedyTopUp isBuy ex r.volume) 0 "no top-up after the pro-rata steps"
+        let allocs := (xs.map fun x => (x.id, x.a)).toArray
+        match Invariants.checkAllocation isBuy "X" ex r.volume allocs with
+        | .ok () => pure ()
+        | .error e => throw (IO.userError s!"the independent §4.5 check disagrees: {e}"),
+  test "§4.5/§5.7 the independent allocation check rejects what §4.5 does not allow" do
+    let ex := #[ao 1 1000 250, ao 2 1000 100, ao 3 1000 50]
+    let chk (as : List Nat) := Invariants.checkAllocation true "X" ex 199
+      ((as.zip [1, 2, 3]).map fun (a, i) => (i, a)).toArray
+    expect (chk [124, 50, 25] matches .ok ()) "the §4.5 example passes"
+    expect (chk [125, 49, 25] matches .error _) "not pro rata"
+    expect (chk [125, 50, 24] matches .error _) "leftover share to a smaller remainder"
+    expect (chk [124, 51, 24] matches .error _) "two leftover shares to one order"
+    let ex2 := #[ao 1 1010 100, ao 2 1000 300]
+    let chk2 (a b : Nat) := Invariants.checkAllocation true "X" ex2 150 #[(1, a), (2, b)]
+    expect (chk2 100 50 matches .ok ()) "complete level first"
+    expect (chk2 90 60 matches .error _) "a complete level must be filled"
+    -- more volume than the orders hold: the greedy step cannot hide it
+    expect (Auction.greedyTopUp true ex2 500 > 0) "a top-up is visible",
+  test "§5.7 checkStep recomputes the band and executability of auction allocations" do
+    let sim ← callWorld ["AAA", "BBB", "CCC", "DDD"]
+    let sim ← sim.place (t0 + hour + minute) 3 "CCC" "AAA" .buy 100 (some 1000)
+    let sim ← sim.place (t0 + hour + minute) 4 "DDD" "AAA" .buy 100 (some 900)
+    let dddOrder := (orderOf sim "DDD" "AAA").get!.id
+    let some (es, s') := (step sim.s { time := roundAt 1 + 31000, actor := .system, command := .tick }).toOption
+      | throw (IO.userError "the tick was rejected")
+    let chk (es : Array Event) := Invariants.checkStep sim.s es s' WorldState.encode
+    expect (chk es matches .ok ()) "the real step passes"
+    let tamper (f : EventBody → EventBody) : Array Event := es.map fun e => { e with body := f e.body }
+    let wide := tamper fun
+      | .auctionCleared i k sym p v b c a => .auctionCleared i k sym p v { b with lo := b.lo - 10 } c a
+      | b => b
+    expect (chk wide matches .error _) "a band other than the prescribed one"
+    let wrong := tamper fun
+      | .auctionCleared i k "AAA" p v b c a =>
+        .auctionCleared i k "AAA" p v b c (a.map fun (id, q) => if q == 100 && id != dddOrder then
+          (if ((sim.s.order? id).map (·.side)) == some .buy then (dddOrder, q) else (id, q)) else (id, q))
+      | b => b
+    expect (wrong != es) "the tampered log differs"
+    expect (chk wrong matches .error _) "an allocation to an order not executable at the price"
 ]
 
 /-! ## §4.6 -/

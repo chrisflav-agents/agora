@@ -125,6 +125,47 @@ def check (s : WorldState) : Except String Unit := do
       ensure (!(os.any fun x => x.side != o.side && s.partyOf x.holder == p))
         s!"I8: two-sided orders of one party in {sym}"
 
+/-- §4.5 recomputed from the rule, independently of `Auction.allocate`: `allocs` gives `v`
+shares to one side's orders `exec` (those executable at the clearing price) by priority: complete
+levels in full, the marginal level `⌊qᵢ · R / Q⌋` each plus one share to `R − Σ⌊…⌋` of its
+orders with the largest remainders `qᵢ · R mod Q` (the order among equal remainders is the
+PRNG's, and not checked), later levels nothing. This also bounds every allocation by its order's
+remaining quantity. -/
+def checkAllocation (isBuy : Bool) (sym : Symbol) (exec : Array Auction.AOrder) (v : Nat)
+    (allocs : Array (OrderId × Nat)) : Except String Unit := do
+  let side := if isBuy then "buy" else "sell"
+  let got (id : OrderId) : Nat := allocs.foldl (fun acc (i, q) => if i == id then acc + q else acc) 0
+  let mut r := v
+  for lvl in Auction.levels isBuy exec do
+    let total := (lvl.map (·.qty)).sum
+    if total ≤ r then
+      for o in lvl do
+        ensure (got o.id == o.qty)
+          s!"I7: auction in {sym}: {side} order {o.id} of a complete level gets {got o.id} of {o.qty}"
+      r := r - total
+    else
+      let floors := lvl.map fun o => (o, o.qty * r / total, o.qty * r % total)
+      let k := r - (floors.map (·.2.1)).sum
+      let mut plus := 0
+      let mut minPlus := total
+      let mut maxRest := 0
+      for (o, f, rem) in floors do
+        let a := got o.id
+        if a == f + 1 then
+          plus := plus + 1
+          minPlus := min minPlus rem
+        else
+          ensure (a == f)
+            s!"I7: auction in {sym}: {side} order {o.id} at the marginal level gets {a}, pro rata {f}"
+          maxRest := max maxRest rem
+      ensure (plus == k)
+        s!"I7: auction in {sym}: {plus} {side} orders get a leftover share, {k} leftover shares"
+      ensure (plus == 0 || plus == floors.length || minPlus ≥ maxRest)
+        s!"I7: auction in {sym}: leftover {side} shares not given to the largest remainders"
+      r := 0
+  ensure (Auction.greedyTopUp isBuy exec v == 0)
+    s!"I7: auction in {sym}: the {side} allocation needed a top-up of {Auction.greedyTopUp isBuy exec v}"
+
 /-- I7, I9 (executions), I10 and I11 across one step from `before` with `events` to `after`. -/
 def checkStep (before : WorldState) (events : Array Event) (after : WorldState)
     (encode : WorldState → String) : Except String Unit := do
@@ -143,7 +184,26 @@ def checkStep (before : WorldState) (events : Array Event) (after : WorldState)
   while i < events.size do
     let e := events[i]!
     match e.body with
-    | .auctionCleared _ _ sym price vol band _ allocs =>
+    | .auctionCleared _ kind sym price vol band _ allocs =>
+      -- the band is the one §4.3, §4.7.1 and §4.7.5 prescribe for the instrument's phase
+      let open_ := (s.ordersIn sym).filter (·.status == .open)
+      let buys := (open_.filter (·.side == .buy)).toArray.map Engine.toAOrder
+      let sells := (open_.filter (·.side == .sell)).toArray.map Engine.toAOrder
+      let phaseKind := match s.phaseOf sym with
+        | .callAuction => some AuctionKind.call
+        | .openingAuction => some .opening
+        | .closingAuction => some .closing
+        | .volatilityAuction => some .volatility
+        | _ => none
+      ensure (phaseKind == some kind) s!"I9: {repr kind} auction in {sym} outside its phase"
+      match s.auctionBands sym with
+      | some (some b, _) => ensure (band == b) s!"I9: auction in {sym} with band {repr band}, not {repr b}"
+      | some (none, chk) =>
+        let b := (Auction.openingBand buys sells).getD ⟨0, 0⟩
+        ensure (band == b) s!"I9: opening auction in {sym} with band {repr band}, not {repr b}"
+        if let (some p, some c) := (price, chk) then
+          ensure (c.contains p) s!"I9: opening price {p} of {sym} outside the static band"
+      | none => fail s!"I9: auction in {sym}, which is not in an auction"
       if let some p := price then
         ensure (validPrice p) s!"I9: auction price {p} is not on the grid"
         ensure (band.contains p) s!"I9: auction price {p} of {sym} outside its band"
@@ -151,10 +211,21 @@ def checkStep (before : WorldState) (events : Array Event) (after : WorldState)
       let mut sold := 0
       for (id, q) in allocs do
         match s.order? id with
-        | some o => if o.side == .buy then bought := bought + q else sold := sold + q
+        | some o =>
+          ensure (o.symbol == sym && o.status == .open) s!"I7: allocation to order {id}, not open in {sym}"
+          ensure (q ≤ o.remaining) s!"I7: order {id} allocated {q} of its remaining {o.remaining}"
+          let ok := match price, o.side with
+            | some p, .buy => o.limit ≥ p
+            | some p, .sell => o.limit ≤ p
+            | none, _ => false
+          ensure ok s!"I9: allocation to order {id}, which is not executable at the clearing price"
+          if o.side == .buy then bought := bought + q else sold := sold + q
         | none => fail s!"I7: allocation to unknown order {id}"
       ensure (bought == vol && sold == vol)
         s!"I7: auction in {sym}: volume {vol}, bought {bought}, sold {sold}"
+      if let some p := price then
+        checkAllocation true sym (Auction.executable true buys p) vol allocs
+        checkAllocation false sym (Auction.executable false sells p) vol allocs
     | .tradeExecuted _ sym p q b sl =>
       let some inst := s.instrument? sym | fail "I9: trade in an unknown symbol"
       ensure (s.phaseOf sym == .continuous) s!"I9: trade in {sym} outside the continuous phase"
