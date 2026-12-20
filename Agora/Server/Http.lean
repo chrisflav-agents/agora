@@ -312,6 +312,7 @@ def streamResponse (app : App) (r : Req) (worldId : String) : IO (Except Out (Re
             | none, none => pure { seq := s.seq, k := 1000000 }
           let mut pos := start
           let mut lastBeat ← (IO.monoMsNow : IO Nat)
+          let mut lastPing := lastBeat
           let mut books : Std.HashMap Symbol String := {}
           let wantsBook := (types.map (·.contains "book")).getD true
           while true do
@@ -331,6 +332,12 @@ def streamResponse (app : App) (r : Req) (worldId : String) : IO (Except Out (Re
                     send (frame none "book" b)
                   books := books.insert sym enc
             let t ← (IO.monoMsNow : IO Nat)
+            -- a comment line now and then, so that a closed connection is noticed (and its slot
+            -- in the stream limits freed) even when nothing happens in the world
+            if t - lastPing ≥ 1000 then
+              send ":\n\n"
+              lastPing := t
+            if ← out.isClosed then break
             if t - lastBeat ≥ 15000 then
               let st ← (w.state.get : IO WorldState)
               let wt ← (w.worldTime (← (wallNow : IO Nat)) : IO Time)
@@ -369,11 +376,8 @@ instance : Handler AppHandler where
           let b : String ← req.body.readAll (maximumSize := some (maxBody + 1).toUInt64)
           pure (some b)
         catch _ => pure none
-      let tooLarge : Out := {
-        status := 413, contentType := "application/problem+json"
-        body := problem app { status := 413, code := "payload_too_large", detail := "The request body exceeds 64 KiB." } "req_0" }
-      let some body := body | respond tooLarge
-      let r := toReq app req rest body
+      let r := toReq app req rest (body.getD "")
+      let r := { r with tooLarge := body.isNone }
       match req.line.method, rest with
       | .get, ["worlds", w, "stream"] =>
         match ← (streamResponse app r w : IO _) with

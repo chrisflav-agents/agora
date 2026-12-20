@@ -54,8 +54,11 @@ def ownerHandleOf (c : SQLite) (id : Option String) : IO Json := do
   | none => return Json.null
   | some i => return ((← Db.query1 c "SELECT handle FROM accounts WHERE id = ?" #[.text i]).map (·[0]!.str! |> Json.str)).getD Json.null
 
-def worldJson (c : Ctx) (a : WorldActor) (s : WorldState) : IO Json := do
-  let createdBy ← c.db.run (ownerHandleOf · a.row.ownerId)
+/-- The world as the API shows it; `db` is the connection when the caller holds it already. -/
+def worldJson (c : Ctx) (a : WorldActor) (s : WorldState) (db : Option SQLite := none) : IO Json := do
+  let createdBy ← match db with
+    | some conn => ownerHandleOf conn a.row.ownerId
+    | none => c.db.run (ownerHandleOf · a.row.ownerId)
   let wt ← a.worldTime c.now
   return Json.mkObj [("id", Json.str a.row.id), ("name", Json.str a.row.name),
     ("description", Json.str a.row.description), ("kind", toJson a.row.kind), ("status", worldStatusJson s),
@@ -567,7 +570,7 @@ def advanceClock (c : Ctx) (id : String) : H Out := do
     | _, _ => badRequest "Give exactly one of advanceSeconds and to."
   c.run a (fun s _ => if target < s.time then reject .invalidRequest "'to' lies in the past." (some "to")
       else .ok { time := s.time, actor := actorOf t, command := .advanceClock target })
-    (fun s _ _ => do return (200, ← worldJson c a s))
+    (fun s _ db => do return (200, ← worldJson c a s (some db)))
     (← c.idemKey t c.path)
 
 /-! ## Agent-scoped reads -/

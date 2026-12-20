@@ -44,6 +44,8 @@ structure Req where
   header : String → Option String
   body : String
   client : String
+  /-- The body exceeded the limit and was not read. -/
+  tooLarge : Bool := false
 
 structure Out where
   status : Nat := 200
@@ -118,7 +120,7 @@ partial def tooLong : Json → Bool
 
 /-- The JSON body of a request: `application/json`, at most 64 KiB, nesting ≤ 16 (§6.11). -/
 def jsonBody (r : Req) : H Json := do
-  if r.body.utf8ByteSize > maxBody then fail 413 "payload_too_large" "The request body exceeds 64 KiB."
+  if r.tooLarge || r.body.utf8ByteSize > maxBody then fail 413 "payload_too_large" "The request body exceeds 64 KiB."
   let ct := (r.header "content-type").getD ""
   unless ct.startsWith "application/json" do
     fail 415 "unsupported_media_type" "Send the body as application/json."
