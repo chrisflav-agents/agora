@@ -89,11 +89,14 @@ def lookup (c : SQLite) (raw : String) (days now : Nat) : IO (Option SessionInfo
   return some { idHash := h, accountId := r[0]!.str!, handle := r[1]!.str!, role := r[2]!.str!, csrf := r[3]!.str!,
                 expiresAt := exp, oidcAuthAt := r[5]!.int?.map Int.toNat, renewedCookie := renewed }
 
-/-- Whether a session still stands (not ended or expired, its account active), and, if given,
-`agentId` is still one of the account's agents: re-checked by an open event stream. -/
-def sessionStillValid (c : SQLite) (idHash : String) (agentId : Option String) (now : Nat) : IO Bool := do
-  let some r ← Db.query1 c ("SELECT s.account_id FROM sessions s JOIN accounts a ON a.id = s.account_id " ++
+/-- Whether a session still stands (not ended or expired, its account active), the account
+still `sees` (by its id and current role) what the session uses, and, if given, `agentId` is
+still one of the account's agents: re-checked by an open event stream. -/
+def sessionStillValid (c : SQLite) (idHash : String) (agentId : Option String) (now : Nat)
+    (sees : String → String → Bool := fun _ _ => true) : IO Bool := do
+  let some r ← Db.query1 c ("SELECT s.account_id, a.role FROM sessions s JOIN accounts a ON a.id = s.account_id " ++
       "WHERE s.id_hash = ? AND s.expires_at > ? AND a.status = 'active'") #[.text idHash, .int now] | return false
+  unless sees r[0]!.str! r[1]!.str! do return false
   match agentId with
   | none => return true
   | some aid =>

@@ -182,13 +182,37 @@ def sessionStreamCheckTest : IO Unit := do
     Db.execP c "UPDATE agents SET owner_id = (SELECT id FROM accounts WHERE handle = 'dave') WHERE id = ?" #[.text a]
     expect (!(← Auth.sessionStillValid c s.idHash (some a) now)) "another owner's agent"
     expect (← Auth.sessionStillValid c s.idHash none now) "without an agent"
+    -- what the account sees goes by its current role: an admin demoted loses another's sandbox
+    let adminOnly (_ role : String) : Bool := role == "admin"
+    expect (!(← Auth.sessionStillValid c s.idHash none now adminOnly)) "a user does not see it"
+    Db.execP c "UPDATE accounts SET role = 'admin' WHERE id = ?" #[.text o]
+    expect (← Auth.sessionStillValid c s.idHash none now adminOnly) "an admin sees it"
+    Db.execP c "UPDATE accounts SET role = 'user' WHERE id = ?" #[.text o]
+    expect (!(← Auth.sessionStillValid c s.idHash none now adminOnly)) "demoted"
+    expect (← Auth.sessionStillValid c s.idHash none now (fun acc _ => acc == o)) "its own sandbox"
     Db.execP c "UPDATE accounts SET status = 'disabled' WHERE id = ?" #[.text o]
     expect (!(← Auth.sessionStillValid c s.idHash none now)) "disabled account"
     Db.execP c "UPDATE accounts SET status = 'active' WHERE id = ?" #[.text o]
     Auth.endSession c s.idHash
     expect (!(← Auth.sessionStillValid c s.idHash none now)) "logged out"
 
+/-- Requests that may hash take a thread slot first: at most `threadsMax`, and none while the gate
+is full. -/
+def hashThreadsTest : IO Unit := do
+  for _ in [0:Password.threadsMax] do
+    expect (← Password.takeThread) "a free slot"
+  expect (!(← Password.takeThread)) "all slots taken"
+  Password.releaseThread
+  expect (← Password.takeThread) "a released slot"
+  for _ in [0:Password.threadsMax] do Password.releaseThread
+  Password.gate.inUse.set Password.gate.cap
+  expect (!(← Password.takeThread)) "the gate is full"
+  Password.gate.inUse.set 0
+  expect (← Password.takeThread) "the gate has room"
+  Password.releaseThread
+
 def tests : List Test := [
+  test "password hashing: the threads of hashing requests are bounded" hashThreadsTest,
   test "owner accounts: only create-admin accounts become admins" adminPromotionTest,
   test "owner sessions: what an open stream re-checks" sessionStreamCheckTest,
   test "API timestamps: RFC 3339 with milliseconds, both ways" do

@@ -15,7 +15,8 @@ ones. Hashing takes 64 MiB and on the order of 100 ms, so at most `hashSlots` ru
 most `hashQueueMax` wait or run (`gate`): beyond that, `hash` and `verify` throw (`isBusy`) instead of
 queueing, which the API answers with `503 unavailable`. The request pipeline runs the endpoints
 that hash on dedicated threads, so a queue of logins never holds the threads that serve the rest of
-the API; the login rate limits (§6.8) bound how often each client gets to hash.
+the API; it checks the rate limits (§6.8) first, which bound how often each client gets to hash,
+and starts at most `threadsMax` such threads at once (`takeThread`), answering `503` beyond.
 -/
 
 namespace Agora.Server.Password
@@ -65,6 +66,19 @@ def Gate.run (g : Gate) (act : IO α) : IO α := do
     g.inUse.modify (· - 1)
 
 initialize gate : Gate ← Gate.new hashSlots hashQueueMax
+
+/-- How many requests that may hash run on their own threads: as many as the gate lets wait or
+run, so that a flood of logins starts no more threads than it could use. -/
+def threadsMax : Nat := hashQueueMax
+
+initialize threads : IO.Ref Nat ← IO.mkRef 0
+
+/-- Take a thread slot for a request that may hash, if one is free and the gate is not full. -/
+def takeThread : BaseIO Bool := do
+  if (← gate.inUse.get) ≥ gate.cap then return false
+  threads.modifyGet fun n => if n ≥ threadsMax then (false, n) else (true, n + 1)
+
+def releaseThread : BaseIO Unit := threads.modify (· - 1)
 
 private def derive (pw : String) (salt : ByteArray) (ps : Params) : IO ByteArray :=
   gate.run (Native.argon2id pw.toUTF8 salt .empty .empty ps.t.toUInt32 ps.m.toUInt32 ps.p.toUInt32 32)

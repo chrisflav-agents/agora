@@ -1672,7 +1672,7 @@ answer `401`. The sessions of `pending` and `disabled` accounts are invalid, and
 account ends them. The expiry slides at most once an hour, and the cookie is then sent again.
 
 *Clarification:* the login bucket of §6.8 applies to `POST /auth/login`, `POST /auth/register`
-and both OIDC endpoints. Login failures answer `401` for unknown handles, wrong passwords and
+and the OIDC endpoints (`POST /auth/oidc/link` too). Login failures answer `401` for unknown handles, wrong passwords and
 accounts without a password alike, after the same Argon2id work; only with the right password
 does a `pending` account get `403 account_pending` (a `disabled` one `403 forbidden`). Login and
 registration requests that carry an `Origin` must carry the configured one (`403 csrf_failed`),
@@ -1689,15 +1689,22 @@ and the server warns about it when it starts.
 without a password (OIDC only) sets its first one only from a session that logged in with the
 provider within the last ten minutes. An event stream opened with a session ends, like one
 opened with a token, when the session ends (logout, expiry, a password change, the account
-disabled) or the agent it names is no longer the account's.
+disabled), the agent it names is no longer the account's, or the world is no longer visible to
+the account (§6.2.4: an admin demoted while watching another owner's sandbox).
 
 *Clarification:* the OIDC login binds its `state` to the browser with the cookie
 `__Host-agora_oidc` (10 minutes); the pending login (`state`, `nonce`, PKCE verifier, `returnTo`)
-is stored hashed by `state` and used once. A login started with `link=true` by a logged-in owner
-(with the session's CSRF token as the query parameter `csrf`, since a cross-site navigation
-carries the `SameSite=Lax` cookie) links the provider's identity (`iss` + `sub`) to that account, if the browser still has a session
+is stored hashed by `state` and used once. A login started by a logged-in owner with
+`POST /auth/oidc/link` (CSRF-checked, and answering the provider's URL rather than redirecting)
+links the provider's identity (`iss` + `sub`) to that account, if the browser still has a session
 of it at the callback (refused if another account has the identity); logging out drops pending
-links. Disabling an account (or setting it back to `pending`) also stops its agents' tokens. An
+links. A linked identity is a lasting way in, so linking needs proof beyond the session cookie,
+like a first password: a login with the provider within the last ten minutes, or the current
+password (`403` otherwise; password guesses count against the handle's login bucket). The account
+page lists the linked identities (`GET /account/identities`) and unlinks them
+(`DELETE /account/identities/{identityId}`), except the only way in of an account without a
+password (`409 last_login_method`); a password change with `unlinkIdentities` unlinks them all, so
+that after a stolen session the new password is the only way in. Disabling an account (or setting it back to `pending`) also stops its agents' tokens. An
 unknown identity gets a new account per `auth.registration` (handle from `preferred_username`,
 made valid and unique; e-mail only if `email_verified`). Refusals redirect to
 `<publicUrl>/login?error=<code>`. The provider's endpoints must be `https://` (`http://` only on
@@ -1765,8 +1772,11 @@ All paths below are relative to `/api/v1`.
 | POST | `/auth/logout` | session | end the session |
 | GET | `/auth/oidc/login` | none | redirect to the OIDC provider |
 | GET | `/auth/oidc/callback` | none | OIDC redirect target → session cookie, redirect to the UI |
+| POST | `/auth/oidc/link` | session | start linking an OIDC identity to the account (recent OIDC login or the password) |
 | GET | `/session` | session | current account and CSRF token |
-| PATCH | `/account` | session | change display name, e-mail, password |
+| PATCH | `/account` | session | change display name, e-mail, password (optionally unlinking identities) |
+| GET | `/account/identities` | session | the linked OIDC identities |
+| DELETE | `/account/identities/{identityId}` | session | unlink an identity |
 
 #### 6.3.3 Agents and tokens (owner)
 
@@ -2069,6 +2079,10 @@ comma-separated list) restricts the message types.
   the schema ranges are `400`.
 - **Passwords**: 12–256 characters; Argon2id (64 MiB, 3 iterations, 1 lane), via the OpenSSL
   `libcrypto` that the Lean toolchain ships statically; constant-time comparisons for all secrets.
+  At most 2 hashes run at once and at most 16 wait or run; the requests that may hash (login,
+  registration, a password change, linking with a password) run on their own threads, started
+  only after the rate limits and CSRF checks pass and at most 16 at a time. Beyond that they
+  answer `503 unavailable` with `Retry-After`, so a flood of logins starts no thread per request.
 - **No secrets in logs**: the access log records method, path template, status, latency, principal
   id, request id — never bodies, query strings of auth endpoints, `Authorization` or `Cookie`
   headers, tokens or passwords. Tokens and session ids are stored hashed. The OIDC client secret is

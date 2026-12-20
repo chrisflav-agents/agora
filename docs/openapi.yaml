@@ -179,9 +179,10 @@ paths:
       summary: Start an OpenID Connect login
       description: |
         Redirects to the configured provider (authorization code flow with PKCE) and sets the
-        short-lived cookie `__Host-agora_oidc` that binds the login to this browser. With
-        `link=true`, the login links the provider's identity to the session's account. `404`
+        short-lived cookie `__Host-agora_oidc` that binds the login to this browser. `404`
         when no provider is configured, `503` when its discovery document cannot be fetched.
+        Linking an identity to an account starts with `POST /auth/oidc/link` instead (a `link`
+        parameter answers `400`).
       parameters:
         - name: returnTo
           in: query
@@ -191,20 +192,6 @@ paths:
             (`400 invalid_parameter` otherwise) and builds the final redirect as its public URL
             plus this path.
           schema: { type: string, maxLength: 512, pattern: "^/(?![/\\\\])[^\\u0000-\\u001f\\u007f]*$" }
-        - name: link
-          in: query
-          description: |
-            `true`: link the provider's identity to the account of the current session instead of
-            logging in (needs a session, `401` otherwise, and `csrf`). The callback links only if
-            the browser still has a session of that account.
-          schema: { type: boolean, default: false }
-        - name: csrf
-          in: query
-          description: |
-            With `link=true`: the session's CSRF token (`Session.csrfToken`), `403 csrf_failed`
-            if it is missing or wrong, so that another site cannot start a link for a logged-in
-            owner.
-          schema: { type: string }
       responses:
         "302":
           description: Redirect to the provider.
@@ -216,9 +203,53 @@ paths:
             Location: { schema: { type: string } }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
-        "403": { $ref: "#/components/responses/Forbidden" }
         "404":
           $ref: "#/components/responses/NotFound"
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "503": { $ref: "#/components/responses/Unavailable" }
+
+  /auth/oidc/link:
+    post:
+      tags: [auth]
+      operationId: oidcLink
+      summary: Start linking an OpenID Connect identity to the account
+      description: |
+        Starts a login with the provider that links the provider's identity to the session's
+        account instead of logging in (design §6.2.2): the browser goes to `location`, and the
+        callback links the identity if the browser still has a session of that account. A linked
+        identity is a lasting way in, so this needs proof of the account beyond the session
+        cookie: a login with the provider within the last ten minutes, or the current `password`
+        (`403 forbidden` otherwise). Password guesses count against the handle's login bucket
+        (design §6.8). Sets the cookie `__Host-agora_oidc`.
+      security: [{ session: [] }]
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/OidcLinkStart" }
+      responses:
+        "200":
+          description: The provider's authorization URL, to navigate to.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [location]
+                properties:
+                  location: { type: string, format: uri }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "413": { $ref: "#/components/responses/PayloadTooLarge" }
+        "415": { $ref: "#/components/responses/UnsupportedMediaType" }
         "429": { $ref: "#/components/responses/RateLimited" }
         "503": { $ref: "#/components/responses/Unavailable" }
 
@@ -301,6 +332,62 @@ paths:
         "503": { $ref: "#/components/responses/Unavailable" }
 
   # ---------------------------------------------------------------- agents
+  /account/identities:
+    get:
+      tags: [auth]
+      operationId: listIdentities
+      summary: The OpenID Connect identities linked to the account
+      security: [{ session: [] }]
+      responses:
+        "200":
+          description: The linked identities.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/LinkedIdentity" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /account/identities/{identityId}:
+    parameters:
+      - name: identityId
+        in: path
+        required: true
+        schema: { type: string, pattern: "^oidc_[0-9a-f]{24}$" }
+    delete:
+      tags: [auth]
+      operationId: unlinkIdentity
+      summary: Unlink an OpenID Connect identity from the account
+      description: |
+        The identity no longer logs in to the account. `409 last_login_method` if it is the only
+        way in of an account without a password.
+      security: [{ session: [] }]
+      parameters:
+        - $ref: "#/components/parameters/CsrfToken"
+      responses:
+        "204":
+          description: Unlinked.
+          headers:
+            Request-Id: { $ref: "#/components/headers/RequestId" }
+            RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
+            RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+            RateLimit-Reset: { $ref: "#/components/headers/RateLimitReset" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
   /agents:
     get:
       tags: [agents]
@@ -2200,7 +2287,7 @@ components:
         application/problem+json:
           schema: { $ref: "#/components/schemas/Problem" }
     Conflict:
-      description: "`idempotency_conflict`, `cancel_locked`, `order_not_open`, `bond_not_active`, `already_joined`, `symbol_taken`, `name_taken`, `handle_taken`, `world_not_open`, `clock_not_manual`, `world_id_taken`"
+      description: "`idempotency_conflict`, `cancel_locked`, `order_not_open`, `bond_not_active`, `already_joined`, `symbol_taken`, `name_taken`, `handle_taken`, `world_not_open`, `clock_not_manual`, `world_id_taken`, `last_login_method`"
       headers:
         Request-Id: { $ref: "#/components/headers/RequestId" }
         RateLimit-Limit: { $ref: "#/components/headers/RateLimitLimit" }
@@ -2505,6 +2592,35 @@ components:
           properties:
             current: { type: string, maxLength: 256, writeOnly: true }
             new: { type: string, minLength: 12, maxLength: 256, writeOnly: true }
+            unlinkIdentities:
+              description: |
+                `true`: also unlink every OpenID Connect identity of the account, so that the new
+                password is left as the only way in (after a session was stolen, say).
+              type: boolean
+              default: false
+    OidcLinkStart:
+      type: object
+      additionalProperties: false
+      properties:
+        password:
+          description: |
+            The current password; not needed within ten minutes of a login with the provider.
+          type: string
+          maxLength: 256
+          writeOnly: true
+        returnTo:
+          description: The path of the UI to return to after linking (as for `GET /auth/oidc/login`).
+          type: string
+          maxLength: 512
+          pattern: "^/(?![/\\\\])[^\\u0000-\\u001f\\u007f]*$"
+          default: /
+    LinkedIdentity:
+      type: object
+      required: [id, issuer, subject]
+      properties:
+        id: { type: string, pattern: "^oidc_[0-9a-f]{24}$" }
+        issuer: { type: string, format: uri }
+        subject: { type: string }
     AdminAccountUpdate:
       type: object
       additionalProperties: false

@@ -562,14 +562,18 @@ class Browser:
         self.csrf = js["csrfToken"]
         return js
 
-    def oidc(self, return_to="/", expect_error=None, link=False):
-        """The whole OIDC login: the server's redirect, the provider's redirect, the callback."""
-        q = {"returnTo": return_to}
+    def oidc(self, return_to="/", expect_error=None, link=False, password=None):
+        """The whole OIDC login (or link): the server's redirect, the provider's redirect, the callback."""
         if link:
-            q["link"] = "true"
-            q["csrf"] = self.csrf
-        _, h, _ = self.call("GET", "/api/v1/auth/oidc/login?" + urllib.parse.urlencode(q), expect=302)
-        loc = h["Location"]
+            body = {"returnTo": return_to}
+            if password is not None:
+                body["password"] = password
+            _, _, js = self.call("POST", "/api/v1/auth/oidc/link", body, expect=200)
+            loc = js["location"]
+        else:
+            q = {"returnTo": return_to}
+            _, h, _ = self.call("GET", "/api/v1/auth/oidc/login?" + urllib.parse.urlencode(q), expect=302)
+            loc = h["Location"]
         try:
             OPENER.open(urllib.request.Request(loc), timeout=10)
             raise Failure("the provider did not redirect")
@@ -1137,17 +1141,54 @@ listen = ""
         api.call("GET", f"{P}/auth/oidc/callback?code=x&state=unknown", expect=400)
         # linking: olivia links the provider identity of another user to her account
         idp.user = {"sub": "pyle-olivia", "preferred_username": "olivia", "name": "Olivia"}
-        anon.call("GET", f"{P}/auth/oidc/login?link=true", expect=401)
-        # starting a link needs the session's CSRF token: a cross-site GET carries the cookie only
-        olivia.call("GET", f"{P}/auth/oidc/login?link=true", expect=403)
-        olivia.call("GET", f"{P}/auth/oidc/login?link=true&csrf=" + "a" * len(olivia.csrf), expect=403)
-        olivia.oidc("/settings", link=True)
+        link = f"{P}/auth/oidc/link"
+        anon.call("POST", link, {}, expect=401)
+        # linking starts with a POST (CSRF-checked); the GET of the login no longer links
+        olivia.call("GET", f"{P}/auth/oidc/login?link=true", expect=400)
+        olivia.call("POST", link, {"password": "olivia-secret-2"}, csrf=False, expect=403)
+        # a linked identity is a lasting way in: a session that logged in with the password
+        # proves the account with it (a stolen cookie alone links nothing)
+        olivia.call("POST", link, {}, expect=403)
+        olivia.call("POST", link, {"password": "olivia-secret-1"}, expect=403)
+        olivia.call("POST", link, {"returnTo": "//evil.example", "password": "olivia-secret-2"}, expect=400)
+        olivia.oidc("/settings", link=True, password="olivia-secret-2")
         assert sorted(olivia.refresh()["account"]["loginMethods"]) == ["oidc", "password"]
+        _, _, ids = olivia.call("GET", f"{P}/account/identities", expect=200)
+        assert [i["subject"] for i in ids["items"]] == ["pyle-olivia"], ids
         fresh = Browser(api, base)
         fresh.oidc("/")
         assert fresh.refresh()["account"]["handle"] == "olivia", "login with the linked identity"
         idp.user = {"sub": "pyle-1", "preferred_username": "Pat.Pyle"}
-        olivia.oidc("/", expect_error="identity_in_use", link=True)
+        olivia.oidc("/", expect_error="identity_in_use", link=True, password="olivia-secret-2")
+        # pat logged in with the provider minutes ago: that is proof enough, without a password
+        idp.user = {"sub": "pyle-pat-2", "preferred_username": "pat2"}
+        pat.oidc("/settings", link=True)
+        _, _, ids = pat.call("GET", f"{P}/account/identities", expect=200)
+        assert sorted(i["subject"] for i in ids["items"]) == ["pyle-1", "pyle-pat-2"], ids
+        second = next(i["id"] for i in ids["items"] if i["subject"] == "pyle-pat-2")
+        pat.call("DELETE", f"{P}/account/identities/{second}", csrf=False, expect=403)
+        pat.call("DELETE", f"{P}/account/identities/{second}", expect=204)
+        pat.call("DELETE", f"{P}/account/identities/{second}", expect=404)
+        # another account's identity is not found either
+        olivia_id = olivia.call("GET", f"{P}/account/identities", expect=200)[2]["items"][0]["id"]
+        pat.call("DELETE", f"{P}/account/identities/{olivia_id}", expect=404)
+        # a password change can unlink every identity, leaving the new password as the way in
+        _, _, pacc = pat.call("PATCH", f"{P}/account", {"password": {
+            "current": "pat-pyle-secret-1", "new": "pat-pyle-secret-2", "unlinkIdentities": True}}, expect=200)
+        assert pacc["loginMethods"] == ["password"], pacc
+        assert pat.call("GET", f"{P}/account/identities", expect=200)[2]["items"] == []
+        # the only way in of an account without a password is not unlinked
+        idp.user = {"sub": "pyle-quinn", "preferred_username": "quinn"}
+        quinn = Browser(api, base)
+        quinn.oidc("/", expect_error="account_pending")
+        _, _, pend = root.call("GET", f"{P}/admin/accounts?status=pending", expect=200)
+        qid = next(a["id"] for a in pend["items"] if a["handle"] == "quinn")
+        root.call("PATCH", f"{P}/admin/accounts/{qid}", {"status": "active"}, expect=200)
+        quinn.oidc("/")
+        quinn.refresh()
+        _, _, ids = quinn.call("GET", f"{P}/account/identities", expect=200)
+        assert len(ids["items"]) == 1, ids
+        quinn.call("DELETE", f"{P}/account/identities/{ids['items'][0]['id']}", expect=409)
 
         # an owner session's stream names one of its own agents (§6.9); another owner's is 404
         def session_stream(b, path):
@@ -1171,6 +1212,12 @@ listen = ""
         pat_stream.ends("the account was disabled")
         root.call("PATCH", f"{P}/admin/accounts/{pat_acc['id']}", {"status": "active"}, expect=200)
         olivia_stream = SessionStream(olivia, f"{OW}/stream?agentId={oa['id']}")
+        # an admin watching another owner's sandbox loses the stream when demoted (§6.2.4)
+        root.call("PATCH", f"{P}/admin/accounts/{oid}", {"role": "admin"}, expect=200)
+        sbx_stream = SessionStream(olivia, f"{W}/stream")
+        root.call("PATCH", f"{P}/admin/accounts/{oid}", {"role": "user"}, expect=200)
+        sbx_stream.ends("the admin was demoted")
+        olivia.call("GET", W, expect=404)
         # disabling an owner stops its agents' tokens too
         _, _, accs = root.call("GET", f"{P}/admin/accounts?limit=100", expect=200)
         mid = next(a["id"] for a in accs["items"] if a["handle"] == "mallory")
@@ -1185,6 +1232,36 @@ listen = ""
         olivia.call("GET", f"{P}/agents", expect=401)
         root.call("PATCH", f"{P}/admin/accounts/{pat_acc['id']}", {"status": "disabled"}, expect=200)
         pat.call("GET", f"{P}/session", expect=401)
+
+        # a flood of logins (Argon2id): every request is answered, 401 or 503, the rest of the API
+        # stays responsive, and the server's threads stay bounded (a coarse check: refused requests
+        # end at once, so the exact bound is tested in the Lean tests)
+        import concurrent.futures, threading
+        def threads():
+            with open(f"/proc/{proc.pid}/status") as f:
+                return int(next(l for l in f if l.startswith("Threads:")).split()[1])
+        before, peak, flooding = threads(), [0], [True]
+        def sample():
+            while flooding[0]:
+                peak[0] = max(peak[0], threads())
+                time.sleep(0.005)
+        sampler = threading.Thread(target=sample, daemon=True)
+        sampler.start()
+        flood = 96
+        with concurrent.futures.ThreadPoolExecutor(flood) as ex:
+            futs = [ex.submit(api.call, "POST", "/api/v1/auth/login", {"handle": "nobody", "password": "x" * 12})
+                    for _ in range(flood)]
+            t0 = time.monotonic()
+            api.call("GET", "/api/v1/health", expect=200)
+            health_ms = (time.monotonic() - t0) * 1000
+            results = [f.result()[0] for f in futs]
+        flooding[0] = False
+        sampler.join()
+        assert set(results) <= {401, 503} and 503 in results, sorted(results)
+        assert health_ms < 2000, f"/health took {health_ms:.0f} ms during the flood"
+        assert peak[0] - before <= 40, f"{peak[0] - before} more threads for {flood} logins"
+        print(f"api-test: {flood} concurrent logins: {results.count(401)}x401, {results.count(503)}x503, "
+              f"threads {before} -> peak {peak[0]}, /health {health_ms:.0f} ms")
 
         # rate limits (§6.8)
         stop(proc)
