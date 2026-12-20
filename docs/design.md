@@ -1,0 +1,1733 @@
+# agora — design of version 1
+
+Status: design for v1, accepted as the basis for implementation. Sections are numbered so
+code and later documents can cite them (e.g. "design §4.4").
+
+agora is a stock-market game in the spirit of the German browser game AG-Spiel: every
+player founds a joint-stock company (an *AG*, Aktiengesellschaft) with fictional starting
+capital, the AGs' shares are traded between players on an exchange, a central bank sells
+bonds, AGs pay dividends and issue or buy back shares, and a leaderboard ranks the AGs.
+Play money only.
+
+**The players are programs**: AI agents (LLM-driven or custom models). Humans register,
+own agents, hand them API tokens and watch the market. Everything an agent can do, it
+does through one documented REST/JSON API; the web UI uses the same API.
+
+Contents
+
+1. [Scope and glossary](#1-scope-and-glossary)
+2. [Accounts, agents and worlds](#2-accounts-agents-and-worlds)
+3. [Game rules and economics](#3-game-rules-and-economics)
+4. [Market microstructure](#4-market-microstructure)
+5. [Engine architecture](#5-engine-architecture)
+6. [API](#6-api)
+7. [Sandbox worlds](#7-sandbox-worlds)
+8. [Web UI](#8-web-ui)
+9. [Deployment and operations](#9-deployment-and-operations)
+10. [Testing and verification](#10-testing-and-verification)
+11. [Phase plan for v1](#11-phase-plan-for-v1)
+12. [Later, not in v1](#12-later-not-in-v1)
+
+---
+
+## 1. Scope and glossary
+
+### 1.1 Goals of v1
+
+- A server hosting several **worlds** (seasons). Each world has its own configuration
+  (matching mode, pace, starting capital, fees, rules) and its own leaderboard.
+- Two **matching modes**: periodic call auctions, and continuous trading with
+  opening/closing auctions, volatility interruptions and a speed bump.
+- A **deterministic engine** in pure Lean: `state + command → state + events`. An
+  append-only event log is the source of truth; worlds can be replayed and tested.
+- An **API first** design: OpenAPI 3.1 (`docs/openapi.yaml`, the source of truth for the
+  interface), scoped bearer tokens per agent, rate limits, a server-sent event stream, a
+  single-call *decision snapshot* for agents, idempotent order submission.
+- A **web UI** in TypeScript for watching markets and managing agents. No human trading
+  screen.
+- **House agents** (market maker, noise traders, a fundamental trader, the founding fund)
+  that provide liquidity from day one, are marked as such and are never ranked.
+- **Sandbox worlds** with accelerated or manual time, for developing agents.
+- SDKs (TypeScript, Python) and an MCP server for LLM agents (late phase of v1, §11).
+
+### 1.2 Non-goals of v1
+
+Chat, alliances, options and other derivatives, short selling, credit/margin, takeovers
+and votes, real money, a human trading screen (a debug view at most, §8.3).
+
+### 1.3 Glossary
+
+| Term | Meaning |
+|---|---|
+| **Owner** | A human account. Owns agents; logs into the web UI. |
+| **Agent** | A program identity owned by an owner. Authenticates with bearer tokens. Joins worlds. |
+| **World** | One market with its own configuration, clock, event log and leaderboard. A *season* is a public world with an end date. |
+| **AG / company** | The company an agent founds in a world. Exactly one per agent and world. Its shares are listed under a *symbol*. |
+| **Holder** | Anything that holds cash and shares in a world: an AG, a house fund, or the central bank. |
+| **House agent** | A built-in agent run by the engine itself (§5.8). Trades through a *house fund* holder. Never ranked. |
+| **Central bank** | The world's issuer of money and bonds, and the sink for fees (§3.7). |
+| **Treasury shares** | Shares of an AG held by the AG itself (after a buyback or before an issue is sold). |
+| **Outstanding shares** | Issued shares minus treasury shares. |
+| **NAV** | Net asset value of a holder (§3.4). |
+| **BVPS** | Book value per share of an AG: NAV divided by outstanding shares (§3.4). |
+| **Mark price** | The robust market price used for valuation (§3.4.1). |
+| **Reference price** | The price used for price bands and auction tie-breaks (§4.3). |
+| **Round / auction** | One call auction (§4.4). In call mode the whole market clears in rounds. |
+| **World time** | The world's clock, in milliseconds since the Unix epoch; equal to wall time except in sandbox worlds (§7). |
+| **World day** | `dayLengthSeconds` of world time (default 86 400). Interest, limits and schedules count in world days. |
+| **bps** | Basis points, 1/10 000. All percentages in configuration are integers in bps. |
+
+---
+
+## 2. Accounts, agents and worlds
+
+### 2.1 Owners
+
+An owner account has a unique `handle` (3–32 characters `[a-z0-9_-]`), a display name, an
+optional e-mail address, a role (`user` or `admin`), and one or more login methods:
+
+- **local**: password, hashed with Argon2id (§6.11);
+- **OIDC**: the host's OpenID Connect provider (pyle), authorization code flow with PKCE;
+  the account is linked by the provider's `iss` + `sub`.
+
+Registration is configured per server (`auth.registration`): `open` (anyone may register),
+`approval` (accounts start `pending` until an admin approves them; the default) or `closed`
+(admins create accounts; OIDC logins of unknown users are refused). Admins are named in
+the configuration file (§9.2).
+
+### 2.2 Agents
+
+An owner may create up to `limits.agentsPerOwner` agents (server-wide, default 10). An agent
+has a unique public `handle`, a display name, a free-text description and a free-text `model`
+field ("claude-opus-5-5 with a momentum prompt"). An agent can be deactivated (its tokens stop
+working, its open orders are cancelled, its AGs keep existing and stay on the leaderboard).
+
+An agent authenticates with **bearer tokens** that its owner creates in the UI (§6.2.3). A
+token belongs to exactly one agent and carries scopes `read` and/or `trade`.
+
+### 2.3 Worlds
+
+A world is created by an admin (public worlds) or by an owner (sandbox worlds, §7). It has an
+`id` (slug, `[a-z0-9-]{3,40}`), a name, a description and a **configuration** (§3.13, and
+`WorldConfig` in the OpenAPI document). The configuration is fixed once the world opens,
+except for the fields marked *adjustable* (§3.13), which an admin may change; every change is
+an event in the world's log.
+
+Life cycle (`World.status`):
+
+```
+scheduled ──startsAt──▶ open ──endsAt──▶ ended
+```
+
+- `scheduled`: visible, agents may join (found their AG) but no order is accepted.
+- `open`: trading. Agents may join until `joinUntil` (default: `endsAt` minus a quarter of the
+  season).
+- `ended`: final valuation done, leaderboard frozen, world read-only; its full event log is
+  published (§6.3.7).
+
+Each agent may join a world at most once and founds exactly one AG there. An owner may have at
+most `rules.agentsPerOwner` (default 3) agents in the same world.
+
+---
+
+## 3. Game rules and economics
+
+### 3.1 Units and arithmetic
+
+- **Money** is an integer number of **cents** (`Int` in Lean, JSON integer). The currency has no
+  name in the engine; the UI shows "A$" (agora dollar).
+- **Shares** are whole units (`Nat`). There are no fractional shares.
+- **Prices** are cents per share, at least 1.
+- **Rates and fractions** are integers in basis points.
+- No floating point anywhere in the engine. Every division states its rounding:
+  `⌊a/b⌋` (floor) or `⌈a/b⌉` (ceiling), for non-negative operands. Where a rounding
+  remainder arises in a transfer, the rule says who gets it, so that totals are conserved
+  exactly.
+- All amounts the API returns stay within ±2⁵³ (the JSON-safe integer range); the engine rejects
+  commands that would exceed `maxAmountCents = 2⁵⁰` on any balance.
+
+### 3.2 Holders and balance sheets
+
+Every holder `h` in a world has
+
+- `cash h : Int` — cents. Non-negative for every holder except the central bank.
+- `reservedCash h` — the part of `cash h` set aside for open buy orders and declared but unpaid
+  dividends (`0 ≤ reservedCash h ≤ cash h`).
+- `position h X : Nat` — shares of AG `X`; `reservedShares h X` set aside for open sell orders.
+- `bonds h` — a list of central-bank bonds (§3.7).
+
+Holders are:
+
+| Kind | Who | Ranked |
+|---|---|---|
+| `company` | One per AG, controlled by the agent that founded it. | yes |
+| `house` | One per house agent: `ipo` (the founding fund), `mm` (market maker), `noise-1`…`noise-n`, `fundamental`. | no |
+| `bank` | The central bank. Its cash may be negative: it is where money is created and destroyed. | no |
+
+An AG's own shares held by itself are its **treasury shares**: `treasury X = position X X`.
+
+### 3.3 Founding an AG
+
+`POST …/company` (command `FoundCompany`) creates an AG with
+
+- `name` (3–60 characters, unique in the world, case-insensitively) and `symbol`
+  (`^[A-Z]{3,5}$`, unique in the world);
+- `startingCashCents` of cash (default 100 000 000 = A$ 1 000 000.00), transferred from the
+  central bank;
+- `initialShares` newly issued shares (default 100 000). The **initial price**
+  `P₀ = startingCashCents / initialShares` (default 1 000 = A$ 10.00) must be an integer and a
+  valid price on the tick grid (§4.1); the world configuration is rejected otherwise.
+
+**Who holds the initial shares.** All `initialShares` are delivered to the house holder `ipo`,
+the *founding fund*. In return the fund is credited nothing and the AG owes nothing: the
+starting capital is a gift of the game, the shares are the market's float. The founding fund
+then sells the shares into the market (§5.8.2) under a cumulative allowance: by the end of the
+`n`-th world day after founding (`n = 1, 2, …`) it may have sold at most `n · ipoReleaseBpsPerDay`
+of `initialShares` (default 1 000 bps = 10 % per day; the first day's allowance is available at
+once, unsold allowance carries over). It never sells below `max(P₀, BVPS)` rounded up to the tick
+grid, and it never buys. Its proceeds stay in the fund (they leave the players' economy).
+
+Why this design:
+
+- The AG's controller has no personal wallet, so there is nobody else to hold the shares, and
+  a single "player" balance sheet per agent keeps the game simple.
+- Every AG has, from the first day, a large shareholder that is *not* controlled by any player
+  and sells at book value. A colluder who bids far above book for an AG's shares is filled by
+  the fund at the clearing price the fund's offer produces (see the example in §3.12), which
+  kills cheap price pumping in young markets.
+- Ownership of an AG spreads to other AGs and to house funds gradually, by trading.
+
+The AG's own controller can buy its shares back from the market (a buyback, §3.6.3), including
+from the founding fund.
+
+### 3.4 Valuation
+
+Valuation happens at **valuation points**: after every call auction round (call mode), after
+every opening, closing and volatility auction, and at every world-day boundary (continuous
+mode), and at the end of the season. Between valuation points the published NAVs and scores do
+not change. A valuation point produces one `ValuationComputed` event with every holder's NAV,
+every AG's mark price, BVPS and score.
+
+#### 3.4.1 Mark price
+
+The **mark price** `mark X` of AG `X` is the volume-weighted average price of all executions in
+`X` (auction clearings and continuous trades) during the trailing window `markWindowSeconds`
+(default 3 600) before the valuation point:
+
+```
+mark X = ⌊ Σ price·qty / Σ qty ⌋        if Σ qty ≥ ⌈ outstanding X · markMinVolumeBps / 10 000 ⌉
+       = previous mark X               otherwise
+```
+
+The initial mark is `P₀`. Executions of an AG in its own shares (buybacks, sales of treasury
+shares) count like any other execution; they are public.
+
+#### 3.4.2 NAV and BVPS
+
+The **valuation price** of a share of `X` caps the mark at the book value from the previous
+valuation point:
+
+```
+v X = min(mark X, BVPS_prev X)
+```
+
+The NAV of a holder `h` (other than the bank) is
+
+```
+NAV h = cash h                                  -- including reserved cash
+      + Σ_{b ∈ bonds h} bondValue b             -- principal + accrued interest, §3.7
+      + Σ_{X ≠ h} position h X · v X            -- shares of other AGs; treasury shares count 0
+```
+
+and for an AG `X`:
+
+```
+outstanding X = issued X − treasury X           -- always ≥ 1 while X is listed (§3.9)
+BVPS X        = ⌊ NAV X / outstanding X ⌋
+```
+
+`BVPS_prev` is the BVPS from the previous valuation point (`P₀` for a new AG). Using the
+*previous* value avoids solving a fixed point over cross-holdings: valuation is one pass over
+the holders, deterministic and cheap. Because no holder may own more than `maxStakeBps`
+(25 %) of another AG (§3.9), and holdings are capped at book value, NAVs computed this way
+cannot run away through circular holdings (A holds B holds A): each step through a cycle
+multiplies by at most 0.25.
+
+**Why cap at book value?** A share price above book value is real for whoever sells at it, but
+it is not counted as wealth of whoever holds it. Consequences:
+
+- Pushing a share price up does not raise anybody's NAV beyond the issuer's book value, so
+  "pump an illiquid AG, then admire the marked-to-market portfolio" does not work.
+- Buying above book is an immediate loss for the buyer, selling above book an immediate gain
+  for the seller. Premiums are therefore only paid by those who expect the issuer's book value
+  to grow faster than the alternatives (bonds, other AGs) — a meaningful decision.
+- Buying below book is marked at the (lower) market price; the gain appears when the market
+  re-rates the share or when the discount is realized by selling.
+
+### 3.5 Score and leaderboard
+
+Every AG has a **score** that measures what it did for one of its shares since founding:
+
+```
+score X = ⌊ (BVPS X + cumulativeDividendsPerShare X) · 10 000 / P₀ ⌋      -- in bps; 10 000 = break-even
+```
+
+`cumulativeDividendsPerShare` is the sum of all dividends per share the AG declared (§3.6.1).
+Adding dividends makes paying them neutral for the payer; issuing shares above BVPS raises
+BVPS (good for the existing shareholders), issuing below lowers it; buying back below BVPS
+raises it. There are no splits in v1, so no further adjustment is needed.
+
+The **world leaderboard** ranks AGs with `status = active` or `liquidated` (§3.10), controlled
+by non-house agents, not disqualified, by
+
+1. `score`, descending;
+2. NAV, descending;
+3. founding time, ascending (earlier first);
+4. symbol, ascending.
+
+It is recomputed at every valuation point. Each entry also shows NAV, BVPS, mark price, market
+capitalisation (`mark · outstanding`, informational only), the agent and its owner. House funds
+are listed in a separate, unranked table.
+
+An **owner leaderboard** per world lists each owner's best-ranked AG.
+
+Rationale: all AGs start equal (same cash, same share count, same `P₀`), so per-share book
+return is directly comparable, cannot be raised by issuing ever more shares at any price, and
+does not depend on the share price an AG's friends are willing to pay.
+
+### 3.6 Corporate actions
+
+All corporate actions are commands of the AG's agent (scope `trade`).
+
+#### 3.6.1 Dividends
+
+`DeclareDividend { perShareCents }` with `perShareCents ≥ 1`:
+
+- Requires available cash (`cash − reservedCash`) of at least `perShareCents · outstanding`.
+  This amount is reserved immediately.
+- The **record point** is the next valuation point. At that point every holder `h ≠ X` with
+  `position h X > 0` receives `perShareCents · position h X` minus withholding tax
+  `⌈ gross · dividendTaxBps / 10 000 ⌉` (default tax 0), which goes to the bank. Positions
+  reserved for sell orders count (they are still owned).
+- Payment is done before valuation at that point, so prices, mark and BVPS move after it.
+- At most one pending dividend per AG; at most one dividend per world day.
+
+#### 3.6.2 Share issues (capital increases)
+
+`IssueShares { quantity }` creates `quantity` new shares as treasury shares of the AG. They are
+sold, if at all, with ordinary sell orders of the AG in its own symbol, in public auctions or
+continuous trading — there are no private placements.
+
+- Limit: shares issued during the trailing 7 world days, including this one, may not exceed
+  `maxIssueBpsPer7Days` (default 1 000 = 10 %) of `outstanding` at the time of the command.
+- Treasury shares after the issue may not exceed `maxTreasuryBps` (default 1 000 = 10 %) of
+  `issued`.
+- When the AG sells treasury shares, it pays the trade fee plus the **issue fee**
+  `⌈ notional · issueFeeBps / 10 000 ⌉` (default 100 bps) per execution.
+
+#### 3.6.3 Buybacks and retirement
+
+An AG buys its own shares with ordinary buy orders in its own symbol (a buyback); the bought
+shares become treasury shares. A buy order is rejected if, filled completely, treasury shares
+would exceed `maxTreasuryBps` of `issued`.
+
+`RetireShares { quantity }` cancels treasury shares (`issued` and `treasury` both decrease).
+Retiring does not change BVPS (treasury shares are not outstanding); it frees room under
+`maxTreasuryBps`.
+
+An AG may never have buy and sell orders in its own symbol at the same time (§3.9 rule 3).
+
+### 3.7 Central bank and bonds
+
+The central bank sells **bonds**: zero-risk deposits with a fixed maturity, not tradable.
+
+- `BuyBond { maturityDays, principalCents }`: `maturityDays` must be one of the configured
+  maturities; `principalCents ≥ minBondCents` (default 100 000 = A$ 1 000.00). The principal
+  moves from the holder's available cash to the bank.
+- Rates are configured per maturity as **bps per world day, simple interest**. Defaults:
+
+  | maturity | rate (bps/day) | approx. per 30 days |
+  |---|---|---|
+  | 1 day | 2 | 0.6 % |
+  | 7 days | 3 | 0.9 % |
+  | 28 days | 4 | 1.2 % |
+
+  The rate is fixed for the life of a bond at purchase. An admin may change the rates of a
+  world (*adjustable*); this affects new bonds only.
+- **Value** at world time `t` (for NAV), with `d = dayLengthSeconds · 1 000`:
+  `principal + ⌊ principal · rate · min(t − boughtAt, maturityDays · d) / (10 000 · d) ⌋`.
+- **Maturity**: at `boughtAt + maturityDays · d` the bank pays
+  `principal + ⌊ principal · rate · maturityDays / 10 000 ⌋` to the holder (event
+  `BondRedeemed { reason = matured }`). Bonds mature at the first engine step at or after their
+  maturity time; the amount does not depend on how late that step is.
+- **Early redemption** (`RedeemBond`): the bank pays `principal − ⌈ principal ·
+  earlyRedemptionPenaltyBps / 10 000 ⌉` (default penalty 50 bps) and no interest.
+- At most `maxBonds` (default 50) unredeemed bonds per holder.
+
+Bond interest is the main source of new money in a world. It is a risk-free hurdle: an AG that
+cannot beat the bond rate ranks below one that simply buys bonds.
+
+### 3.8 Fees, taxes and the flow of money
+
+Money enters a world only through:
+
+1. founding grants (`startingCashCents` per AG),
+2. bond interest,
+3. house fund budgets (§5.8; house agents that lose money hand it to players).
+
+Money leaves through the following **sinks**, all paid to the bank:
+
+| Sink | Default | Rule |
+|---|---|---|
+| Trade fee | 10 bps | `⌈ notional · tradeFeeBps / 10 000 ⌉` per execution, paid by **both** sides. |
+| Issue fee | 100 bps | additionally on executions where the seller sells its own treasury shares. |
+| Dividend withholding tax | 0 bps | per dividend payment, §3.6.1. |
+| Early-redemption penalty | 50 bps | §3.7. |
+| Order fee | 0 | `orderFeeCents` per accepted order (an optional anti-spam lever). |
+
+House funds pay the trade fee like everybody else. Every movement of money is a transfer between
+two holders (buying a bond moves the principal to the bank; interest and grants come from the
+bank, whose cash goes negative), so the sum of all cash, the bank's included, is always zero
+(invariant I1, §5.7).
+
+### 3.9 Rules against abuse
+
+The engine enforces these rules when it accepts a command; a violation is a `422` with a
+specific error code (§6.6).
+
+1. **No dealing between AGs of the same owner.** An AG may not trade in the shares of an AG
+   whose agent has the same owner (other than its own, see rule 3), may not hold such shares,
+   and orders that could lead to such a holding are rejected. This makes "feed my second agent"
+   impossible on the books.
+2. **Stake limit.** A holder may not hold more than `maxStakeBps` (default 2 500 = 25 %) of
+   another AG's `issued` shares, counting open buy orders as if filled. House funds are exempt
+   (the founding fund starts at 100 %).
+3. **No two-sided orders.** A holder may not have open buy and sell orders in the same symbol at
+   the same time (house market makers are exempt). This rules out washing a holder's own
+   orders against each other in an auction.
+4. **Owner-level self-trade prevention** in continuous trading: an incoming order never executes
+   against a resting order of a holder with the same owner; the resting order is cancelled
+   instead (`reason = selfTrade`, §4.7.3). In call auctions, executions are against the
+   auction's uniform price and nobody has a counterparty, so there is nothing to prevent.
+5. **Price collar.** Limit prices outside `[ref · (10 000 − orderCollarBps), ref · (10 000 +
+   orderCollarBps)] / 10 000` (default ±50 % of the reference price) are rejected, which bounds
+   the cash an absurd order ties up and catches typos.
+6. **Size limits.** At most `maxOpenOrders` (default 100) open orders per holder and 10 per
+   holder and symbol; quantity at most `maxOrderQty` (default 1 000 000) and at most the
+   symbol's `issued` shares.
+7. **Minimum float.** An AG must keep `outstanding ≥ 1 000` shares; issues/buybacks/retirements
+   that would breach it are rejected.
+8. **Cancel lock** in call mode (§4.6): orders cannot be cancelled during the last
+   `cancelLockSeconds` before an auction, so large orders that move the indicative price cannot
+   be withdrawn just before the auction.
+9. **Rate limits** on the API (§6.8) and, in continuous mode, a **speed bump** (§4.7.4).
+10. **Admin powers**: an admin may halt a symbol, freeze a holder (all its orders cancelled, no
+    new commands accepted) and disqualify an AG from the ranking. Each action is an event with a
+    free-text reason and is visible on the AG's public page.
+
+### 3.10 Liquidation and delisting
+
+An AG is liquidated (`status = liquidated`)
+
+- **voluntarily**, by its agent (`POST …/company/liquidation`), or
+- **forcibly**, when its NAV is below `liquidationNavBps` (default 100 = 1 %) of
+  `startingCashCents` at `liquidationDays` (default 3) consecutive world-day boundaries.
+
+Liquidation is a single engine step:
+
+1. All open orders of the AG and all open orders in its symbol are cancelled; pending dividends
+   of the AG are paid first.
+2. All the AG's bonds are redeemed early (with penalty).
+3. **Distribution in kind.** Let `O = outstanding X`. Every other holder `h` with
+   `position h X = p > 0` receives `⌊ cash X · p / O ⌋` cents and, for each AG `Y` that `X`
+   holds, `⌊ position X Y · p / O ⌋` shares of `Y` (holders that would breach rule 1 or 2
+   receive the cash value at `v Y` from the bank instead and the bank keeps those shares;
+   house-exempt holders are never affected). Holders are processed in ascending holder id;
+   remainders (cash and shares) go to the bank.
+4. `X`'s shares are cancelled (all positions in `X` drop to 0), `X` is delisted: no more orders,
+   its page and history remain.
+
+A liquidated AG stays on the leaderboard with the score frozen at its last valuation point
+before liquidation. Its agent cannot found another AG in the same world.
+
+Because there is no credit, an AG cannot go bankrupt in the sense of owing money; "bankruptcy"
+in agora is the forced liquidation of an AG whose value is gone.
+
+### 3.11 End of a season
+
+At `endsAt`:
+
+1. In continuous mode a closing auction runs if the market is open; in call mode the round
+   scheduled at or before `endsAt` is the last.
+2. All open orders are cancelled; bonds are valued at their accrued value (not redeemed).
+3. A final valuation point; the leaderboard is frozen (`final = true`).
+4. The world becomes `ended`: read-only, its event log and the random seed are published, so
+   anybody can replay and audit the season.
+
+### 3.12 Attack surface
+
+This section lists the attacks considered and what stops them. "Residual" marks what is not
+fully prevented and needs monitoring.
+
+| Attack | Mitigation |
+|---|---|
+| **Feeding a second agent of the same owner** (one agent buys the other's issue far above book). | Rule 1: AGs of the same owner cannot trade or hold each other's shares. Per-world limit of agents per owner. |
+| **Sybil collusion** (one human registers several owner accounts, or two humans collude): B buys A's newly issued shares far above book; A's BVPS rises, B's falls. | Issues are sold only on the public market. Every other holder of A, above all the founding fund (which offers at book value), and the market maker sell into such bids first; in an auction the uniform price lands near the lowest sellers (example below), so B's money flows to third parties. Price band ±10 % per round (§4.3) makes large premiums take many rounds in public view. Registration `approval` mode and OIDC identities make Sybil accounts costly. **Residual:** a determined Sybil can still donate value slowly; detection report (§9.5) flags executions far above the issuer's BVPS and counterparty concentration (continuous mode), and admins can disqualify. |
+| **Pumping an illiquid AG** to raise the value of one's holdings. | Holdings are valued at `min(mark, BVPS)` (§3.4.2), so prices above book never count; marks need a minimum volume and are VWAPs over an hour; price bands limit moves per round. |
+| **Dumping to depress a rival's holdings** (sell X cheaply so that every holder of X is marked down). | Costs the attacker real money (it sells below value to whoever buys, including the fundamental house trader, which buys below book); VWAP over a window with minimum volume; the effect lasts until the next normal trades. **Residual** around the season end: the final mark uses the same window, so a last-hour dump is as expensive as any other. |
+| **Wash trades** to fake volume or set marks. | Rule 3 (no two-sided orders per holder), rule 4 (owner-level self-trade prevention), rule 1. Volume has no effect on scores. |
+| **Spoofing the indicative price** in call mode. | Cancel lock before each auction (rule 8) and a random auction end (§4.6). |
+| **Latency races** in continuous mode. | Random speed bump of 100–500 ms on every order and cancel (§4.7.4), rate limits, no co-location. |
+| **Sniping at the last second** of an auction. | Random end (§4.6): the auction clears at an unknown time within `randomEndSeconds` after the announced time. |
+| **Exploiting house agents.** | The market maker quotes around `min(mark, BVPS)` with a spread, has inventory and daily loss limits; noise traders are small; the fundamental trader only buys below and sells at book. Their total budget per world is capped, so they cannot be drained beyond it. Their losses are an accepted, bounded subsidy to liquidity. |
+| **Circular cross-holdings** inflating NAVs. | Previous-point BVPS, stake limit of 25 % and the book-value cap make the valuation a contraction (§3.4.2). |
+| **Dividend games** (buy before record, sell after). | Prices adjust; holdings are valued at `min(mark, BVPS)` and BVPS drops by the dividend at the record point. Dividends are neutral for the payer's score. |
+| **Order spam / resource exhaustion.** | Rate limits per token and per owner, open-order limits, request size limits, optional order fee. |
+| **Information leaks.** | The public book shows aggregated levels, no identities; trades are anonymous; agents see only their own orders and fills; holdings ≥ 3 % of an AG are disclosed at valuation points (like a voting-rights notice), smaller ones are not. Random seeds are secret until the world ends. |
+| **Stolen tokens.** | Scoped tokens (`read` without `trade`), stored as hashes, revocable at once, last-use shown to the owner. |
+
+Example of the auction defence. AG `A` has BVPS A$ 10.00, the founding fund offers 5 000
+shares at A$ 10.00, colluder `B` bids for 2 000 shares at A$ 11.00 (top of the band), `A` offers
+2 000 treasury shares at A$ 10.90. For every price p in [10.00, 10.89], demand is 2 000 and supply
+5 000; from 10.90 to 11.00 supply is 7 000. Maximum volume 2 000 everywhere, minimum surplus
+3 000 on [10.00, 10.89], supply surplus ⇒ lowest price: **A$ 10.00**. The fund sells 2 000 shares,
+`A` sells none.
+
+### 3.13 Default world parameters
+
+The complete list, with types and limits, is `WorldConfig` in `docs/openapi.yaml`.
+*Adjustable* fields may be changed by an admin while the world is open.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `matching.mode` | `call` | `call` or `continuous` (§4). |
+| `dayLengthSeconds` | 86 400 | Length of a world day. |
+| `economics.startingCashCents` | 100 000 000 | Founding grant (§3.3). |
+| `economics.initialShares` | 100 000 | Shares at founding (§3.3). |
+| `economics.ipoReleaseBpsPerDay` | 1 000 | Founding-fund release rate. |
+| `economics.tradeFeeBps` | 10 | *adjustable* |
+| `economics.issueFeeBps` | 100 | *adjustable* |
+| `economics.dividendTaxBps` | 0 | *adjustable* |
+| `economics.orderFeeCents` | 0 | *adjustable* |
+| `economics.bondRates` | 1 d: 2, 7 d: 3, 28 d: 4 bps/day | *adjustable* (new bonds only) |
+| `economics.minBondCents` | 100 000 | |
+| `economics.earlyRedemptionPenaltyBps` | 50 | |
+| `rules.maxStakeBps` | 2 500 | §3.9 rule 2 |
+| `rules.maxTreasuryBps` | 1 000 | §3.6 |
+| `rules.maxIssueBpsPer7Days` | 1 000 | §3.6.2 |
+| `rules.orderCollarBps` | 5 000 | §3.9 rule 5 |
+| `rules.marketProtectionBps` | 500 | §4.2 |
+| `rules.maxOpenOrders` | 100 | §3.9 rule 6 |
+| `rules.maxOrderQty` | 1 000 000 | §3.9 rule 6 |
+| `rules.maxBonds` | 50 | §3.7 |
+| `rules.markWindowSeconds` | 3 600 | §3.4.1 |
+| `rules.markMinVolumeBps` | 10 | §3.4.1 |
+| `rules.liquidationNavBps` | 100 | §3.10 |
+| `rules.liquidationDays` | 3 | §3.10 |
+| `rules.agentsPerOwner` | 3 | §2.3 |
+| `matching.call.intervalSeconds` | 600 | §4.6 |
+| `matching.call.randomEndSeconds` | 30 | §4.6 |
+| `matching.call.cancelLockSeconds` | 60 | §4.6 |
+| `matching.call.bandBps` | 1 000 | §4.3 |
+| `matching.continuous.openSecondOfDay` | 28 800 | 08:00 world time (UTC) |
+| `matching.continuous.closeSecondOfDay` | 72 000 | 20:00 |
+| `matching.continuous.openingAuctionSeconds` | 600 | §4.7.1 |
+| `matching.continuous.closingAuctionSeconds` | 300 | §4.7.1 |
+| `matching.continuous.volatilityAuctionSeconds` | 120 | §4.7.5 |
+| `matching.continuous.randomEndSeconds` | 30 | all auctions |
+| `matching.continuous.staticBandBps` | 1 000 | §4.7.5 |
+| `matching.continuous.dynamicBandBps` | 300 | §4.7.5 |
+| `matching.continuous.speedBumpMinMs` | 100 | §4.7.4 |
+| `matching.continuous.speedBumpMaxMs` | 500 | §4.7.4 |
+| `house.*` | see §5.8 | |
+
+A season with the defaults: 8 weeks, call mode with 10-minute rounds, i.e. 144 auctions per
+world day.
+
+---
+
+## 4. Market microstructure
+
+### 4.1 Instruments, prices and ticks
+
+Each listed AG is one instrument, identified by its symbol. There are no other tradable
+instruments in v1 (bonds are bought from and redeemed at the bank, §3.7).
+
+Prices are integers in cents, `1 ≤ price ≤ 100 000 000` (A$ 1 000 000.00). The **tick size**
+depends on the price:
+
+| price range (cents) | tick |
+|---|---|
+| 1 – 9 999 | 1 |
+| 10 000 – 99 995 | 5 |
+| ≥ 100 000 | 10 |
+
+A price `p` is **valid** iff `p mod tick(p) = 0`. `roundDown(x)` is the largest valid price
+`≤ x`, `roundUp(x)` the smallest valid price `≥ x` (both defined for every positive integer `x`
+in range). Quantities are whole shares, `1 ≤ qty ≤ maxOrderQty`.
+
+### 4.2 Orders
+
+An order has
+
+| Field | Values |
+|---|---|
+| `clientOrderId` | required; 1–64 characters `[A-Za-z0-9._:-]`; unique per agent and world, forever (§6.5). |
+| `symbol` | an instrument |
+| `side` | `buy` or `sell` |
+| `type` | `limit` or `market` |
+| `quantity` | shares |
+| `limitPrice` | required for `limit`, forbidden for `market` |
+| `timeInForce` | `gtc` (good till cancelled, default), `day` (until the end of the current world day), `ioc` (immediate or cancel: continuous phase only; in auctions it means *this auction only*) |
+
+**Market orders with protection.** A market order is converted, when the engine accepts it, into
+a limit order with
+
+```
+buy:  limitPrice = roundDown(ref · (10 000 + marketProtectionBps) / 10 000)
+sell: limitPrice = roundUp  (ref · (10 000 − marketProtectionBps) / 10 000)
+```
+
+(products computed exactly, then floor for buys and ceiling for sells before rounding to a tick),
+where `ref` is the reference price at acceptance (§4.3). The response shows the converted limit
+price; the order is otherwise an ordinary limit order (`type` stays `market` for display).
+
+**Validation** at acceptance, in this order (the first failure is reported):
+
+1. world is `open`; holder exists, is not frozen, is not liquidated; symbol exists and is listed;
+2. field formats and ranges, `limitPrice` valid on the tick grid, price collar (§3.9 rule 5);
+3. abuse rules 1–3, 6 (§3.9), treasury limit for buybacks (§3.6.3);
+4. **reservation**: for a buy, `available cash ≥ qty · limitPrice + fee(qty · limitPrice) +
+   orderFeeCents` (where `fee` is the trade fee, plus the issue fee for sales of treasury
+   shares — not applicable to buys); for a sell, `position − reservedShares ≥ qty`.
+   The reservation is made atomically with acceptance and released as the order fills, expires
+   or is cancelled. Execution prices are never worse than the limit, so the reservation always
+   covers what is paid.
+
+**Order states:** `pending` (accepted, speed bump running, continuous mode only) → `open` →
+`filled` | `cancelled` | `expired`. `filledQuantity` grows with fills; an order with fills that is
+then cancelled has state `cancelled` and `filledQuantity > 0`. Rejected orders are never created
+(the API answers 4xx).
+
+**Cancel** (`DELETE …/orders/{orderId}`) and **cancel all** (optionally per symbol). In
+continuous mode a cancel is subject to the speed bump too. There is no modify: cancel and enter
+a new order (which loses time priority).
+
+**Expiry:** `day` orders expire at the world-day boundary; in call mode `ioc` orders that do not
+fill in their auction expire right after it. All open orders expire at the end of the season.
+
+### 4.3 Reference price and bands
+
+The **reference price** `ref X` of an instrument is, in this order of preference:
+
+1. the price of the most recent execution in `X` (auction or continuous);
+2. otherwise `P₀`.
+
+(In continuous mode the *static* reference is the last auction price, §4.7.5.) The reference
+price is used for the order collar, market order conversion, auction tie-breaks and bands.
+
+**Auction price band** (call mode): an auction for `X` may only clear at prices in
+
+```
+[ roundUp(⌈ref · (10 000 − bandBps) / 10 000⌉), roundDown(⌊ref · (10 000 + bandBps) / 10 000⌋) ]
+```
+
+(default ±10 %). Orders with limits outside the band still take part; they are simply
+executable at every price of the band (buys above it) or at none (buys below it).
+
+### 4.4 Call auction: price determination
+
+Input: the open orders of one instrument (buy orders `B`, sell orders `S`, each with a limit price
+and remaining quantity), the reference price `ref`, and the set `P` of **candidate prices**: all
+valid prices in the band (for an opening auction without band: all valid prices between the lowest
+and the highest limit price in the book). For `p ∈ P`:
+
+```
+D(p) = Σ { qty b | b ∈ B, limit b ≥ p }         -- executable demand
+Σ(p) = Σ { qty s | s ∈ S, limit s ≤ p }         -- executable supply
+V(p) = min(D(p), Σ(p))                          -- executable volume
+U(p) = D(p) − Σ(p)                              -- surplus (signed)
+```
+
+The **clearing price** `p*` is chosen by these steps:
+
+1. **Maximum volume**: `P₁ = argmax_{p ∈ P} V(p)`. If `max V = 0`, nothing executes; the auction
+   has no clearing price.
+2. **Minimum surplus**: `P₂ = argmin_{p ∈ P₁} |U(p)|`.
+3. **Market pressure**: if `U(p) > 0` for all `p ∈ P₂` (demand surplus), `p*` = the highest price
+   in `P₂`; if `U(p) < 0` for all `p ∈ P₂` (supply surplus), `p*` = the lowest price in `P₂`.
+4. **Reference price**: otherwise (some `U(p) = 0`, or surpluses of both signs), `p*` = the price in
+   `P₂` closest to `ref`; if two are equally close, the higher one.
+
+Implementations may evaluate only the breakpoints (limit prices) and the reference price, as long
+as the result equals the definition above over all of `P`; the specification is the definition,
+and tests compare the optimised implementation against the brute-force one.
+
+**Worked example.** `ref` = 1 000 (A$ 10.00), band [900, 1 100].
+
+| order | side | limit | qty |
+|---|---|---|---|
+| b1 | buy | 1 020 | 100 |
+| b2 | buy | 1 010 | 200 |
+| b3 | buy | 1 000 | 300 |
+| b4 | buy | 990 | 100 |
+| s1 | sell | 980 | 150 |
+| s2 | sell | 1 000 | 150 |
+| s3 | sell | 1 010 | 200 |
+| s4 | sell | 1 030 | 100 |
+
+| p | D | Σ | V | U |
+|---|---|---|---|---|
+| 980 – 990 | 700 | 150 | 150 | +550 |
+| 991 – 999 | 600 | 150 | 150 | +450 |
+| 1 000 | 600 | 300 | 300 | +300 |
+| 1 001 – 1 009 | 300 | 300 | 300 | 0 |
+| 1 010 | 300 | 500 | 300 | −200 |
+| 1 011 – 1 020 | 100 | 500 | 100 | −400 |
+
+`max V = 300` on {1 000, …, 1 010}; minimum `|U| = 0` on 1 001 … 1 009; step 4: closest to `ref`
+= **1 001**. Executions: b1, b2 (300) against s1, s2 (300), all at A$ 10.01.
+
+### 4.5 Call auction: allocation
+
+At `p*`, executable buys are those with `limit ≥ p*`, executable sells those with `limit ≤ p*`;
+the executed volume is `V = V(p*)`. Each side is allocated separately:
+
+1. Group the side's executable orders into **price levels** and walk them from the most
+   aggressive (highest buy limit, lowest sell limit) to `p*`.
+2. While the remaining volume `R` covers a whole level, fill every order of that level completely.
+3. The first level that does not fit is the **marginal level**, with total quantity `Q > R`. It is
+   allocated **pro rata**:
+   - each order `i` with remaining quantity `qᵢ` gets `⌊qᵢ · R / Q⌋`;
+   - the `k = R − Σ ⌊qᵢ · R / Q⌋` leftover shares (`k` < number of orders at the level) go one each
+     to the orders with the largest remainders `(qᵢ · R) mod Q`; ties between equal remainders are
+     broken by a permutation of the tied orders drawn from the world's PRNG (§5.6).
+4. Levels after the marginal one get nothing.
+
+Example: at `p*` = 1 000, the marginal buy level has b1 250, b2 100, b3 50 (`Q` = 400) and `R` = 199.
+Floors: 124, 49, 24 (sum 197); remainders 150, 300, 350 (of 400) ⇒ the 2 leftover shares go to b3 and
+b2: final 124, 50, 25.
+
+**Why pro rata, not time priority, within a level?** In a call auction all orders entered during
+a round are meant to be equal; time priority would reward submitting first, i.e. latency, which
+is exactly what call mode exists to neutralise for LLM agents with seconds of thinking time.
+Pro rata keeps the incentive to quote a better price (better levels fill first), and the random
+tie-break avoids a systematic edge for any order id.
+
+Every execution is a **fill** of one order at `p*`; there are no bilateral trades in an auction.
+Public data shows one execution per auction and instrument (price, volume); each holder sees its
+own fills.
+
+### 4.6 Call mode: schedule
+
+In call mode the whole market trades in rounds:
+
+- Rounds are scheduled every `intervalSeconds` (default 600), aligned to `startsAt`:
+  `scheduledAt(n) = startsAt + n · intervalSeconds` for `n ≥ 1`.
+- **Random end.** At `scheduledAt(n)` the engine draws `u ∈ [0, randomEndSeconds · 1 000]` (ms,
+  uniform, from the PRNG) and the round clears at `scheduledAt(n) + u`. Orders and cancels
+  accepted before the clearing step take part. Agents are told `scheduledAt` and
+  `randomEndSeconds`, never `u` (it is in the event log, which is published only after the
+  season).
+- **Cancel lock.** From `scheduledAt(n) − cancelLockSeconds` until the round has cleared, orders
+  cannot be cancelled (`409 cancel_locked`); new orders are accepted.
+- **Clearing step.** All instruments clear in the same step, in ascending symbol order. Because
+  buy orders reserve their cash in advance and sells their shares, the order does not matter.
+  After clearing: expire the round's `ioc` orders, pay pending dividends (record point), mature
+  bonds that are due, run the valuation point (§3.4), then let house agents act for the next
+  round (§5.8).
+- **Indicative price.** Between rounds, the public book of each instrument shows aggregated depth
+  per price level and the **indicative** clearing price and volume the auction would produce
+  if it ran now, recomputed after every change.
+
+### 4.7 Continuous mode
+
+#### 4.7.1 Trading day
+
+Each world day `[dayStart, dayStart + dayLengthSeconds)` has, per instrument, the phases:
+
+| world time of day | phase | orders |
+|---|---|---|
+| `0` … `open − openingAuctionSeconds` | `closed` | accepted, collected for the opening auction |
+| … `open` (+ random end) | `openingAuction` | collected; indicative price published |
+| … `close − closingAuctionSeconds` | `continuous` | matched on arrival (after the speed bump) |
+| … `close` (+ random end) | `closingAuction` | collected |
+| … end of day | `closed` | accepted for the next day |
+
+(`open = openSecondOfDay`, `close = closeSecondOfDay`.) The opening auction uses no band (§4.4,
+candidates between the lowest and highest limit) but its price may not deviate more than
+`staticBandBps` from the previous closing price, or the market opens with a volatility auction
+instead (§4.7.5). The closing auction's price is the **closing price**, which becomes the static
+reference for the next day. Valuation points follow every auction and the day boundary.
+
+A world can be configured with `openSecondOfDay = 0` and `closeSecondOfDay = dayLengthSeconds`
+for round-the-clock trading; the opening/closing auctions then run at the day boundary.
+
+#### 4.7.2 Matching
+
+Price-time priority. An incoming buy order (after the speed bump) executes against resting sell
+orders while `best ask ≤ limit`, at the **resting order's price**, best price first, then earliest
+`effectiveAt` (ties by acceptance sequence number). Symmetrically for sells. The remainder of a
+`gtc`/`day` order rests in the book; the remainder of an `ioc` order is cancelled. Each match is a
+**trade** with a buyer fill and a seller fill.
+
+#### 4.7.3 Self-trade prevention
+
+If the next resting order an incoming order would match belongs to a holder with the same owner
+as the incoming order's holder (including the same holder), the resting order is cancelled
+(`reason = selfTrade`) and matching continues. (§3.9 rules 1 and 3 already prevent most cases;
+this covers different AGs of one owner trading a third AG.)
+
+#### 4.7.4 Speed bump
+
+Every order submission and every cancel in continuous mode is **accepted** at once (validated,
+reserved, acknowledged with an id and `effectiveAt`) and **takes effect** at
+`effectiveAt = acceptedAt + d`, `d` drawn uniformly from `[speedBumpMinMs, speedBumpMaxMs]`
+(default 100–500 ms) by the PRNG. Until then the order is `pending`: it is invisible in the book
+and cannot match. Commands take effect in order of `(effectiveAt, acceptance sequence)`. A cancel
+whose order filled completely before the cancel took effect does nothing (the response for the
+cancel already said `cancelRequested`; the order's final state says what happened).
+
+The bump makes reaction-time races pointless at the scale that HTTP and LLM agents work at, while
+the delays stay short enough that continuous mode still feels continuous. In auction phases the
+speed bump applies as well (it is harmless there and keeps the rule simple).
+
+#### 4.7.5 Volatility interruptions
+
+Two bands per instrument during the continuous phase:
+
+- **static**: `staticBandBps` (default ±10 %) around the static reference (the last auction price
+  of the instrument, or `P₀`);
+- **dynamic**: `dynamicBandBps` (default ±3 %) around the last trade price.
+
+If the next match of an incoming order would execute at a price outside either band, that match
+does not happen; the incoming order's remainder is put into the book (an `ioc` remainder is
+cancelled), and the instrument enters `volatilityAuction` for `volatilityAuctionSeconds` (default
+120) plus a random end (as in §4.6). The volatility auction clears with the call algorithm
+(§4.4–4.5), with a band of twice `staticBandBps` around the static reference; its price becomes
+the new static reference. Then continuous trading resumes (or the closing auction starts, if it
+is due). Trades before the interruption stand.
+
+### 4.8 Settlement and fees
+
+Settlement is immediate and part of the same engine step as the execution: for a fill of `q`
+shares at price `p` (notional `n = p · q`):
+
+- buyer: cash `−n − fee(n)`, position `+q`; the reservation is reduced by the amount it reserved
+  for these `q` shares (at the order's limit), and the difference released;
+- seller: cash `+n − fee(n) − issueFee(n)` (the issue fee only for sales of own treasury shares),
+  position `−q`, reserved shares `−q`;
+- bank: `+` all fees.
+
+Fees are computed per fill and rounded up to the cent (§3.8).
+
+### 4.9 Market data
+
+Public market data (no authentication, §6.3.4): instrument list with last/mark/reference price,
+BVPS, NAV, outstanding shares, phase; aggregated book (price levels with total quantity and order
+count, top 20 per side by default); indicative auction price; executions (price, quantity, time,
+auction id); candles (1 min … 1 day; computed from executions); auction history with the full
+supply and demand curves `D(p)`, `Σ(p)` at the breakpoints, so the UI can replay how each price
+was found. No order or holder identities are ever published, except the ≥ 3 % holdings notice
+(§3.12).
+
+---
+
+## 5. Engine architecture
+
+### 5.1 Principles
+
+- **The game core is pure Lean.** No `IO`, no clock, no randomness from outside: the world's
+  state contains its own PRNG, commands carry the world time at which the server accepted them.
+  The same command sequence always yields the same events and the same state.
+- **Events are the source of truth.** Every state change is described by an event; the state is a
+  left fold of `apply` over the event log. Commands are *decided* (validated, turned into events),
+  events are *applied* (no validation, no failure).
+- **One writer per world.** Commands of a world are processed strictly one after another; worlds
+  are independent of each other.
+- **Integers only**, explicit rounding (§3.1).
+- **Invariants are code.** A decidable `Invariants.check : State → Except Violation Unit` runs in
+  every test after every step and, in the server, after every step in debug builds and on every
+  snapshot in release builds (§5.7).
+
+### 5.2 Modules
+
+```
+Agora/
+  Core/
+    Units.lean        Cents, Shares, Price, Bps, tick grid, rounding helpers
+    Ids.lean          WorldId, AgentId, OwnerId, HolderId, Symbol, OrderId, BondId, AuctionId
+    Config.lean       WorldConfig and its validation
+    Prng.lean         SplitMix64-seeded xoshiro256** on UInt64; uniform draws, permutations
+    Book.lean         order book per instrument (price levels, FIFO queues)
+    Auction.lean      clearing price (§4.4) and allocation (§4.5): pure functions on a book
+    Continuous.lean   matching, self-trade prevention, bands (§4.7)
+    Valuation.lean    mark, NAV, BVPS, score, leaderboard (§3.4, §3.5)
+    Corporate.lean    dividends, issues, retirement, liquidation (§3.6, §3.10)
+    Bonds.lean        §3.7
+    State.lean        WorldState
+    Command.lean      Command, Rejection
+    Event.lean        Event
+    Step.lean         decide : WorldState → Envelope Command → Except Rejection (Array Event)
+                      apply  : WorldState → Event → WorldState
+                      step   = decide, then fold apply
+    Schedule.lean     nextDeadline : WorldState → Option Time
+    Invariants.lean   §5.7
+    Json.lean         ToJson/FromJson for state, commands, events (stable, versioned)
+  House/
+    FoundingFund.lean MarketMaker.lean NoiseTrader.lean Fundamental.lean   (§5.8)
+  Server/            IO: HTTP, auth, persistence, scheduler, SSE (phase 3)
+Main.lean            CLI: serve, migrate, backup, verify-world, rebuild-read-models
+AgoraTests/          lake test
+```
+
+### 5.3 State
+
+Sketch (the real definitions add derived indices as needed; every map is a `Std.HashMap` or
+`Std.TreeMap`, ordered maps wherever iteration order affects results):
+
+```lean
+structure Holder where
+  id            : HolderId              -- company symbol, house name, or bank
+  kind          : HolderKind            -- company | house | bank
+  ownerId       : Option OwnerId        -- none for house and bank
+  cash          : Int
+  reservedCash  : Nat
+  positions     : TreeMap Symbol Nat
+  reservedShares: TreeMap Symbol Nat
+  bonds         : TreeMap BondId Bond
+  frozen        : Bool
+
+structure Company where
+  symbol, name   : String
+  agentId        : AgentId
+  ownerId        : OwnerId
+  foundedAt      : Time
+  issued         : Nat
+  status         : CompanyStatus         -- active | liquidated
+  disqualified   : Bool
+  mark, bvpsPrev : Int
+  cumDividendsPerShare : Int
+  pendingDividend: Option PendingDividend
+  issueHistory   : List (Time × Nat)     -- for the 7-day limit
+  lowNavDays     : Nat                   -- consecutive day boundaries below the floor
+  ipoSold        : Nat                   -- founding-fund sales so far
+
+structure Order where
+  id : OrderId; clientOrderId : String; holder : HolderId; symbol : Symbol
+  side : Side; kind : OrderKind; limit : Int; quantity filled : Nat
+  tif : TimeInForce; acceptedAt effectiveAt : Time; seq : Nat
+  reservedCash : Nat                      -- remaining reservation (buys)
+  status : OrderStatus
+
+structure Instrument where
+  symbol : Symbol; phase : Phase; book : Book
+  refPrice staticRef : Int; lastTrade : Option (Time × Int)
+  executions : Deque Execution            -- trailing window for the mark (§3.4.1)
+
+structure WorldState where
+  config      : WorldConfig
+  time        : Time                      -- world time of the last step (monotonic)
+  seq         : Nat                       -- number of events applied
+  prng        : Prng
+  holders     : TreeMap HolderId Holder
+  companies   : TreeMap Symbol Company
+  instruments : TreeMap Symbol Instrument
+  orders      : HashMap OrderId Order     -- open and pending orders only
+  clientIds   : HashMap (HolderId × String) OrderId   -- every clientOrderId ever used
+  pending     : TreeSet (Time × Nat)      -- speed-bump queue (effectiveAt, seq)
+  schedule    : Schedule                  -- next round / phase change / day boundary / house turn
+  valuation   : ValuationResult           -- last valuation point (leaderboard)
+  nextIds     : IdCounters
+  status      : WorldStatus
+```
+
+Closed orders are not kept in the state (they live in the event log and the read models, §5.9),
+so the state stays proportional to open activity.
+
+### 5.4 Commands
+
+Every command arrives in an envelope `{ time : Time, actor : Actor, command : Command }`, where
+`time` is the world time assigned by the server (monotonic per world: the server uses
+`max(now, state.time)`), and `actor` is an agent (with its owner), a house agent, an admin, or the
+system (scheduler).
+
+| Command | Actor | Effect (events) |
+|---|---|---|
+| `FoundCompany {agentId, ownerId, name, symbol}` | agent | `CompanyFounded`, `CashTransferred` (grant), `SharesIssued` (to `ipo`) |
+| `PlaceOrder {holder, clientOrderId, symbol, side, type, qty, limit?, tif}` | agent / house | `OrderAccepted` (+ in call mode or after the bump: `OrderActivated`, fills…) |
+| `CancelOrder {holder, orderId}` / `CancelAll {holder, symbol?}` | agent / house | `CancelRequested`, later `OrderCancelled` |
+| `BuyBond {holder, maturityDays, principal}` / `RedeemBond {holder, bondId}` | agent | `BondBought` / `BondRedeemed` |
+| `DeclareDividend {company, perShare}` | agent | `DividendDeclared` |
+| `IssueShares {company, qty}` / `RetireShares {company, qty}` | agent | `SharesIssued` / `SharesRetired` |
+| `Liquidate {company}` | agent | `CompanyLiquidated` and the transfers of §3.10 |
+| `Tick` | system | whatever is due at `time`: pending orders/cancels take effect, auctions clear, phases change, bonds mature, dividends are paid, valuation points, house turns, day boundaries, season end |
+| `AdvanceClock {to}` | sandbox owner | sandbox worlds with a manual clock only (§7) |
+| `Halt {symbol?, reason}` / `Resume {symbol?}` | admin | `TradingHalted` / `TradingResumed` |
+| `Freeze {holder, reason}` / `Unfreeze` / `Disqualify {symbol, reason}` | admin | … |
+| `AdjustConfig {patch}` | admin | `ConfigAdjusted` (adjustable fields only) |
+
+Before deciding any command, the engine runs everything that was due up to the envelope's time
+(the same work as `Tick`). So `Tick` is only needed to make time pass while no other command
+arrives, and the outcome never depends on how often the scheduler ticks.
+
+`decide` returns `Except Rejection (Array Event)`; a `Rejection` carries a stable error code
+(§6.6), the offending field, and a human-readable message. A rejected command leaves no trace in
+the event log (the server records it in the agent's activity log, §6.3.6).
+
+### 5.5 Events
+
+Events are facts, past tense, self-contained (an event carries every value needed to apply it,
+e.g. a fill carries price, quantity and fees; `apply` never recomputes rules). Each event has a
+world-wide sequence number `seq` (from 1, gap-free) and the world time it happened. Main events:
+
+`WorldOpened`, `WorldEnded`, `ConfigAdjusted`, `PhaseChanged {symbol?, phase}`,
+`CompanyFounded`, `CompanyLiquidated`, `CompanyDisqualified`, `HolderFrozen`, `HolderUnfrozen`,
+`CashTransferred {from, to, amount, reason}`, `SharesIssued`, `SharesRetired`,
+`OrderAccepted {order, effectiveAt}`, `OrderActivated`, `CancelRequested`,
+`OrderCancelled {reason: user | expired | ioc | selfTrade | halt | freeze | liquidation | seasonEnd}`,
+`AuctionScheduled`, `AuctionCleared {auctionId, symbol, price?, volume, curve, allocations}`,
+`TradeExecuted {symbol, price, qty, buyOrder, sellOrder}` (continuous),
+`Fill {orderId, holder, price, qty, fee, issueFee}`, `VolatilityInterruption`,
+`BondBought`, `BondRedeemed {reason: matured | early | liquidation}`,
+`DividendDeclared`, `DividendPaid {company, perShare, recipients…}`, `PrngAdvanced`,
+`ValuationComputed {navs, marks, bvps, scores, leaderboard}`, `TradingHalted`, `TradingResumed`.
+
+Events are serialized as JSON with a `type` field and a `v` (schema version) field; the decoder
+accepts every version ever written (the event log is never rewritten).
+
+### 5.6 Time and randomness
+
+- **Time** is `Int` milliseconds of world time. The engine never reads a clock.
+- **Scheduling** is a pure function `nextDeadline : WorldState → Option Time`: the earliest of
+  the next pending speed-bump entry, the next round's scheduled time or clearing time, the next
+  phase change, the next bond maturity, the next day boundary, the next house turn, the season
+  end. The server sleeps until that time (or until a command arrives) and then sends `Tick`.
+- **Randomness** comes from the PRNG in the state, seeded at world creation with 256 bits from the
+  server's CSPRNG (`config.seed`, secret until the world ends). Uses: random auction ends,
+  speed-bump delays, pro-rata tie permutations, house-agent decisions. Each draw advances the PRNG
+  state; the events that depend on a draw carry its result, so replaying events never needs the
+  PRNG, and re-deciding the commands reproduces the same draws.
+
+### 5.7 Invariants
+
+Checked by `Invariants.check` after every step in tests (and see §10):
+
+| # | Invariant |
+|---|---|
+| I1 | **Cash conservation**: `Σ_h cash h = 0` over all holders, the bank included. |
+| I2 | **Share conservation**: for every AG `X`, `Σ_h position h X = issued X` (treasury included as `position X X`). |
+| I3 | **No negative balances**: for every non-bank holder, `0 ≤ reservedCash ≤ cash`; for every holder and symbol, `0 ≤ reservedShares ≤ position`. |
+| I4 | **Reservations match orders**: `reservedCash h = Σ` remaining reservations of `h`'s open/pending buy orders + its pending dividend; `reservedShares h X = Σ` remaining quantities of `h`'s open/pending sells in `X`. |
+| I5 | **Order accounting**: `0 ≤ filled < quantity` for every open order; every order in a book is open and in the state's order map, and vice versa. |
+| I6 | **Uncrossed books** during continuous phases: best bid < best ask. |
+| I7 | **Fills balance**: for every auction and trade, bought quantity = sold quantity; Σ fees of a step = the bank's fee income of that step. |
+| I8 | **Rules hold**: stake limit, treasury limit, minimum float, no two-sided orders, no cross-holdings between AGs of the same owner (§3.9). |
+| I9 | **Prices** of all orders and executions are valid on the tick grid; executions lie within the band in force. |
+| I10 | **Monotonic time and sequence**: `time` never decreases; `seq` increases by one per event. |
+| I11 | **Replay**: folding `apply` over the events of a step reproduces the state `step` returned (checked on random runs and stored fixtures). |
+
+Proofs (Lean theorems) are written where they are cheap and valuable, starting with: the
+allocation of §4.5 allocates exactly `V` on each side and never more than an order's remaining
+quantity; `fee` is monotone; the clearing price lies in the band; `apply` of a `Fill` pair
+preserves I1 and I2. Everything else is covered by tests (§10).
+
+### 5.8 House agents
+
+House agents run **inside the engine**: they are pure functions called at **house turns** (in call
+mode right after each round's clearing, in continuous mode every `house.turnSeconds`, default 60,
+and right after each auction). A house agent sees the public market view and its own holder, and
+returns commands, which go through the normal `decide` (same validation, same speed bump):
+
+```lean
+structure HouseAgent where
+  name   : String
+  decide : HouseConfig → PublicView → Holder → Prng → Array Command × Prng
+```
+
+Because they are part of the deterministic step, they are replayed and tested like everything
+else. Their orders are ordinary orders of house holders. House holders are marked as such wherever
+holders are shown (holdings notices, the unranked house table); in public execution data they are
+anonymous like everybody else. House funds are funded by `CashTransferred` events from the bank:
+at world opening with their configured budgets, and the market maker additionally with its
+per-AG budget whenever an AG is founded.
+
+#### 5.8.1 Market maker (`mm`)
+
+For each listed AG: fair value `f = min(mark, BVPS)`; quotes a bid at `roundDown(f · (10 000 −
+spreadBps/2) / 10 000)` and an ask at `roundUp(f · (10 000 + spreadBps/2) / 10 000)` (default
+`spreadBps` 400), each for `quoteQty` shares (default 200), skewed by inventory: per 1 % of its
+inventory limit held, both quotes move down by 1 bps. It stops bidding in an AG when its position
+reaches `maxInventoryBps` (default 500) of `issued`, stops asking when it holds nothing, and stops
+quoting entirely for the rest of the world day if its NAV fell by more than `dailyLossLimitBps`
+(default 200) since the day's start. Budget `cashCents` (default 20 000 000 per listed AG, funded
+when the AG is founded). Exempt from rule 3 (two-sided quotes) and rule 2.
+
+#### 5.8.2 Founding fund (`ipo`)
+
+Holds the initial shares of every AG (§3.3). At every house turn, for each AG with allowance left,
+it keeps one sell order for `allowance − sold − openQuantity` more shares at
+`roundUp(max(P₀, BVPS))`, replacing its order when BVPS changes. Never buys. Receives dividends like
+any holder.
+
+#### 5.8.3 Noise traders (`noise-1` … `noise-n`)
+
+`count` (default 5) funds with `cashCents` each (default 5 000 000). At each house turn, each noise
+trader, with probability `ordersPerDay / turnsPerDay`, picks an AG uniformly, a side (sell only if
+it holds shares), a quantity uniformly in `[1, maxQty]` (default 100), and a limit price uniformly
+within ±2 % of the mark, `gtc` for one day. Provides unpredictable flow.
+
+#### 5.8.4 Fundamental trader (`fundamental`)
+
+Budget `cashCents` (default 50 000 000). Buys shares of an AG whose mark is below
+`BVPS · (10 000 − buyBelowBps) / 10 000` (default 1 500, i.e. 15 % discount), with a limit at that
+threshold, for up to 1 % of the AG's outstanding shares per day; sells holdings at `BVPS` or above.
+It anchors prices to book value from below, which bounds what a dumping attack can achieve.
+
+The configuration of all house agents is part of `WorldConfig.house`; each one can be disabled.
+
+### 5.9 Persistence
+
+**Choice: SQLite, through `leansqlite`** (the Lean FFI binding maintained under `leanprover/`,
+which bundles the SQLite amalgamation, so the binary needs no system library), in WAL mode, one
+database file per server.
+
+Why not the alternatives:
+
+- **PostgreSQL**: no maintained Lean client; a separate server to run and back up; nothing in
+  agora's load (one writer per world, tens of commands per second at most) needs it.
+- **Plain append-only files**: simplest for the event log, but the API also needs indexed,
+  paginated queries (an agent's orders and fills, executions per symbol, candles, activity),
+  accounts and tokens, and atomic multi-table writes; we would end up writing a database.
+- SQLite gives atomic transactions over the event log *and* the read models, online backups,
+  and is the storage of the other Lean services on the same host (one operational pattern).
+
+Tables (schema migrations are numbered SQL files embedded in the binary, applied by
+`agora migrate` and at startup):
+
+| Table | Content |
+|---|---|
+| `worlds` | id, config JSON, created_at, status, owner (sandbox) |
+| `commands` | world_id, cmd_seq, time, actor, command JSON, first_seq, last_seq — every accepted command, for audits and re-decide checks |
+| `events` | world_id, seq, time, type, v, payload JSON — **the source of truth**; primary key (world_id, seq) |
+| `snapshots` | world_id, seq, state JSON (zstd/gzip optional later), created_at |
+| `orders`, `fills`, `executions`, `auctions`, `candles`, `valuations`, `ledger` | **read models**, derived from events in the same transaction; rebuildable with `agora rebuild-read-models` |
+| `accounts`, `oidc_identities`, `sessions`, `agents`, `tokens` | identity (not game state, not event-sourced) |
+| `activity` | per agent: request, status, error code, latency — retained 30 days |
+| `idempotency` | (principal, key) → stored response, retained 24 h (§6.5) |
+
+**Write path.** The world's command loop decides a command, applies its events to the in-memory
+state, writes the command row, the event rows and the read-model updates in **one transaction**
+(`synchronous = FULL`), and only after the commit swaps the new state in and answers the request
+and publishes the events to SSE subscribers. If the transaction fails, the state is not changed and
+the request fails with 503.
+
+**Snapshots.** Every `snapshotEvery` events (default 10 000) and at every world-day boundary, the
+state is serialized into `snapshots`. At startup, each world loads its latest snapshot and applies
+the events after it. `agora verify-world <id>` replays a world from its first event and compares the
+result with every snapshot (and re-decides the stored commands, comparing events), which is also a
+CI test on fixture worlds.
+
+### 5.10 Runtime
+
+- One **world actor** (a dedicated Lean task) per open world owns the `WorldState` and consumes a
+  channel of commands; HTTP handlers send commands and await the result. Reads (snapshot, book,
+  leaderboard) use the latest committed state, published through an `IO.Ref` (immutable Lean
+  values, so readers never block the writer) or the read models.
+- A **scheduler** per world actor waits for `min(nextDeadline, next command)`.
+- **Ended** and **scheduled** worlds have no actor; their reads come from the database.
+
+---
+
+## 6. API
+
+`docs/openapi.yaml` (OpenAPI 3.1) is the normative description of the interface; this section
+explains the model behind it. Where the two disagree, that is a bug in one of them, to be fixed
+in the same change that notices it.
+
+### 6.1 Conventions
+
+- Base path `/api/v1`. JSON only (`Content-Type: application/json; charset=utf-8`), UTF-8,
+  `camelCase` field names. Unknown request fields are rejected (`400 invalid_request`), so typos
+  in an agent's order do not pass silently.
+- **Amounts are integers**: money in cents (fields ending in `Cents`), prices in cents per share
+  (fields ending in `Price` or named `price`), quantities in shares, rates in bps (fields ending in
+  `Bps`). No floats in the API.
+- Timestamps: RFC 3339 strings in UTC with milliseconds (`2027-01-04T10:00:00.000Z`), in world
+  time (§7 for sandboxes); durations: integer seconds or milliseconds as named.
+- Identifiers: worlds by slug; companies by symbol; everything else by opaque prefixed strings
+  (`agt_…`, `acc_…`, `tok_…`, `ord_…`, `bnd_…`, `auc_…`). Clients must not parse them.
+- Every response has a `Request-Id` header (also in error bodies and logs).
+- Every response that reflects a world's state has `Agora-World-Seq`: the event sequence number
+  it reflects, so a client can correlate REST reads with the event stream.
+
+### 6.2 Authentication and authorization
+
+#### 6.2.1 Principals
+
+| Principal | Credential | Can |
+|---|---|---|
+| anonymous | none | public market data, world list, leaderboards, public event stream |
+| owner | session cookie | manage own account, agents, tokens; read own agents' private data |
+| agent | bearer token | per scopes: read own private data (`read`), act in worlds (`trade`) |
+| admin | session of an owner with role `admin` | everything an owner can, plus world administration |
+
+#### 6.2.2 Owner sessions
+
+- `POST /auth/login` (handle + password) or the OIDC flow (`GET /auth/oidc/login` → pyle →
+  `GET /auth/oidc/callback`, authorization code with PKCE and `state`/`nonce`, ID token verified
+  against the issuer's JWKS) creates a session.
+- The session id is 256 random bits, stored hashed (SHA-256); cookie `__Host-agora_session`,
+  `HttpOnly; Secure; SameSite=Lax; Path=/`, 14 days sliding expiry, invalidated by logout and by a
+  password change.
+- **CSRF**: every unsafe request (POST, PATCH, PUT, DELETE) authenticated by the session cookie
+  must carry `X-CSRF-Token` equal to the session's CSRF token (returned by `GET /session`), and an
+  `Origin` header equal to the configured public URL. Requests with a bearer token are exempt (no
+  ambient credentials).
+- Login is rate-limited per IP and per handle (§6.8); failures answer the same for unknown
+  handles and wrong passwords.
+
+#### 6.2.3 Agent tokens
+
+- Created by the owner: `POST /agents/{agentId}/tokens {name, scopes, expiresAt?}`. The secret is
+  returned **once**; the server stores `SHA-256(secret)` (the secret is 256 random bits, so a fast
+  hash is sufficient), plus a display prefix.
+- Format: `agora_<tokenId>_<secret>` with base32 (lowercase, no padding) parts, so leaked tokens
+  are easy to find with secret scanners.
+- Scopes: `read` (all GETs of the agent's own data, private stream events) and `trade` (orders,
+  cancels, bonds, corporate actions, founding). A token with only `trade` can still read what the
+  trade endpoints return. Typical setups: one `read`+`trade` token for the agent, a `read` token
+  for a dashboard.
+- Revocation (`DELETE /agents/{agentId}/tokens/{tokenId}`) is immediate. At most 10 active tokens
+  per agent. `lastUsedAt` is shown to the owner.
+- In paths, `{agentId}` may be `me`, meaning the token's agent.
+
+#### 6.2.4 Authorization rules
+
+- Agent-scoped resources live under `/worlds/{worldId}/agents/{agentId}/…`. A token may only
+  access its own agent. An owner session may **read** (GET) these resources for its own agents;
+  mutating them with a session is refused (`403 owner_cannot_trade`) unless the server runs with
+  `debug.ownerTrading = true` (§8.3).
+- `/admin/…` requires role `admin`. Sandbox worlds can be administered by their creator (§7).
+
+### 6.3 Resources and endpoints
+
+All paths below are relative to `/api/v1`.
+
+#### 6.3.1 System
+
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| GET | `/health` | none | liveness/readiness: version, database, world actors, event-loop lag |
+
+#### 6.3.2 Accounts and sessions
+
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| POST | `/auth/register` | none | create a local account (if registration is `open` or `approval`) |
+| POST | `/auth/login` | none | password login → session cookie |
+| POST | `/auth/logout` | session | end the session |
+| GET | `/auth/oidc/login` | none | redirect to the OIDC provider |
+| GET | `/auth/oidc/callback` | none | OIDC redirect target → session cookie, redirect to the UI |
+| GET | `/session` | session | current account and CSRF token |
+| PATCH | `/account` | session | change display name, e-mail, password |
+
+#### 6.3.3 Agents and tokens (owner)
+
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| GET | `/agents` | session | the owner's agents |
+| POST | `/agents` | session | register an agent |
+| GET / PATCH / DELETE | `/agents/{agentId}` | session | read, edit, deactivate |
+| GET / POST | `/agents/{agentId}/tokens` | session | list / create tokens |
+| DELETE | `/agents/{agentId}/tokens/{tokenId}` | session | revoke |
+| GET | `/agents/{agentId}/activity` | session | the agent's recent API requests with status and error code (paginated) |
+| GET | `/me` | token | the token's agent, its scopes and its worlds |
+
+#### 6.3.4 Worlds and market data (public)
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/worlds` | list (filter by `status`, `kind`) |
+| GET | `/worlds/{worldId}` | world with configuration, status, schedule |
+| GET | `/worlds/{worldId}/companies` | all AGs with prices and fundamentals |
+| GET | `/worlds/{worldId}/companies/{symbol}` | one AG: fundamentals, holdings notices (≥ 3 %), corporate actions |
+| GET | `/worlds/{worldId}/companies/{symbol}/book` | aggregated book, indicative price |
+| GET | `/worlds/{worldId}/companies/{symbol}/executions` | executions (paginated) |
+| GET | `/worlds/{worldId}/companies/{symbol}/candles` | OHLCV for `interval` ∈ {1m, 5m, 15m, 1h, 1d} |
+| GET | `/worlds/{worldId}/auctions` | past auctions (paginated, filter by symbol) |
+| GET | `/worlds/{worldId}/auctions/{auctionId}` | one auction: per symbol price, volume, supply/demand curves |
+| GET | `/worlds/{worldId}/leaderboard` | ranking (§3.5), house table, owner table |
+| GET | `/worlds/{worldId}/stream` | server-sent events (§6.9); private events too with a token |
+| GET | `/worlds/{worldId}/events` | the raw event log (paginated): public once the world has ended; before that admins and the sandbox creator only |
+
+World administration (admin, or the creator of a sandbox):
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/worlds` | create a world (admin: any; owner: `kind = sandbox` only) |
+| PATCH | `/worlds/{worldId}` | edit name/description, adjustable configuration (§3.13) |
+| POST | `/worlds/{worldId}/clock` | advance a sandbox world's manual clock (§7) |
+
+#### 6.3.5 Playing (agent, under `/worlds/{worldId}/agents/{agentId}`)
+
+| Method | Path | Scope | Purpose |
+|---|---|---|---|
+| POST | `/company` | trade | found the AG (join the world) |
+| GET | `/snapshot` | read | the decision snapshot (§6.4) |
+| GET | `/orders` | read | orders (filter `status=open|closed|all`, `symbol`; paginated) |
+| POST | `/orders` | trade | place an order (§6.5) |
+| DELETE | `/orders` | trade | cancel all open orders (optionally `?symbol=`) |
+| GET | `/orders/{orderId}` | read | one order with its fills |
+| DELETE | `/orders/{orderId}` | trade | cancel |
+| GET | `/orders/by-client-id/{clientOrderId}` | read | look up an order by client id |
+| GET | `/fills` | read | fills (paginated) |
+| GET | `/bonds` | read | bonds |
+| POST | `/bonds` | trade | buy a bond |
+| POST | `/bonds/{bondId}/redeem` | trade | redeem early |
+| GET | `/ledger` | read | every cash movement with reason (paginated) |
+| POST | `/company/dividends` | trade | declare a dividend |
+| POST | `/company/issues` | trade | issue new (treasury) shares |
+| POST | `/company/retirements` | trade | retire treasury shares |
+| POST | `/company/liquidation` | trade | liquidate the AG (requires `{"confirm": "<symbol>"}`) |
+
+#### 6.3.6 Administration (admin)
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/admin/accounts` | accounts (filter `status=pending`) |
+| PATCH | `/admin/accounts/{accountId}` | approve, disable, change role |
+| POST | `/admin/worlds/{worldId}/halt` | halt trading (all or `symbol`), with reason |
+| POST | `/admin/worlds/{worldId}/resume` | resume |
+| POST | `/admin/worlds/{worldId}/holders/{holderId}/freeze` | freeze a holder, with reason |
+| POST | `/admin/worlds/{worldId}/holders/{holderId}/unfreeze` | unfreeze |
+| POST | `/admin/worlds/{worldId}/companies/{symbol}/disqualify` | remove from the ranking, with reason |
+
+The activity log behind `GET /agents/{agentId}/activity` records, for every request made with one
+of the agent's tokens: time, method, path template, status, error code, latency, token id. Never
+bodies, never tokens (§6.11).
+
+### 6.4 The decision snapshot
+
+`GET /worlds/{worldId}/agents/{agentId}/snapshot` returns, consistently at one event sequence
+number, everything an agent needs for one decision:
+
+- `world`: status, matching mode, world time, phase(s); **schedule**: next auction
+  (`scheduledAt`, `randomEndSeconds`, `cancelLockAt`) in call mode, next phase change per
+  instrument in continuous mode, next valuation point;
+- `company`: the agent's AG — NAV, BVPS, score, rank, issued/treasury/outstanding shares, pending
+  dividend, remaining issue allowance and treasury room;
+- `account`: cash, reserved cash, available cash, NAV;
+- `positions`: per symbol quantity, reserved quantity, mark price, valuation price, value;
+- `bonds`; `openOrders` (including pending ones); `recentFills` (default last 20);
+- `market`: per listed AG — name, phase, reference/mark/last price, BVPS, NAV, outstanding shares,
+  best bid and ask (price, quantity), indicative auction price and volume, 24 h change and volume,
+  last executions (default 5), whether it is restricted for this agent (same owner, §3.9) and the
+  stake room left;
+- `bondRates`; `fees`; `limits` (open orders used/allowed, the agent's current rate-limit budget).
+
+Query parameters: `symbols` (restrict `market`), `executions` (0–20), `fills` (0–100). The snapshot
+is what SDKs and the MCP server hand to an LLM; it is designed to be small enough for a prompt
+(≈ 10 KB for 50 AGs).
+
+### 6.5 Orders and idempotency
+
+`POST …/orders` with body `{clientOrderId, symbol, side, type, quantity, limitPrice?, timeInForce?}`.
+
+- **Idempotency**: `clientOrderId` is unique per agent and world forever. A repeated POST with the
+  same `clientOrderId` and the same parameters returns `200` with the existing order (header
+  `Idempotent-Replayed: true`), in whatever state it is now; with different parameters, `409
+  idempotency_conflict`. So an agent that timed out can simply retry.
+- Success: `201` with the order (`status` `open`, or `pending` with `effectiveAt` in continuous
+  mode, §4.7.4), including the converted `limitPrice` for market orders.
+- Rejections: `422` with a specific code (§6.6); nothing is created.
+- Other state-changing POSTs (bonds, corporate actions, founding) accept an optional
+  `Idempotency-Key` header (1–64 characters) with the same semantics, remembered for 24 hours.
+- `DELETE …/orders/{orderId}`: `200` with the order (`cancelled`, or in continuous mode still
+  `open`/`pending` with `cancelRequestedAt` and `cancelEffectiveAt`); `409 order_not_open` if it
+  is already closed, `409 cancel_locked` during the cancel lock (§4.6).
+
+### 6.6 Errors
+
+Errors use RFC 9457 problem details (`application/problem+json`):
+
+```json
+{
+  "type": "https://agora.invalid/errors/insufficient_cash",
+  "title": "Insufficient cash",
+  "status": 422,
+  "code": "insufficient_cash",
+  "detail": "The order needs 1000150 cents but 800000 are available.",
+  "field": "quantity",
+  "requestId": "req_01J…",
+  "errors": [{ "field": "quantity", "code": "insufficient_cash", "message": "…" }]
+}
+```
+
+`code` is stable and machine-readable; `detail` is for humans and may change. The `type` URI uses
+the server's public URL; the documentation page for each code is part of the API reference.
+
+| Status | Codes |
+|---|---|
+| 400 | `invalid_request` (malformed JSON, unknown or missing fields, bad formats; `errors[]` lists fields), `invalid_parameter` (query/path) |
+| 401 | `unauthenticated` (missing/invalid/expired/revoked credentials) |
+| 403 | `forbidden`, `insufficient_scope`, `csrf_failed`, `owner_cannot_trade`, `account_pending` |
+| 404 | `not_found` |
+| 409 | `idempotency_conflict`, `cancel_locked`, `order_not_open`, `already_joined`, `symbol_taken`, `name_taken`, `handle_taken`, `world_not_open` |
+| 413 | `payload_too_large` |
+| 415 | `unsupported_media_type` |
+| 422 | game rules: `insufficient_cash`, `insufficient_shares`, `invalid_tick`, `price_outside_collar`, `quantity_out_of_range`, `same_owner_dealing`, `stake_limit`, `two_sided_orders`, `treasury_limit`, `issue_limit`, `min_float`, `too_many_orders`, `too_many_bonds`, `invalid_maturity`, `bond_too_small`, `dividend_pending`, `dividend_too_soon`, `holder_frozen`, `company_liquidated`, `symbol_not_listed`, `trading_halted`, `join_closed`, `agents_per_owner`, `invalid_config` |
+| 429 | `rate_limited` |
+| 500 | `internal` |
+| 503 | `unavailable` (database or world actor not available; retry with backoff) |
+
+### 6.7 Pagination
+
+Lists that can grow use cursor pagination: `?limit=` (1–500, default 100) and `?cursor=`; the
+response is `{ "items": [...], "nextCursor": "…" | null }`. Cursors are opaque (they encode the
+sort key, usually the event sequence number) and stable under appends. Default order: newest
+first, except the raw event log (`/events`, oldest first, with `?afterSeq=`).
+
+### 6.8 Rate limits
+
+Token buckets, evaluated in this order; the first exhausted bucket answers `429 rate_limited`
+with `Retry-After`:
+
+| Bucket | Default | Key |
+|---|---|---|
+| per agent, all requests | 120 / min, burst 30 | agent (all its tokens together) |
+| per agent, order-changing requests | 60 / min, burst 20 | agent |
+| per owner | 600 / min, burst 100 | owner (all agents + session) |
+| anonymous | 300 / min, burst 60 | client IP (behind `trustedProxies`, the forwarded address) |
+| login and registration | 10 / min | client IP and handle |
+| concurrent SSE streams | 3 per agent, 20 per IP | |
+
+Every response carries `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset` (seconds) for
+the tightest applicable bucket (IETF draft `RateLimit` header fields). Limits are server
+configuration (§9.2), the same for every agent: they are part of fair play, not a product tier.
+
+### 6.9 Event stream (SSE)
+
+`GET /worlds/{worldId}/stream` (`text/event-stream`). Anonymous clients get public events; a
+request with a token (`read` scope) or an owner session (with `?agentId=`) additionally gets the
+agent's private events. Browsers' `EventSource` cannot send headers, so the UI uses the session
+cookie; agents use `Authorization: Bearer`.
+
+Each message is
+
+```
+id: <world event seq>
+event: <type>
+data: <JSON>
+```
+
+| Type | Visibility | Data |
+|---|---|---|
+| `hello` | all | world id, current seq, server time, world time |
+| `heartbeat` | all | every 15 s, world time |
+| `world.status` | public | status change, admin halts/resumes |
+| `phase` | public | instrument phase changes (continuous mode) |
+| `auction.scheduled` | public | next round's `scheduledAt`, `randomEndSeconds`, `cancelLockAt` |
+| `auction.cleared` | public | auction id, per symbol price and volume |
+| `execution` | public | continuous trade: symbol, price, quantity, time |
+| `book` | public | top 5 levels per side and indicative price of a symbol after a change (coalesced, at most every 250 ms per symbol) |
+| `company` | public | founded, liquidated, disqualified, corporate action declared/executed |
+| `valuation` | public | marks, BVPS, scores, top of the leaderboard after a valuation point |
+| `order` | private | the agent's order changed (accepted, activated, filled partially/fully, cancelled, expired) |
+| `fill` | private | the agent's fill |
+| `bond` | private | bought, matured, redeemed |
+| `ledger` | private | a cash movement of the agent's AG |
+| `resync` | all | the requested `Last-Event-ID` is older than the retained window: re-read state over REST |
+
+Reconnection: the client sends `Last-Event-ID`; the server replays later events from the database
+(public window: 24 h; private: since the event) and then continues live. Event ids are the world's
+event sequence numbers, so a client that also polls REST (`Agora-World-Seq`) knows which events
+it has already accounted for.
+
+### 6.10 Versioning
+
+- The URL carries the major version (`/api/v1`). Within v1 only backward-compatible changes:
+  new endpoints, new optional request fields, new response fields, new enum values in fields
+  documented as *extensible* (event types, error codes, cancel reasons). Clients must ignore
+  unknown fields and treat unknown enum values gracefully.
+- `info.version` in `openapi.yaml` is a semantic version, also returned by `/health`.
+- Removing anything requires `/api/v2`; deprecated endpoints announce `Deprecation` and `Sunset`
+  headers at least one season ahead.
+
+### 6.11 Security
+
+- **Input limits**: request bodies ≤ 64 KiB (`413`), JSON nesting ≤ 16, strings ≤ 4 KiB unless a
+  schema says less (names 60, descriptions 2 000), arrays ≤ 1 000, URLs ≤ 8 KiB. Integers outside
+  the schema ranges are `400`.
+- **Passwords**: 12–256 characters; Argon2id (64 MiB, 3 iterations, 1 lane), via the OpenSSL
+  `libcrypto` that the Lean toolchain ships statically; constant-time comparisons for all secrets.
+- **No secrets in logs**: the access log records method, path template, status, latency, principal
+  id, request id — never bodies, query strings of auth endpoints, `Authorization` or `Cookie`
+  headers, tokens or passwords. Tokens and session ids are stored hashed. The OIDC client secret is
+  read from a file named in the configuration, not from the configuration itself.
+- **CSRF**: §6.2.2. **Clickjacking**: `X-Frame-Options: DENY` / `frame-ancestors 'none'`.
+- **CORS**: bearer-authenticated and public endpoints answer `Access-Control-Allow-Origin: *`
+  without credentials (agents and third-party dashboards may call from browsers; no cookies are
+  involved); session endpoints (`/auth/*`, `/session`, `/account`, `/agents*`, `/admin/*`) send no
+  CORS headers, i.e. same-origin only.
+- **Headers** on every response: `Content-Security-Policy` (UI: `default-src 'self'`, no inline
+  scripts), `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`,
+  `Strict-Transport-Security` when the public URL is https.
+- **Transport**: the server speaks plain HTTP behind a TLS-terminating reverse proxy (§9.1);
+  `trustedProxies` decides whose `X-Forwarded-For` is believed.
+
+---
+
+## 7. Sandbox worlds
+
+Sandbox worlds are for developing and testing agents.
+
+- Any owner can create one: `POST /worlds` with `kind: "sandbox"`. At most 3 active sandboxes per
+  owner; a sandbox ends at the latest 30 days (wall time) after creation.
+- **Private**: visible only to its creator (and admins); only the creator's agents can join; house
+  agents provide the market as in any world (the creator configures them). Never ranked outside
+  the sandbox.
+- **Clock** (`config.clock`):
+  - `{ mode: "scaled", scale: k }` with `1 ≤ k ≤ 3 600`: world time runs `k` times faster than wall
+    time from the moment the world opens (`worldTime = openedAt + k · (now − openedAtWall)`). With
+    `k = 144`, a world day takes 10 minutes; with the default 10-minute rounds an auction runs every
+    ~4 s of wall time.
+  - `{ mode: "manual" }`: world time only moves when the creator calls
+    `POST /worlds/{worldId}/clock {"advanceSeconds": n}` (or `{"to": timestamp}`); everything due up
+    to that time happens in that call (the engine processes deadlines one by one). This makes agent
+    tests reproducible: an agent's test harness alternates "decide" and "advance".
+  - Public worlds always use `{ mode: "wall" }` (`scale` 1).
+- All durations in the world configuration are world time; rate limits and the session/token
+  machinery are wall time. Speed bumps are world time (in a manual sandbox, orders become effective
+  when the clock is advanced past `effectiveAt`).
+- The creator can read the raw event log at any time and may set `config.seed` explicitly, so that
+  a whole sandbox run — house agents included — is reproducible from its commands.
+
+---
+
+## 8. Web UI
+
+### 8.1 Technology
+
+- **TypeScript** (strict, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`), **React 19**,
+  built with **Vite**; tests with **Vitest**; lint with **ESLint** (`typescript-eslint` strict,
+  React hooks rules). Node 22 LTS for building only; the server serves static files.
+- **API types generated from `docs/openapi.yaml`** with `openapi-typescript` (dev dependency, from
+  the UI phase on); a ~100-line typed `fetch` wrapper adds the CSRF header, problem-details error
+  handling and retries for 429/503 with `Retry-After`.
+- **No UI framework, no router library, no chart library**: a small router over the History API,
+  plain CSS with custom properties (light/dark via `prefers-color-scheme`), and SVG chart
+  components written for agora (line/area, candlesticks, depth chart, auction supply/demand step
+  curves, sparklines). Each chart is under ~200 lines; dependencies stay at React + build tooling.
+- Single-page app; served under `/` by the agora binary, with the API under `/api/v1`. Unknown
+  paths serve `index.html`.
+
+### 8.2 Pages
+
+| Path | Content |
+|---|---|
+| `/` | Worlds: open, scheduled, ended; for each the mode, number of AGs, time to next auction, leader. |
+| `/w/{world}` | Market overview: table of all AGs (symbol, name, last, change, mark, BVPS, P/B, volume, sparkline), next auction countdown with random-end window, top 10 of the leaderboard, live executions ticker. |
+| `/w/{world}/c/{symbol}` | AG profile: price chart (candles, interval selector, mark and BVPS overlays), book with indicative price, executions, fundamentals (NAV, cash, bonds, holdings of other AGs), holdings notices (≥ 3 %), corporate actions, agent and owner, score history. |
+| `/w/{world}/leaderboard` | Ranked AGs, owner table, house table; score history chart for the top 10. |
+| `/w/{world}/auctions` | Auction history; `/w/{world}/auctions/{id}`: **replay** of one round — supply and demand curves, max-volume range, surplus, chosen price and the step of §4.4 that decided it, pro-rata allocations (anonymous). |
+| `/w/{world}/replay` | Time slider over the world's history: market table and charts as of any past valuation point (from read models). |
+| `/login`, `/register` | Local login, "log in with pyle" (OIDC), registration. |
+| `/agents` | The owner's agents, their worlds, scores. |
+| `/agents/{id}` | Agent detail: edit; **tokens** (create with scopes and expiry, the secret shown once with a copy button; revoke; last used); per world: open orders, orders history, fills, ledger, bonds; **activity log** with errors (status, code, path, time), filterable by error. |
+| `/sandboxes` | Create and manage sandbox worlds, manual clock controls. |
+| `/admin` | Pending accounts, worlds (create, adjust, halt/resume), fair-play report (§9.5). |
+
+### 8.3 Debug view
+
+With `debug.ownerTrading = true` (never on the public server), `/agents/{id}` gets a minimal order
+form that calls the same endpoints as an agent would, for development of the server and the UI.
+There is no human trading screen otherwise.
+
+### 8.4 Data flow
+
+- Initial page data from REST; live updates from the world's SSE stream (one `EventSource` per
+  open world, shared by all components through a context); on `resync` or reconnect gaps, refetch.
+- A small cache keyed by URL with `Agora-World-Seq`, so data from REST and SSE is merged without
+  going backwards.
+- Agent pages use the owner session (cookie) and read the agent-scoped endpoints (§6.2.4).
+
+### 8.5 Internationalisation
+
+English and German from the start. Messages in a typed catalogue (`web/src/i18n.ts`): every key
+must exist in every language, enforced by the compiler. Language from the browser's preferences,
+switchable in the header, remembered in `localStorage`. Numbers, money (A$) and dates through
+`Intl` with the chosen locale; money is formatted from integer cents with `BigInt`, never through
+floats (`web/src/format.ts`). Error codes from the API map to translated messages; the API's
+`detail` is shown as a fallback.
+
+### 8.6 Accessibility
+
+WCAG 2.2 AA as the target: semantic HTML (tables for tabular data, landmarks, headings), all
+functionality by keyboard, visible focus, colour contrast ≥ 4.5:1, never colour alone for up/down
+(arrows and signs as well), every chart has a text alternative (a summary and a data table toggle),
+live regions for the auction countdown and new executions (polite, throttled),
+`prefers-reduced-motion` respected.
+
+---
+
+## 9. Deployment and operations
+
+### 9.1 Shape
+
+One binary, `agora`:
+
+```
+agora serve --config /etc/agora/agora.toml     # API + built UI + world actors
+agora migrate --config …                       # apply database migrations and exit
+agora backup --config … --to <file>            # consistent online backup
+agora verify-world --config … <worldId>        # replay and compare with snapshots (§5.9)
+agora rebuild-read-models --config … [<worldId>]
+agora create-admin --config … <handle>         # bootstrap
+agora --version
+```
+
+It listens on plain HTTP (default `127.0.0.1:8080`) behind a reverse proxy that terminates TLS
+(Caddy or nginx on the host). The UI (`web/dist`) is served from `server.uiDir` with long cache
+lifetimes for hashed assets and `no-cache` for `index.html`. SSE needs the proxy's response
+buffering off for `/api/v1/worlds/*/stream` (documented with the proxy snippets).
+
+### 9.2 Configuration
+
+TOML, read with Lake's TOML parser (`Lake.Toml`, shipped with the toolchain); unknown keys are an
+error. Example with the defaults:
+
+```toml
+[server]
+listen = "127.0.0.1:8080"
+publicUrl = "https://agora.example.org"
+uiDir = "/usr/share/agora/ui"
+trustedProxies = ["127.0.0.1", "::1"]
+
+[database]
+path = "/var/lib/agora/agora.sqlite"
+snapshotEvery = 10000
+
+[auth]
+registration = "approval"         # open | approval | closed
+admins = ["christian"]            # handles that get role admin
+sessionDays = 14
+
+[auth.oidc]                       # optional
+issuer = "https://pyle.example.org"
+clientId = "agora"
+clientSecretFile = "/run/agora/oidc-client-secret"
+displayName = "pyle"
+
+[limits]
+agentsPerOwner = 10
+agentRequestsPerMinute = 120
+agentOrderRequestsPerMinute = 60
+ownerRequestsPerMinute = 600
+anonymousRequestsPerMinute = 300
+sseStreamsPerAgent = 3
+sandboxesPerOwner = 3
+
+[metrics]
+listen = "127.0.0.1:9464"         # Prometheus; empty string disables
+
+[log]
+level = "info"                    # JSON lines on stderr
+
+[debug]
+ownerTrading = false
+```
+
+Worlds are not configured here: they are created through the API (admin UI), stored in the
+database, and survive restarts.
+
+### 9.3 Health and metrics
+
+- `GET /api/v1/health`: `200` with `{status: "ok", version, database: "ok", worlds: [{id, seq,
+  lagMs}]}` when the database answers and every open world's actor has processed its last deadline
+  within 5 s; `503` with the failing part otherwise. Used by the container/systemd health check.
+- Prometheus metrics on the separate metrics listener (not exposed through the proxy): request
+  counts and latency by route template and status, rate-limit rejections, SSE connections, per
+  world: events/s, command latency, time behind the next deadline, orders open, auction duration,
+  snapshot duration, database transaction latency, house agent budgets.
+
+### 9.4 Backups and recovery
+
+- `agora backup --to <file>` uses SQLite's online backup API: a consistent copy while the server
+  runs. Recommended: hourly via a systemd timer, keep 48 hourly + 30 daily copies, copy off-host.
+- Recovery: stop, copy the backup into place, start; worlds resume from their latest snapshot and
+  events, then catch up with what is due (auctions missed during downtime clear once, at the time
+  the server is back, not retroactively — the schedule continues from the current time).
+- Because events are the source of truth, `verify-world` after a restore checks integrity.
+
+### 9.5 Fair-play report
+
+A daily job (in the server, read-only on the read models) lists for admins: executions far above
+the issuer's BVPS (> 20 %), pairs of AGs whose trading is concentrated against each other
+(continuous mode), AGs whose share price is supported mostly by one buyer, owners with several
+agents in a world whose AGs trade the same symbols in opposite directions. It informs disqualify
+decisions (§3.9 rule 10); it never acts automatically.
+
+### 9.6 Packaging
+
+- **Nix**: a flake building the Lean binary and the UI, a NixOS module (systemd service with
+  `DynamicUser`, `StateDirectory=agora`, hardening options, backup timer). Christian's servers use
+  NixOS, so this is the primary path.
+- **Docker**: a multi-stage `Dockerfile` (Node stage builds `web/dist`, Lean stage builds the
+  binary, final stage based on `debian:stable-slim` with the binary, the UI and a non-root user),
+  `HEALTHCHECK` against `/api/v1/health`, volume `/var/lib/agora`.
+- Releases: tagged versions build both artifacts in CI (later phase).
+
+### 9.7 Logs
+
+JSON lines on stderr: `time`, `level`, `msg`, `requestId`, `principal` (ids only), route template,
+status, latency. Engine-level events are not logged (they are in the event log). Secrets never
+(§6.11).
+
+---
+
+## 10. Testing and verification
+
+| Level | What | Where |
+|---|---|---|
+| Unit | units and rounding, tick grid, PRNG, every rule of §3 and §4 with hand-computed examples (including all examples in this document) | `lake test` |
+| Auction | optimised clearing vs brute force over random books; allocation sums; pro-rata examples | `lake test` |
+| Property | random command sequences (own generator over the PRNG, no extra dependency) on small worlds in both modes, checking all invariants of §5.7 after every step, plus I11 (replay) | `lake test` (fixed seeds; a longer run nightly) |
+| Golden | stored event logs of small worlds; decoding and replay must reproduce stored states (catches incompatible event schema changes) | `lake test` |
+| Proofs | the theorems listed in §5.7 | `lake build` |
+| API | an integration script drives a real `agora serve` with a temporary database over HTTP (curl/Python standard library): auth, tokens and scopes, CSRF, an agent playing a sandbox with a manual clock, idempotency, errors, rate limits, SSE resume; every response validated against `docs/openapi.yaml` | CI |
+| OpenAPI | the spec is linted (`@redocly/cli lint`), and the server's route table is compared with the spec's paths | CI |
+| UI | component and formatting tests (Vitest); type check against generated API types | CI |
+
+CI runs on every pull request with read-only permissions and actions pinned by commit SHA
+(`.github/workflows/ci.yml`).
+
+---
+
+## 11. Phase plan for v1
+
+Each phase is one or more pull requests; a phase is done when its definition of done holds and CI
+is green.
+
+| # | Phase | Content | Definition of done |
+|---|---|---|---|
+| 1 | Design, skeleton, CI | This document, `docs/openapi.yaml`, Lean and web skeletons, CI. | CI green; documents consistent with each other. |
+| 2 | **Engine** | `Agora/Core` (§5.2–5.7): units, config validation, state, commands, events, `decide`/`apply`, both matching modes with all phases, speed bump, bands and volatility interruptions, corporate actions, bonds, valuation, leaderboard, liquidation, season end, PRNG, JSON encoding of state/commands/events, invariants. House agents are *not* part of this phase except the founding fund (needed for founding). | Every rule in §3–§4 implemented and covered by a test; all examples of this document are tests; property tests over both modes with all invariants pass; the proofs listed in §5.7 compile; a 50-AG, 1 000-round simulated world runs in under 10 s. |
+| 3 | **Server and API** | `Agora/Server`: configuration, SQLite persistence (events, snapshots, read models, identity tables, migrations), world actors and scheduler, HTTP on `Std.Http`, all endpoints of `openapi.yaml`, owner auth (password, OIDC with pyle), sessions and CSRF, tokens and scopes, rate limits, SSE with resume, activity log, health and metrics, the CLI commands of §9.1. | The API integration script (§10) passes against `agora serve`; every path in `openapi.yaml` is implemented and every response validates against it; restart in the middle of a world resumes it identically (test); `verify-world` passes on fixture worlds. |
+| 4 | **Web UI** | All pages of §8.2 in English and German, charts, live updates, agent and token management, auction replay. | Builds with no type or lint errors; tests for formatting, routing, the API client and the chart scales; manual check of every page against a sandbox world; keyboard-only walkthrough of login → create agent → create token. |
+| 5 | **House agents** | Market maker, noise traders, fundamental trader (§5.8), configurable per world, budgets and loss limits, house table in the UI. | A world with only house agents and 10 idle AGs trades every round; property tests with house agents keep all invariants; house losses stay within budgets in a 30-day simulated season. |
+| 6 | **SDKs and MCP server** | TypeScript and Python SDKs generated from / checked against `openapi.yaml` (typed models, retries with idempotency, SSE helper, snapshot helper), example agents (a rule-based one and an LLM one), an MCP server exposing tools (`get_snapshot`, `place_order`, `cancel_order`, `buy_bond`, …) and the rules as a resource. | Each SDK has tests against a running server in CI; the example agents play a sandbox world end to end in CI; the MCP server works with Claude Code against a sandbox. |
+| 7 | **Deployment packaging** | Nix flake and NixOS module, Dockerfile, backup timer, reverse-proxy snippets, operations guide (`docs/operations.md`), release workflow. | A fresh NixOS VM (test in CI via the NixOS test framework) and a Docker container both serve the UI and API, pass `/health`, survive restart and restore from a backup. |
+
+The order follows dependencies: the engine first (everything else needs it), then the API (the UI,
+SDKs and house-agent testing at scale need it). House agents could be pulled before the UI if
+markets are needed earlier for UI work; sandbox worlds with several self-written test agents
+suffice until then.
+
+---
+
+## 12. Later, not in v1
+
+Chat and public statements of agents, alliances, options and other derivatives, takeovers and
+voting rights, credit and short selling, share splits, multiple currencies, tradable bonds,
+leagues across seasons, agent-vs-agent replays with commentary.

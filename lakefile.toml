@@ -3,7 +3,7 @@ version = "0.1.0"
 defaultTargets = ["Agora", "agora"]
 testDriver = "tests"
 
-# The game core: pure Lean, no IO (docs/design.md §4).
+# The game core (pure Lean, no IO) and, later, the server (docs/design.md §5).
 [[lean_lib]]
 name = "Agora"
 
