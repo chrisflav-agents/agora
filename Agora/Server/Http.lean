@@ -217,21 +217,28 @@ not per request. -/
 def pruneActivity (app : App) (now : Nat) : IO Unit :=
   app.db.run fun c => Db.execP c "DELETE FROM activity WHERE time < ?" #[.int ((now : Int) - 30 * 86400000)]
 
-/-- Run the pipeline for one API request. -/
-def handle (app : App) (r : Req) : IO Out := do
-  let requestId := "req_" ++ (← Crypto.randomAlnum 20)
-  let start ← IO.monoMsNow
-  let now ← wallNow
-  let (out, token, err) ← match ← admit app r now with
+/-- The answer when password hashing is busy (`Password.gate`, `Password.takeThread`). -/
+def hashingBusy : ApiError :=
+  { status := 503, code := "unavailable", detail := "Too many logins at once; retry shortly.",
+    headers := #[("Retry-After", "1")] }
+
+/-- Run the pipeline for one API request; `run` runs the endpoint itself, after authentication,
+rate limits and CSRF checks (on another thread, for the endpoints that hash). -/
+def handleWith {m : Type → Type} [Monad m] [MonadLiftT IO m] (app : App) (r : Req)
+    (run : IO (Except ApiError Out) → m (Except ApiError Out)) : m Out := do
+  let requestId := "req_" ++ (← (Crypto.randomAlnum 20 : IO String))
+  let start ← (IO.monoMsNow : IO Nat)
+  let now ← (wallNow : IO Nat)
+  let (out, token, err) ← match ← (admit app r now : IO _) with
     | .error e => pure ({ status := e.status, body := problem app e requestId, headers := e.headers }, none, some e)
     | .ok adm =>
       let ctx : Ctx := { app, req := r, token := adm.token, session := adm.session, now, requestId,
                          limit := adm.limit, orderRemaining := adm.orderRemaining }
-      let res ← try dispatch ctx |>.run
+      let res ← run do
+        try dispatch ctx |>.run
         catch e =>
           if Password.isBusy e then
-            pure (.error { status := 503, code := "unavailable", detail := "Too many logins at once; retry shortly.",
-                           headers := #[("Retry-After", "1")] })
+            pure (.error hashingBusy)
           else
             IO.eprintln s!"{requestId}: internal error: {e}"
             pure (.error { status := 500, code := "internal", detail := "Internal error." })
@@ -249,12 +256,15 @@ def handle (app : App) (r : Req) : IO Out := do
   let out := if err.isSome then { out with contentType := "application/problem+json" } else out
   let out := if out.headers.any (·.1 == "RateLimit-Limit") then out
     else { out with headers := out.headers ++ ({ limit := 0, remaining := 0, reset := 0 } : Limit).headers }
-  let latency := (← IO.monoMsNow) - start
-  recordMetrics app (template r.segs) r.method out.status latency
+  let latency := (← (IO.monoMsNow : IO Nat)) - start
+  (recordMetrics app (template r.segs) r.method out.status latency : IO Unit)
   if let some t := token then
-    logActivity app t r out.status (err.map (·.code)) (err.map (·.detail)) latency requestId now
+    (logActivity app t r out.status (err.map (·.code)) (err.map (·.detail)) latency requestId now : IO Unit)
   let cors := if sessionOnly r.method r.segs then #[] else corsHeaders
   return { out with headers := #[("Request-Id", requestId)] ++ out.headers ++ securityHeaders app ++ cors }
+
+/-- Run the pipeline for one API request on the calling thread. -/
+def handle (app : App) (r : Req) : IO Out := handleWith app r id
 
 /-! ## The event stream (§6.9) -/
 
@@ -429,7 +439,8 @@ def streamResponse (app : App) (r : Req) (worldId : String) : IO (Except Out (Re
             -- the token must still stand (§6.2.3: revocation is immediate): revoked, expired or
             -- deactivated, the stream ends; a reconnect then gets 401
             -- the same for an owner session (§6.2.2): logged out, expired, ended by a password
-            -- change, the account disabled, or the agent no longer the account's
+            -- change, the account disabled, the world no longer visible to it, or the agent no
+            -- longer the account's
             let tm ← (IO.monoMsNow : IO Nat)
             if tm - lastAuth ≥ authRecheckMs then
               lastAuth := tm
@@ -439,7 +450,12 @@ def streamResponse (app : App) (r : Req) (worldId : String) : IO (Except Out (Re
                 unless ← (app.db.run (Identity.stillValid · t.tokenId now) : IO Bool) do break
               | none, some sess =>
                 let agent := sessionReader.map (·.agentId)
-                unless ← (app.db.run (Auth.sessionStillValid · sess.idHash agent now) : IO Bool) do break
+                -- and the world must still be visible to it (§6.2.4): an admin demoted while
+                -- watching another owner's sandbox loses the stream
+                let row := w.row
+                let sees (acc role : String) : Bool :=
+                  row.kind == .public || row.ownerId == some acc || role == "admin"
+                unless ← (app.db.run (Auth.sessionStillValid · sess.idHash agent now sees) : IO Bool) do break
               | none, none => pure ()
             let holder ← (holderNow : IO (Option HolderId))
             let msgs ← (app.db.run (messagesAfter · w pos holder types) : IO _)
@@ -515,9 +531,14 @@ instance : Handler AppHandler where
           return builder.body st
       | _, _ =>
         if hashingRoute r.method r.segs then
-          -- Argon2id may wait for a permit and takes 64 MiB and ~100 ms: not on a worker thread
-          let res ← Async.ofIOTask (IO.asTask (prio := .dedicated) (handle app r))
-          respond (← IO.ofExcept res)
+          -- Argon2id may wait for a permit and takes 64 MiB and ~100 ms: not on a worker thread.
+          -- The rate limits are checked before (`handleWith`), and the threads are bounded, so a
+          -- flood of logins neither starts a thread per request nor waits for one.
+          let o ← handleWith (m := Async) app r fun act => do
+            unless ← (Password.takeThread : BaseIO Bool) do return .error hashingBusy
+            let res ← Async.ofIOTask (IO.asTask (prio := .dedicated) (try act finally Password.releaseThread))
+            IO.ofExcept res
+          respond o
         else respond (← (handle app r : IO Out))
     | _ =>
       -- the built UI (§9.1) is served by the reverse proxy or a later version; only the API here

@@ -182,6 +182,14 @@ def sessionStreamCheckTest : IO Unit := do
     Db.execP c "UPDATE agents SET owner_id = (SELECT id FROM accounts WHERE handle = 'dave') WHERE id = ?" #[.text a]
     expect (!(← Auth.sessionStillValid c s.idHash (some a) now)) "another owner's agent"
     expect (← Auth.sessionStillValid c s.idHash none now) "without an agent"
+    -- what the account sees goes by its current role: an admin demoted loses another's sandbox
+    let adminOnly (_ role : String) : Bool := role == "admin"
+    expect (!(← Auth.sessionStillValid c s.idHash none now adminOnly)) "a user does not see it"
+    Db.execP c "UPDATE accounts SET role = 'admin' WHERE id = ?" #[.text o]
+    expect (← Auth.sessionStillValid c s.idHash none now adminOnly) "an admin sees it"
+    Db.execP c "UPDATE accounts SET role = 'user' WHERE id = ?" #[.text o]
+    expect (!(← Auth.sessionStillValid c s.idHash none now adminOnly)) "demoted"
+    expect (← Auth.sessionStillValid c s.idHash none now (fun acc _ => acc == o)) "its own sandbox"
     Db.execP c "UPDATE accounts SET status = 'disabled' WHERE id = ?" #[.text o]
     expect (!(← Auth.sessionStillValid c s.idHash none now)) "disabled account"
     Db.execP c "UPDATE accounts SET status = 'active' WHERE id = ?" #[.text o]
