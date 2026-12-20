@@ -49,15 +49,16 @@ def log (level msg : String) : IO Unit := do
 def serve (config : Config) : IO Unit := do
   let db ← Db.openMigrated config.databasePath
   let app ← newApp config db
-  startWorlds app
-  -- worlds created by `agora world create` while the server runs
-  let _ ← IO.asTask (prio := .dedicated) do
-    while true do
-      IO.sleep 2000
-      try startWorlds app catch e => log "error" s!"loading worlds: {e}"
-  log "info" s!"agora {Agora.version} listening on {config.listen}"
   Std.Async.Async.block do
+    -- listen first: a second server on the same database fails here, before it runs any world
     let server ← serveHttp app
+    (startWorlds app : IO Unit)
+    -- worlds created by `agora world create` while the server runs
+    let _ ← (IO.asTask (prio := .dedicated) do
+      while true do
+        IO.sleep 2000
+        try startWorlds app catch e => log "error" s!"loading worlds: {e}" : IO _)
+    (log "info" s!"agora {Agora.version} listening on {config.listen}" : IO Unit)
     server.waitShutdown
 
 /-! ## Command line -/
