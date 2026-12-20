@@ -72,14 +72,36 @@ def agentCommands (s : WorldState) (i : Nat) (t : Time) (gen : Gen) : Array Enve
     out := out.push (env (.retireShares me 100))
   return (out, gen)
 
-/-- Run the world; returns the time spent in `step` (ms), the rounds cleared, the accepted
-commands and the final state. -/
-def run : IO (Nat × Nat × Nat × WorldState) := do
+/-- What the world did, beyond the time it took. -/
+structure Counts where
+  /-- accepted commands of the AGs -/
+  accepted : Nat := 0
+  /-- `Fill` events -/
+  fills : Nat := 0
+  /-- accepted dividends, issues and retirements -/
+  corporate : Nat := 0
+  /-- accepted bond purchases and early redemptions -/
+  bonds : Nat := 0
+
+def Counts.countFills (c : Counts) (es : Array Event) : Counts :=
+  { c with fills := c.fills + (es.filter fun e => e.body matches .fill ..).size }
+
+def Counts.record (c : Counts) (cmd : Command) (es : Array Event) : Counts :=
+  let c := { c with accepted := c.accepted + 1 }
+  let c := match cmd with
+    | .declareDividend .. | .issueShares .. | .retireShares .. => { c with corporate := c.corporate + 1 }
+    | .buyBond .. | .redeemBond .. => { c with bonds := c.bonds + 1 }
+    | _ => c
+  c.countFills es
+
+/-- Run the world; returns the time spent in `step` (ms), the rounds cleared, what happened and
+the final state. -/
+def run : IO (Nat × Nat × Counts × WorldState) := do
   let cfg : WorldConfig := { callConfig with endsAt := t0 + 56 * day }
   let some s0 := (WorldState.init cfg (t0 - day)).toOption | throw (IO.userError "config")
   let mut s := s0
   let mut ms := 0
-  let mut accepted := 0
+  let mut counts : Counts := {}
   let found (s : WorldState) (i : Nat) : Except Rejection (Array Event × WorldState) :=
     step s { time := t0 + i, actor := .agent s!"agt{i}" s!"own{i}",
              command := .foundCompany s!"agt{i}" s!"own{i}" s!"Company {i}" (symbolOf i) }
@@ -102,20 +124,26 @@ def run : IO (Nat × Nat × Nat × WorldState) := do
     let t := ← IO.monoNanosNow
     for e in envs do
       match step s e with
-      | .ok (_, s') => s := s'; accepted := accepted + 1
+      | .ok (es, s') => s := s'; counts := counts.record e.command es
       | .error _ => pure ()
     -- the round clears
     match step s { time := start + r * 600000 + 31000, actor := .system, command := .tick } with
-    | .ok (_, s') => s := s'
+    | .ok (es, s') => s := s'; counts := counts.countFills es
     | .error e => throw (IO.userError e.message)
     ms := ms + ((← IO.monoNanosNow) - t) / 1000000
-  return (ms, s.schedule.round - 1, accepted, s)
+  return (ms, s.schedule.round - 1, counts, s)
 
 def tests : List Test := [
   test "§11 performance: a 50-AG, 1 000-round world runs in under 10 s" do
-    let (ms, cleared, accepted, s) ← run
-    IO.println s!"  performance: {agCount} AGs, {cleared} rounds, {accepted} accepted commands, {s.seq} events: {ms} ms"
+    let (ms, cleared, c, s) ← run
+    IO.println (s!"  performance: {agCount} AGs, {cleared} rounds, {c.accepted} accepted commands " ++
+      s!"({c.corporate} corporate actions, {c.bonds} bond commands), {c.fills} fills, {s.seq} events: {ms} ms")
     expectEq cleared rounds "rounds cleared"
+    -- the world must really trade and use corporate actions and bonds, not just reject everything
+    expect (c.accepted ≥ rounds * agCount / 2) s!"only {c.accepted} commands accepted"
+    expect (c.fills ≥ 20000) s!"only {c.fills} fills"
+    expect (c.corporate ≥ 500) s!"only {c.corporate} corporate actions accepted"
+    expect (c.bonds ≥ 500) s!"only {c.bonds} bond commands accepted"
     match Invariants.check s with
     | .error e => throw (IO.userError s!"invariant violated at the end: {e}")
     | .ok () => pure ()

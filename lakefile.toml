@@ -19,3 +19,10 @@ root = "Main"
 [[lean_exe]]
 name = "tests"
 root = "AgoraTests.Main"
+
+# SQLite (docs/design.md §5.9): the binding maintained under leanprover/, which bundles the
+# SQLite amalgamation. Pinned to the release for our toolchain.
+[[require]]
+name = "leansqlite"
+git = "https://github.com/leanprover/leansqlite"
+rev = "v4.37.0"

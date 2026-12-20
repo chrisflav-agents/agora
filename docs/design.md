@@ -402,7 +402,9 @@ All corporate actions are commands of the AG's agent (scope `trade`).
   holders count the dividend cash once, not also in the value of the share, whichever branch
   of §3.4.1 produces the new mark. Example: stored mark 800 (too little volume for a new VWAP),
   `BVPS_prev` 1 000, dividend 300: the mark becomes 500 and `BVPS_prev` 700, so `v = 500`; a
-  holder's share value drops by 300, exactly the cash it received.
+  holder's share value drops by 300, exactly the cash it received. A dividend larger than the mark is
+  intended to floor the mark at 1 cent: holders keep the whole dividend in cash while their shares
+  count for almost nothing, so paying out more than the market values the share is no loss to them.
 - At most one pending dividend per AG; at most one dividend per world day (between two world-day
   boundaries).
 
@@ -1343,7 +1345,9 @@ auction clearings, arranging the season's final closing auction (§3.11), market
 world-day boundary, house turns, the end of the season. Valuation points are part of the work that
 triggers them: after the clearing of a call round or of an auction (after its `ioc` orders
 expired), and at the day boundary in continuous mode (after `day` orders expired); a valuation
-point first pays the pending dividends (their record point), then values every holder. A step whose decisions drew random numbers ends with one `PrngAdvanced` event carrying the
+point first pays the pending dividends (their record point), then values every holder.
+
+A step whose decisions drew random numbers ends with one `PrngAdvanced` event carrying the
 new PRNG state.
 
 `decide` returns `Except Rejection (Array Event)`; a `Rejection` carries a stable error code
@@ -1389,7 +1393,9 @@ released}` (gross and tax per holder; its `apply` makes the ex-dividend adjustme
 reasons `liquidation` and `cashInLieu`, `BondBought {holder, bond}`, `BondRedeemed {holder, bondId,
 reason, amount}`, `LowNavDaysCounted {symbol, days}`, `CompanyLiquidated {symbol, forced}` (step 4
 of §3.10; the transfers before it are their own events), `SeasonClosing {schedule}` (the final
-closing auction of a continuous season, §3.11) and `WorldEnded`. An event's fields are at the top level of its JSON object next to `seq`, `time`,
+closing auction of a continuous season, §3.11) and `WorldEnded`.
+
+An event's fields are at the top level of its JSON object next to `seq`, `time`,
 `type` and `v`.
 
 ### 5.6 Time and randomness
@@ -1574,6 +1580,16 @@ the events after it. `agora verify-world <id>` replays a world from its first ev
 result with every snapshot (and re-decides the stored commands, comparing events), which is also a
 CI test on fixture worlds.
 
+*Clarification:* the read models and the event stream are derived from events by one pure
+projection (state before, event, state after), run in the write transaction and again by
+`rebuild-read-models`. The engine numbers auction clearings per instrument, so an auction id names
+the clearing of one instrument and an `Auction` of the API has one instrument; candles are computed
+from the `executions` read model when requested. The messages of the event stream are rows of a
+`stream` table (world, `seq`, `k`, visibility), written in the same transaction and pruned after 24
+hours, so a stream resumes across restarts. A command whose decision produces no events (a `tick`
+with nothing due) is not stored. The remembered idempotency keys live 24 hours from their first
+use.
+
 ### 5.10 Runtime
 
 - One **world actor** (a dedicated Lean task) per open world owns the `WorldState` and consumes a
@@ -1582,6 +1598,15 @@ CI test on fixture worlds.
   values, so readers never block the writer) or the read models.
 - A **scheduler** per world actor waits for `min(nextDeadline, next command)`.
 - **Ended** and **scheduled** worlds have no actor; their reads come from the database.
+
+*Clarification:* the actor is a lock per world rather than a channel: a request decides its
+command on the current state while holding the world's lock, persists it, publishes the new state
+and releases the lock, so commands of one world are serialised and a reader never waits. Every world
+has an actor in memory (also ended ones, for their reads); only wall and scaled clocks get a
+scheduler. A scaled sandbox clock starts at the world's creation (`createdAt = startsAt`, so the
+world opens at once): the server needs the correspondence of wall and world time before the world
+opens to know when that is. The server binds its port before it starts any actor, so a second
+server on the same database fails before it writes.
 
 ---
 
@@ -1647,7 +1672,7 @@ in the same change that notices it.
   must lie in the future and at most `limits.tokenMaxDays` (default 365) days ahead; without it
   the token expires after that maximum (`400 invalid_request` otherwise). The secret is
   returned **once**; the server stores `SHA-256(secret)` (the secret is 256 random bits, so a fast
-  hash is sufficient), plus a display prefix.
+  hash is sufficient), plus a display prefix (`agora_<tokenId>`, without any character of the secret).
 - Format: `agora_<tokenId>_<secret>`, e.g. `agora_tok_3kq9…_7fz2…`, with lowercase base32 parts
   (no padding), so leaked tokens are easy to find with secret scanners.
 - Scopes: `read` (all GETs of the agent's own data, private stream events), `trade` (orders,
@@ -1659,6 +1684,11 @@ in the same change that notices it.
 - Revocation (`DELETE /agents/{agentId}/tokens/{tokenId}`) is immediate. At most 10 active tokens
   per agent. `lastUsedAt` is shown to the owner.
 - In paths, `{agentId}` may be `me`, meaning the token's agent.
+
+*Clarification:* a request with an `Authorization` header whose token is unknown, expired or
+revoked answers `401 unauthenticated` on every endpoint, public ones included (a client should
+learn that its token stopped working rather than silently see less). Until the owner-facing
+endpoints exist, owners, agents and tokens are created with the command line (§9.1).
 
 #### 6.2.4 Authorization rules
 
@@ -1872,6 +1902,12 @@ the server's public URL; the documentation page for each code is part of the API
 | 500 | `internal` |
 | 503 | `unavailable` (database or world actor not available; retry with backoff) |
 
+*Clarification:* every operation can answer `429`; operations with query parameters or a body can
+answer `400`; operations accepting a token can answer `401`; operations with a body can answer
+`413` and `415`. `docs/openapi.yaml` declares these. `DELETE …/orders` during the cancel lock of a
+call round answers `409 cancel_locked` for all the orders (nothing is cancelled), like the single
+cancel.
+
 ### 6.7 Pagination
 
 Lists that can grow use cursor pagination: `?limit=` (1–500, default 100) and `?cursor=`; the
@@ -1893,7 +1929,7 @@ with `Retry-After`:
 | per owner | 600 / min, burst 100 | owner (all agents + session) | `ownerRequestsPerMinute`, `ownerBurst` |
 | anonymous | 300 / min, burst 60 | client IP (behind `trustedProxies`, the forwarded address) | `anonymousRequestsPerMinute`, `anonymousBurst` |
 | login and registration | 10 / min, burst 5 | client IP, and separately the handle | `loginRequestsPerMinute`, `loginBurst` |
-| concurrent SSE streams | 3 per agent, 20 per IP | | `sseStreamsPerAgent`, `sseStreamsPerIp` |
+| concurrent SSE streams | 3 per agent, 20 per IP, 500 in total | | `sseStreamsPerAgent`, `sseStreamsPerIp`, `sseStreamsTotal` |
 
 Every response carries `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset` (seconds) for
 the tightest applicable bucket (IETF draft `RateLimit` header fields). Limits are server
@@ -1960,6 +1996,13 @@ replayed, whatever their visibility. Resuming is all or nothing:
 So a client never receives private messages without the public ones between them, or the other
 way round. The `seq` part lets a client that also polls REST (`Agora-World-Seq`) know which
 events it has already accounted for.
+
+*Clarification:* a subscriber without `Last-Event-ID` starts live at the current `seq`; a
+`Last-Event-ID` equal to the current position resumes with nothing to replay. `book` messages are
+derived from the committed state at most every 250 ms per stream for the symbols whose top five
+levels changed. To notice closed connections (and free their place in the stream limits of §6.8)
+the server sends an SSE comment line every second; clients ignore comment lines. `?types=` (a
+comma-separated list) restricts the message types.
 
 ### 6.10 Versioning
 
@@ -2130,6 +2173,15 @@ agora create-admin --config … <handle>         # bootstrap
 agora --version
 ```
 
+*Clarification:* until worlds and accounts can be managed through the API, the command line also
+has `agora owner add <handle> [--name …] [--admin]`, `agora agent add --owner <handle> <handle>`,
+`agora token create --agent <handle> --name <name> --scopes read,trade[,clock] [--days n]` (prints
+the token once), `agora token revoke <tokenId>` and `agora world create --file <world.json>
+[--owner <handle>]` (a `WorldCreate` document; a sandbox needs `--owner` and gets a generated id). A
+running server picks up new worlds within two seconds. `agora backup` writes the copy with SQLite's
+`VACUUM INTO`, which is consistent while the server runs (the binding has no wrapper for the online
+backup API).
+
 It listens on plain HTTP (default `127.0.0.1:8080`) behind a reverse proxy that terminates TLS
 (Caddy or nginx on the host). The UI (`web/dist`) is served from `server.uiDir` with long cache
 lifetimes for hashed assets and `no-cache` for `index.html`. SSE needs the proxy's response
@@ -2178,6 +2230,7 @@ loginRequestsPerMinute = 10       # per client IP and per handle
 loginBurst = 5
 sseStreamsPerAgent = 3
 sseStreamsPerIp = 20
+sseStreamsTotal = 500
 
 [metrics]
 listen = "127.0.0.1:9464"         # Prometheus; empty string disables
@@ -2191,6 +2244,10 @@ ownerTrading = false
 
 Worlds are not configured here: they are created through the API (admin UI), stored in the
 database, and survive restarts.
+
+*Clarification:* the `[auth]` section is validated already but used only once the owner-facing
+endpoints exist. `metrics.listen = ""` disables the metrics listener. Listen addresses are IPv4
+`address:port`.
 
 ### 9.3 Health and metrics
 
