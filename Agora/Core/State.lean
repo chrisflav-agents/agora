@@ -21,8 +21,8 @@ inductive HolderKind where
   | bank
   deriving Repr, BEq, Inhabited, DecidableEq
 
-/-- A central-bank bond (§3.7). Bonds are bought and redeemed from 2b on; the type is here so that
-holders do not change shape. -/
+/-- A central-bank bond (§3.7): a deposit at the bank with a fixed maturity and a rate fixed at
+purchase, in bps per world day, simple interest. -/
 structure Bond where
   id : BondId
   principal : Nat
@@ -38,7 +38,7 @@ structure Holder where
   /-- The owner of the agent controlling the holder; `none` for house funds and the bank. -/
   ownerId : Option OwnerId := none
   cash : Int := 0
-  /-- Cash set aside for open buy orders (and, from 2b on, declared dividends). -/
+  /-- Cash set aside for open buy orders and a declared, unpaid dividend (§3.2). -/
   reservedCash : Int := 0
   positions : TreeMap Symbol Nat := {}
   reservedShares : TreeMap Symbol Nat := {}
@@ -68,14 +68,16 @@ inductive CompanyStatus where
   | liquidated
   deriving Repr, BEq, Inhabited, DecidableEq
 
-/-- A declared, unpaid dividend (§3.6.1; used from 2b on). -/
+/-- A declared, unpaid dividend (§3.6.1). `reservedCents = perShareCents · outstanding`, which
+stays frozen until the record point. -/
 structure PendingDividend where
   perShareCents : Nat
   declaredAt : Time
   reservedCents : Nat
   deriving Repr, BEq, Inhabited
 
-/-- An AG (§3.3). The valuation fields (`mark`, `bvpsPrev`, …) start at `P₀`. -/
+/-- An AG (§3.3). The valuation fields (`mark`, `bvpsPrev`, `nav`, `score`) are those of the last
+valuation point (§3.4); a new AG starts at `P₀`, its starting cash and break-even. -/
 structure Company where
   symbol : Symbol
   name : String
@@ -89,13 +91,84 @@ structure Company where
   disqualified : Bool := false
   mark : Nat
   bvpsPrev : Int
+  /-- NAV at the last valuation point (§3.4.2). -/
+  nav : Int
+  /-- Score at the last valuation point, in bps (§3.5); frozen once the AG is liquidated. -/
+  score : Int := 10000
   cumDividendsPerShare : Nat := 0
   pendingDividend : Option PendingDividend := none
+  /-- When the AG last declared a dividend: at most one per world day (§3.6.1). -/
+  lastDividendAt : Option Time := none
   /-- `(time, quantity)` of every issue in the trailing 7-day window (§3.6.2). -/
   issueHistory : Array (Time × Nat) := #[]
+  /-- Consecutive world-day boundaries with a NAV below the liquidation floor (§3.10). -/
   lowNavDays : Nat := 0
   /-- Shares the founding fund has sold so far (§3.3). -/
   ipoSold : Nat := 0
+  liquidatedAt : Option Time := none
+  deriving Repr, BEq, Inhabited
+
+/-- A holder with at least 3 % of an AG's issued shares, disclosed at valuation points (§3.10,
+§3.12). -/
+structure HoldingsNotice where
+  holder : HolderId
+  holderKind : HolderKind
+  quantity : Nat
+  shareBps : Nat
+  deriving Repr, BEq, Inhabited
+
+/-- One AG's figures at a valuation point (§3.4). -/
+structure CompanyValuation where
+  symbol : Symbol
+  mark : Nat
+  bvps : Int
+  nav : Int
+  score : Int
+  outstanding : Nat
+  notices : Array HoldingsNotice := #[]
+  deriving Repr, BEq, Inhabited
+
+/-- One row of the world leaderboard (§3.5). `rank = none` for liquidated and disqualified AGs. -/
+structure LeaderboardEntry where
+  rank : Option Nat
+  symbol : Symbol
+  agentId : AgentId
+  ownerId : OwnerId
+  score : Int
+  nav : Int
+  bvps : Int
+  mark : Nat
+  /-- `mark · outstanding`, informational only. -/
+  marketCap : Int
+  cumDividendsPerShare : Nat
+  status : CompanyStatus
+  disqualified : Bool
+  deriving Repr, BEq, Inhabited
+
+/-- One row of the owner leaderboard: an owner's best-ranked AG (§3.5). -/
+structure OwnerEntry where
+  rank : Nat
+  ownerId : OwnerId
+  symbol : Symbol
+  score : Int
+  deriving Repr, BEq, Inhabited
+
+/-- One row of the unranked house table (§3.5). -/
+structure HouseEntry where
+  holder : HolderId
+  nav : Int
+  cash : Int
+  deriving Repr, BEq, Inhabited
+
+/-- The result of the last valuation point (§3.4, §3.5): every AG's figures, the leaderboard,
+the owner table and the house table. `final` once the season has ended (§3.11). -/
+structure Valuation where
+  asOf : Time := 0
+  final : Bool := false
+  companies : Array CompanyValuation := #[]
+  leaderboard : Array LeaderboardEntry := #[]
+  owners : Array OwnerEntry := #[]
+  house : Array HouseEntry := #[]
   deriving Repr, BEq, Inhabited
 
 inductive Side where
@@ -269,7 +342,16 @@ structure Schedule where
   nextDay : Time := 0
   /-- Continuous mode: the next house turn (§5.8). -/
   nextHouseTurn : Time := 0
+  /-- Continuous mode: the final closing auction of the season has been arranged (§3.11); no
+  further opening auction starts. -/
+  finalClose : Bool := false
   deriving Repr, BEq, Inhabited
+
+/-- Index key of bond maturities (§3.7): bonds mature in `(maturesAt, id)` order. -/
+structure MaturityKey where
+  maturesAt : Time
+  bond : BondId
+  deriving Repr, BEq, Ord, Inhabited
 
 structure IdCounters where
   order : Nat := 1
@@ -301,6 +383,10 @@ structure WorldState where
   /-- The speed-bump queue. -/
   pending : TreeMap PendingKey PendingAction := {}
   schedule : Schedule := {}
+  /-- Every unredeemed bond by maturity, with its holder. -/
+  maturities : TreeMap MaturityKey HolderId := {}
+  /-- The last valuation point (§3.4, §3.5). -/
+  valuation : Valuation := {}
   nextIds : IdCounters := {}
   deriving Inhabited
 

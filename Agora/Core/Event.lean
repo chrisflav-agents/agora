@@ -25,7 +25,27 @@ inductive TransferReason where
   | grant
   | orderFee
   | houseBudget
+  /-- §3.10 step 3: a holder's share of a liquidated AG's cash, or a remainder to the bank. -/
+  | liquidation
+  /-- §3.10 step 3: the bank pays the value at `v Y` instead of shares a holder may not receive. -/
+  | cashInLieu
   deriving Repr, BEq, Inhabited, DecidableEq
+
+/-- Why a bond was redeemed (§3.7, §3.10). The API's `Bond.status` names them `matured`,
+`redeemedEarly` and `liquidated`. -/
+inductive RedemptionReason where
+  | matured
+  | early
+  | liquidation
+  deriving Repr, BEq, Inhabited, DecidableEq
+
+/-- One holder's dividend (§3.6.1): `gross = perShareCents · position`, of which `tax` goes to
+the bank. -/
+structure DividendPayment where
+  holder : HolderId
+  gross : Nat
+  tax : Nat
+  deriving Repr, BEq, Inhabited
 
 inductive AuctionKind where
   | call
@@ -61,7 +81,37 @@ inductive EventBody where
   | holderFrozen (holder : HolderId) (reason : String)
   | holderUnfrozen (holder : HolderId)
   | cashTransferred (src dst : HolderId) (amount : Nat) (reason : TransferReason)
+  /-- New shares of `symbol` delivered to `to`: the initial shares to the founding fund, or an
+  issue as treasury shares (`to = symbol`, §3.6.2), which counts toward the 7-day limit. -/
   | sharesIssued (symbol : Symbol) (quantity : Nat) (to : HolderId)
+  /-- Treasury shares cancelled (§3.6.3). -/
+  | sharesRetired (symbol : Symbol) (quantity : Nat)
+  /-- Shares moved between holders outside the market (liquidation in kind, §3.10). -/
+  | sharesTransferred (src dst : HolderId) (symbol : Symbol) (quantity : Nat)
+  /-- A bond bought from the bank: the principal moves to the bank (§3.7). -/
+  | bondBought (holder : HolderId) (bond : Bond)
+  /-- The bank pays `amount` for a bond, which leaves the holder (§3.7). -/
+  | bondRedeemed (holder : HolderId) (bondId : BondId) (reason : RedemptionReason) (amount : Nat)
+  /-- `perShareCents · outstanding` reserved until the record point (§3.6.1). -/
+  | dividendDeclared (symbol : Symbol) (dividend : PendingDividend)
+  /-- The record point of a dividend (§3.6.1): the payer's reservation `released` is paid out as
+  `payments`, the withholding tax goes to the bank, and the AG's `BVPS_prev`, stored mark,
+  reference prices and the executions of its mark window are lowered by `perShareCents` (to at
+  least 1 cent; reference prices rounded down to the tick grid). -/
+  | dividendPaid (symbol : Symbol) (perShareCents : Nat) (payments : Array DividendPayment)
+      (released : Nat)
+  /-- The count of consecutive day boundaries below the liquidation floor changed (§3.10). -/
+  | lowNavDaysCounted (symbol : Symbol) (days : Nat)
+  /-- The last step of a liquidation (§3.10 step 4): all positions in `symbol` are cancelled and
+  the AG is delisted. -/
+  | companyLiquidated (symbol : Symbol) (forced : Bool)
+  /-- A valuation point (§3.4): every AG's figures, the leaderboard and the house table. -/
+  | valuationComputed (valuation : Valuation)
+  /-- Continuous mode (§3.11 step 1): the final closing auction is arranged (`schedule`, if the
+  market is trading), and no opening auction follows. -/
+  | seasonClosing (schedule : Option ScheduleUpdate)
+  /-- `endsAt` reached (§3.11): the world is read-only. -/
+  | worldEnded
   /-- The order as accepted: `pending` (speed bump running) or `open`, with its reservation. -/
   | orderAccepted (order : Order)
   | orderActivated (orderId : OrderId)

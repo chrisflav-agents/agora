@@ -43,11 +43,13 @@ deriving instance ToJson, FromJson for MatchingMode, WorldKind, ClockMode, Clock
   ContinuousConfig, MatchingConfig, BondRate, EconomicsConfig, RulesConfig, MarketMakerConfig,
   NoiseTradersConfig, FundamentalConfig, HouseConfig, SandboxConfig, ConfigPatch, WorldConfig
 deriving instance ToJson, FromJson for HolderKind, Bond, Holder, CompanyStatus, PendingDividend,
-  Company, Side, OrderType, TimeInForce, OrderStatus, Order, Phase, BookKey, Execution,
+  Company, HoldingsNotice, CompanyValuation, LeaderboardEntry, OwnerEntry, HouseEntry, Valuation,
+  MaturityKey, Side, OrderType, TimeInForce, OrderStatus, Order, Phase, BookKey, Execution,
   VolatilityAuction, Instrument, WorldStatus, BumpKey, PendingKey, PendingAction, ClientKey,
   Schedule, IdCounters, WorldState
 deriving instance ToJson, FromJson for Actor, PlaceOrder, Command, Envelope, ErrorCode
-deriving instance ToJson, FromJson for CancelReason, TransferReason, AuctionKind, CurvePoint,
+deriving instance ToJson, FromJson for CancelReason, TransferReason, RedemptionReason,
+  DividendPayment, AuctionKind, CurvePoint,
   ScheduleUpdate, EventBody
 
 /-- The current schema version of events. -/

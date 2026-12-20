@@ -1,5 +1,6 @@
 import Agora.Core.Command
 import Agora.Core.Book
+import Agora.Core.Schedule
 
 /-!
 # Order validation (§4.2) and the rules against abuse (§3.9)
@@ -84,6 +85,9 @@ def validateOrder (s : WorldState) (now : Time) (p : PlaceOrder) : Except Reject
   if s.sameOwnerRestricted p.holder p.symbol then
     reject .sameOwnerDealing "AGs of the same owner cannot trade each other's shares" "symbol"
   let own := p.holder == p.symbol
+  -- outstanding shares stay fixed while a dividend is pending (§3.6.1)
+  if own && c.pendingDividend.isSome then
+    reject .dividendPending "no orders in the AG's own symbol while its dividend is pending" "symbol"
   if h.kind == .company && p.side == .buy && !own then
     let held := h.position p.symbol + s.openQty p.holder p.symbol .buy + p.quantity
     if held * 10000 > c.issued * cfg.rules.maxStakeBps then
@@ -127,9 +131,9 @@ def validateOrder (s : WorldState) (now : Time) (p : PlaceOrder) : Except Reject
            reservedCash, status := .open }
 
 /-- Whether cancels are locked in call mode (§4.6): from `scheduledAt − cancelLockSeconds` until
-the round has cleared. -/
+the round has cleared; never for a round after the season's last one. -/
 def cancelLocked (s : WorldState) (now : Time) : Bool :=
-  s.config.matching.mode == .call && s.status == .open &&
+  s.config.matching.mode == .call && s.status == .open && s.callRoundRuns s.schedule.nextPhaseAt &&
     now ≥ s.schedule.nextPhaseAt - s.config.matching.call.cancelLockSeconds * 1000
 
 end WorldState

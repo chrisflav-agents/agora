@@ -164,7 +164,7 @@ def Coverage.addEvents (c : Coverage) (es : Array Event) : Coverage := Id.run do
     | .fill .. => c := { c with fills := c.fills + 1 }
     | _ => pure ()
     match e.body with
-    | .orderCancelled .. | .prngAdvanced .. => pure ()
+    | .orderCancelled .. | .prngAdvanced .. | .valuationComputed .. | .dividendPaid .. => pure ()
     | b => cause := some b
   return c
 

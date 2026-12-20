@@ -1,5 +1,6 @@
 import Agora.Core.Event
 import Agora.Core.Book
+import Agora.Core.Bonds
 
 /-!
 # Applying events (§5.1, §5.5)
@@ -79,8 +80,70 @@ def applyBody (s : WorldState) (time : Time) : EventBody → WorldState
     let s := s.modifyHolder src fun h => { h with cash := h.cash - amt }
     s.modifyHolder dst fun h => { h with cash := h.cash + amt }
   | .sharesIssued sym qty to =>
-    let s := s.modifyCompany sym fun c => { c with issued := c.issued + qty }
+    let week : Int := 7 * s.config.dayMs
+    let s := s.modifyCompany sym fun c =>
+      { c with issued := c.issued + qty,
+               issueHistory := if to == sym then
+                   (c.issueHistory.filter (·.1 > time - week)).push (time, qty)
+                 else c.issueHistory }
     s.modifyHolder to fun h => h.setPosition sym (h.position sym + qty)
+  | .sharesRetired sym qty =>
+    let s := s.modifyCompany sym fun c => { c with issued := c.issued - qty }
+    s.modifyHolder sym fun h => h.setPosition sym (h.position sym - qty)
+  | .sharesTransferred src dst sym qty =>
+    let s := s.modifyHolder src fun h => h.setPosition sym (h.position sym - qty)
+    s.modifyHolder dst fun h => h.setPosition sym (h.position sym + qty)
+  | .bondBought h b =>
+    let s := s.modifyHolder h fun x => { x with cash := x.cash - b.principal,
+                                                bonds := x.bonds.insert b.id b }
+    let s := s.modifyHolder HolderId.bank (Holder.creditCash b.principal)
+    { s with maturities := s.maturities.insert ⟨b.maturesAt s.config.dayMs, b.id⟩ h,
+             nextIds := { s.nextIds with bond := max s.nextIds.bond (b.id + 1) } }
+  | .bondRedeemed h id _ amt =>
+    let s := match (s.holder h).bonds.get? id with
+      | some b => { s with maturities := s.maturities.erase ⟨b.maturesAt s.config.dayMs, b.id⟩ }
+      | none => s
+    let s := s.modifyHolder h fun x => { x with cash := x.cash + amt, bonds := x.bonds.erase id }
+    s.modifyHolder HolderId.bank fun x => { x with cash := x.cash - amt }
+  | .dividendDeclared sym d =>
+    let s := s.modifyCompany sym fun c =>
+      { c with pendingDividend := some d, lastDividendAt := some d.declaredAt }
+    s.modifyHolder sym fun h => { h with reservedCash := h.reservedCash + (d.reservedCents : Int) }
+  | .dividendPaid sym d payments released =>
+    let total : Nat := payments.foldl (fun acc p => acc + p.gross) 0
+    let s := s.modifyHolder sym fun h =>
+      { h with cash := h.cash - total, reservedCash := h.reservedCash - released }
+    let s := payments.foldl (init := s) fun s p =>
+      let s := s.modifyHolder p.holder fun h => { h with cash := h.cash + p.gross - p.tax }
+      s.modifyHolder HolderId.bank (Holder.creditCash p.tax)
+    -- the ex-dividend adjustment (§3.6.1)
+    let cut (x : Nat) : Nat := max 1 (x - d)
+    let s := s.modifyCompany sym fun c =>
+      { c with cumDividendsPerShare := c.cumDividendsPerShare + d, pendingDividend := none,
+               bvpsPrev := max 1 (c.bvpsPrev - d), mark := cut c.mark }
+    s.modifyInstrument sym fun i =>
+      { i with refPrice := roundDown (cut i.refPrice), staticRef := roundDown (cut i.staticRef),
+               closePrice := i.closePrice.map fun p => roundDown (cut p),
+               executions := i.executions.map fun e => { e with price := cut e.price } }
+  | .lowNavDaysCounted sym n => s.modifyCompany sym ({ · with lowNavDays := n })
+  | .companyLiquidated sym _ =>
+    let s := { s with holders := s.holders.map fun _ (h : Holder) => (h.setPosition sym 0).setReserved sym 0 }
+    s.modifyCompany sym fun c =>
+      { c with status := .liquidated, issued := 0, pendingDividend := none,
+               liquidatedAt := some time }
+  | .valuationComputed v =>
+    let s := { s with valuation := v }
+    v.companies.foldl (init := s) fun s cv =>
+      s.modifyCompany cv.symbol fun c =>
+        { c with mark := cv.mark, bvpsPrev := cv.bvps, nav := cv.nav, score := cv.score }
+  | .seasonClosing sch =>
+    let sc := s.schedule
+    let sc := match sch with
+      | some u => { sc with marketPhase := u.phase, round := u.round, nextPhaseAt := u.nextPhaseAt,
+                            clearAt := none }
+      | none => sc
+    { s with schedule := { sc with finalClose := true } }
+  | .worldEnded => { s with status := .ended }
   | .orderAccepted o =>
     let s := s.modifyHolder o.holder fun h =>
       match o.side with

@@ -3,6 +3,8 @@ import Agora.Core.Rules
 import Agora.Core.Continuous
 import Agora.Core.Schedule
 import Agora.Core.Auction
+import Agora.Core.Corporate
+import Agora.Core.Valuation
 
 /-!
 # Deciding commands (§5.1, §5.4)
@@ -250,6 +252,91 @@ def ipoTurnFor (sym : Symbol) : M Unit := do
 def houseTurn : M Unit := do
   for sym in (← state).companies.keys do ipoTurnFor sym
 
+/-! ## Valuation points, dividends, bonds and liquidation (§3.4, §3.6.1, §3.7, §3.10) -/
+
+/-- The record point of a pending dividend (§3.6.1): every holder other than the AG receives
+`perShareCents · position` minus the withholding tax (none for the bank, which would pay it to
+itself); `apply` makes the ex-dividend adjustment. -/
+def payDividend (sym : Symbol) : M Unit := do
+  let s ← state
+  let some c := s.company? sym | return
+  let some d := c.pendingDividend | return
+  let taxBps := s.config.economics.dividendTaxBps
+  let payments := s.holders.foldl (init := #[]) fun acc hid h =>
+    let p := h.position sym
+    if hid == sym || p == 0 then acc
+    else
+      let gross := d.perShareCents * p
+      acc.push { holder := hid, gross, tax := if hid == HolderId.bank then 0 else bpsCeil gross taxBps }
+  emit (.dividendPaid sym d.perShareCents payments d.reservedCents)
+
+/-- A valuation point (§3.4): pending dividends are paid first (their record point), then every
+holder is valued. -/
+def valuationPoint (final : Bool := false) : M Unit := do
+  for (sym, c) in (← state).companies do
+    if c.pendingDividend.isSome then payDividend sym
+  let s ← state
+  emit (.valuationComputed (Valuation.compute s (← now) final))
+
+/-- A bond reached its maturity: the bank pays principal and interest (§3.7). -/
+def matureBond (key : MaturityKey) (holder : HolderId) : M Unit := do
+  let s ← state
+  match (s.holder holder).bonds.get? key.bond with
+  | some b => emit (.bondRedeemed holder b.id .matured b.payout)
+  | none => pure ()
+
+/-- The liquidation of an AG, in one step (§3.10): its orders and the orders in its symbol are
+cancelled and its pending dividend is paid; its bonds are redeemed early; its cash and its shares
+of other AGs are distributed in kind to its shareholders pro rata, in ascending holder id (shares a
+holder may not receive under rules 1 and 2, or that would come back to their issuer, stay with the
+bank, which pays their value at `v Y` instead); remainders go to the bank; then its shares are
+cancelled and it is delisted. -/
+def liquidate (sym : Symbol) (forced : Bool) : M Unit := do
+  -- 1. orders, pending dividend
+  for o in (← state).orders.values do
+    if o.holder == sym || o.symbol == sym then cancelNow o .liquidation
+  payDividend sym
+  -- 2. bonds, with penalty
+  let s ← state
+  for b in (s.holder sym).bonds.values do
+    emit (.bondRedeemed sym b.id .liquidation (b.earlyAmount s.config.economics.earlyRedemptionPenaltyBps))
+  -- 3. distribution in kind
+  let s ← state
+  let x := s.holder sym
+  let total := s.outstanding sym
+  let cashX := x.cash.toNat
+  let holdings := x.positions.toList.filter (·.1 != sym)
+  let recipients := s.holders.toList.filter fun (hid, h) => hid != sym && h.position sym > 0
+  if total > 0 then
+    for (hid, h) in recipients do
+      let p := h.position sym
+      let c := cashX * p / total
+      if c > 0 then emit (.cashTransferred sym hid c .liquidation)
+      for (y, q) in holdings do
+        let n := q * p / total
+        if n == 0 then continue
+        let st ← state
+        let r := st.holder hid
+        let stakeBreach := match st.company? y with
+          | some cy => (r.position y + st.openQty hid y .buy + n) * 10000 > cy.issued * st.config.rules.maxStakeBps
+          | none => false
+        let blocked := hid == y ||
+          (r.kind == .company && (st.sameOwnerRestricted hid y || stakeBreach))
+        if blocked then
+          let v := match st.company? y with
+            | some cy => Valuation.valuationPrice cy.mark cy.bvpsPrev
+            | none => 0
+          emit (.sharesTransferred sym HolderId.bank y n)
+          if n * v > 0 then emit (.cashTransferred HolderId.bank hid (n * v) .cashInLieu)
+        else emit (.sharesTransferred sym hid y n)
+  -- remainders
+  let x := (← state).holder sym
+  if x.cash > 0 then emit (.cashTransferred sym HolderId.bank x.cash.toNat .liquidation)
+  for (y, q) in x.positions do
+    if y != sym then emit (.sharesTransferred sym HolderId.bank y q)
+  -- 4. cancel the shares, delist
+  emit (.companyLiquidated sym forced)
+
 /-! ## Scheduled work -/
 
 def scheduleNow (phase : Phase) (round : Nat) (next : Time) : ScheduleUpdate :=
@@ -317,10 +404,19 @@ def clearMarket : M Unit := do
         let prevClose := inst.closePrice.getD (((← state).company? sym).map (·.initialPrice)).get!
         if let some r := unbanded then startVolatility sym r.price prevClose
         else expireIoc sym
+    valuationPoint
     let st ← state
-    emit (.phaseChanged none (scheduleNow .continuous st.schedule.round
-      (st.nextDayOffset t ((m.closeSecondOfDay - m.closingAuctionSeconds) * 1000))))
-    for sym in listedSymbols (← state) do checkCrossed sym none
+    if st.schedule.finalClose then
+      -- the season's final closing auction follows at once (§3.11, Clarification)
+      emit (.phaseChanged none (scheduleNow .closingAuction st.schedule.round
+        (st.config.endsAt - m.randomEndSeconds * 1000)))
+      for (sym, i) in (← state).instruments do
+        if i.volatility.isSome then
+          emit (.phaseChanged (some sym) (scheduleNow .closingAuction st.schedule.round t))
+    else
+      emit (.phaseChanged none (scheduleNow .continuous st.schedule.round
+        (st.nextDayOffset t ((m.closeSecondOfDay - m.closingAuctionSeconds) * 1000))))
+      for sym in listedSymbols (← state) do checkCrossed sym none
     houseTurn
   | .closingAuction =>
     for sym in listedSymbols s do
@@ -328,6 +424,7 @@ def clearMarket : M Unit := do
       let some (band, _) := (← state).auctionBands sym | continue
       let _ ← clearInstrument .closing sym band
       expireIoc sym
+    valuationPoint
     let st ← state
     emit (.phaseChanged none (scheduleNow .closed st.schedule.round
       (st.nextDayOffset t ((m.openSecondOfDay - m.openingAuctionSeconds) * 1000))))
@@ -340,6 +437,7 @@ def clearMarket : M Unit := do
       let _ ← clearInstrument .call sym band
     for o in (← state).orders.values do
       if o.tif == .ioc && o.status == .open then cancelNow o .expired
+    valuationPoint
     let st ← state
     let n := st.schedule.round + 1
     emit (.phaseChanged none (scheduleNow .callAuction n (st.roundAt n)))
@@ -356,6 +454,7 @@ def clearVolatility (sym : Symbol) : M Unit := do
   let some va := (s.instrument? sym).bind (·.volatility) | return
   let _ ← clearInstrument .volatility sym (some va.band)
   expireIoc sym
+  valuationPoint
   checkCrossed sym (some va.band)
   houseTurn
 
@@ -375,12 +474,52 @@ def marketPhase : M Unit := do
     emit (.phaseChanged none (scheduleNow .openingAuction s.schedule.round
       (s.dayStartOf t + m.openSecondOfDay * 1000)))
 
-/-- The world-day boundary: `day` orders expire (§4.2). -/
+/-- The world-day boundary: `day` orders expire (§4.2); in continuous mode a valuation point
+(§3.4); AGs whose NAV is below `liquidationNavBps` of the starting cash at `liquidationDays`
+consecutive boundaries are liquidated (§3.10). In call mode the NAV is that of the last round's
+valuation point. -/
 def dayBoundary : M Unit := do
   let s ← state
   for o in s.orders.values do
     if o.tif == .day then cancelNow o .expired
   emit (.worldDayStarted s.schedule.nextDay (s.schedule.nextDay + s.config.dayMs))
+  if s.config.matching.mode == .continuous then valuationPoint
+  let s ← state
+  let floor := s.config.economics.startingCashCents * s.config.rules.liquidationNavBps
+  for (sym, c) in s.companies do
+    if c.status != .active then continue
+    let n := if c.nav * 10000 < floor then c.lowNavDays + 1 else 0
+    if n != c.lowNavDays then emit (.lowNavDaysCounted sym n)
+    if n ≥ s.config.rules.liquidationDays then liquidate sym true
+
+/-- Continuous mode (§3.11 step 1): if the market is trading or in an auction at
+`endsAt − closingAuctionSeconds − randomEndSeconds`, a final closing auction is scheduled at
+`endsAt − randomEndSeconds` (a running opening or closing auction whose end is not drawn yet
+becomes it; one whose end is drawn clears as drawn, and an opening auction is then followed by
+the final closing auction at once); otherwise no auction runs. No opening auction follows. -/
+def finalClose : M Unit := do
+  let s ← state
+  let finalAt := s.config.endsAt - s.config.matching.continuous.randomEndSeconds * 1000
+  let sch := s.schedule
+  let final : ScheduleUpdate := scheduleNow .closingAuction sch.round finalAt
+  match sch.marketPhase with
+  | .continuous =>
+    for (sym, i) in s.instruments do
+      if i.volatility.isSome then emit (.phaseChanged (some sym) final)
+    emit (.seasonClosing (some final))
+  | .openingAuction | .closingAuction =>
+    if sch.clearAt.isNone then
+      let next := if sch.marketPhase == .closingAuction then min sch.nextPhaseAt finalAt else finalAt
+      emit (.seasonClosing (some { final with nextPhaseAt := next }))
+    else emit (.seasonClosing none)
+  | _ => emit (.seasonClosing none)
+
+/-- `endsAt` (§3.11): open orders are cancelled, bonds stay (valued at their accrued value), a
+final valuation point freezes the leaderboard, and the world ends. -/
+def endSeason : M Unit := do
+  for o in (← state).orders.values do cancelNow o .seasonEnd
+  valuationPoint (final := true)
+  emit .worldEnded
 
 def continuousHouseTurn : M Unit := do
   houseTurn
@@ -410,6 +549,9 @@ def runDue : Due → M Unit
   | .marketPhase => marketPhase
   | .dayBoundary => dayBoundary
   | .houseTurn => continuousHouseTurn
+  | .matureBond k h => matureBond k h
+  | .finalClose => finalClose
+  | .endSeason => endSeason
 
 /-- Do everything due up to and including `target`, deadline by deadline. -/
 def advanceTo (target : Time) : M Unit := do
@@ -463,7 +605,7 @@ def foundCompany (env : Envelope) (agentId ownerId name sym : String) : ExceptT 
     lift (reject .amountLimit "the central bank's balance would exceed the amount limit")
   let p0 := cfg.initialPrice
   let c : Company := { symbol := sym, name, agentId, ownerId, foundedAt := t, initialPrice := p0,
-                       issued := 0, mark := p0, bvpsPrev := p0 }
+                       issued := 0, mark := p0, bvpsPrev := p0, nav := grant }
   emit (.companyFounded c)
   emit (.cashTransferred HolderId.bank sym grant .grant)
   emit (.sharesIssued sym cfg.economics.initialShares HolderId.ipo)
@@ -508,7 +650,16 @@ def freeze (h : HolderId) (reason : String) : ExceptT Rejection M Unit := do
   for o in s.ordersOf h do cancelNow o .freeze
   emit (.holderFrozen h reason)
 
+/-- Whether the actor is the agent of AG `sym`. -/
+def authorizeCompany (s : WorldState) (env : Envelope) (sym : Symbol) : Except Rejection Unit :=
+  match env.actor with
+  | .agent a _ => if s.agents.get? a == some sym then pure ()
+                  else reject .notFound "unknown AG" "company"
+  | _ => reject .forbidden "corporate actions are commands of the AG's agent"
+
 def command (env : Envelope) : ExceptT Rejection M Unit := do
+  if (← state).status == .ended && env.command != .tick then
+    lift (reject .worldNotOpen "the world has ended")
   match env.command with
   | .foundCompany a o n sym => foundCompany env a o n sym
   | .placeOrder p =>
@@ -518,6 +669,36 @@ def command (env : Envelope) : ExceptT Rejection M Unit := do
     acceptOrder o
   | .cancelOrder h id => cancelOrder env h id
   | .cancelAll h sym => cancelAll env h sym
+  | .buyBond h days principal =>
+    let s ← state
+    lift (authorizeCompany s env h)
+    let b ← lift (s.validateBuyBond (← now) h days principal)
+    emit (.bondBought h b)
+  | .redeemBond h id =>
+    let s ← state
+    lift (authorizeCompany s env h)
+    let b ← lift (s.validateRedeemBond h id)
+    emit (.bondRedeemed h id .early (b.earlyAmount s.config.economics.earlyRedemptionPenaltyBps))
+  | .declareDividend sym perShare =>
+    let s ← state
+    lift (authorizeCompany s env sym)
+    let d ← lift (s.validateDividend (← now) sym perShare)
+    emit (.dividendDeclared sym d)
+  | .issueShares sym qty =>
+    let s ← state
+    lift (authorizeCompany s env sym)
+    lift (s.validateIssue (← now) sym qty)
+    emit (.sharesIssued sym qty sym)
+  | .retireShares sym qty =>
+    let s ← state
+    lift (authorizeCompany s env sym)
+    lift (s.validateRetire sym qty)
+    emit (.sharesRetired sym qty)
+  | .liquidate sym confirm =>
+    let s ← state
+    lift (authorizeCompany s env sym)
+    lift (s.validateLiquidation sym confirm)
+    liquidate sym false
   | .tick => pure ()
   | .advanceClock to =>
     let s ← state
