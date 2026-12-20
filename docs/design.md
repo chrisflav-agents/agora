@@ -2175,6 +2175,14 @@ Sandbox worlds are for developing and testing agents.
 | `/sandboxes` | Create and manage sandbox worlds, manual clock controls. |
 | `/admin` | Pending accounts, worlds (create, adjust, halt/resume), fair-play report (§9.5). |
 
+*Clarification:* the API has no endpoint for past valuation points, so the score histories and
+`/w/{world}/replay` read the `ValuationComputed` events of the world's event log
+(`GET /worlds/{worldId}/events`): they are available where the log is (a public world once it has
+ended, admins, the creator of a sandbox) and say so elsewhere. The server's settings that the login
+page needs before any session exists (registration mode, OIDC provider, `debug.ownerTrading`)
+reach the UI through the `agora-config` meta tag of `index.html` (§9.1). `docs/ui.md` describes
+every page.
+
 ### 8.3 Debug view
 
 With `debug.ownerTrading = true` (never on the public server), `/agents/{id}` gets a minimal order
