@@ -7,8 +7,11 @@ import Agora.Core.Step
 for orders). `checkStep` tests what can only be seen across a step: fills balance and auction
 allocations follow §4.5, recomputed from the orders (I7), executions lie within the band in
 force and go to executable orders (I9), monotonic time and sequence (I10) and replay (I11).
-The tests run both after every step. I8's rules for corporate actions (retirements,
-liquidation distributions) are added with those actions.
+The tests run both after every step. I8 is checked on the state after every step, so it also
+covers what retirements and liquidation distributions do to other holders (§3.6.3, §3.10).
+Beyond the table of §5.7, `check` tests the bookkeeping of the later sections: bonds and their
+maturity index (§3.7), pending dividends (§3.6.1) and liquidated AGs (§3.10); `checkStep`
+recomputes every valuation point (§3.4, §3.5) independently of `Valuation.compute`.
 -/
 
 namespace Agora
@@ -105,6 +108,7 @@ def check (s : WorldState) : Except String Unit := do
   for (hid, h) in s.holders do
     if h.kind != .company then continue
     for (sym, c) in s.companies do
+      if c.status != .active then continue
       let pos := h.position sym
       let buys := s.openQty hid sym .buy
       if sym != hid then
@@ -125,6 +129,33 @@ def check (s : WorldState) : Except String Unit := do
       let p := s.partyOf o.holder
       ensure (!(os.any fun x => x.side != o.side && s.partyOf x.holder == p))
         s!"I8: two-sided orders of one party in {sym}"
+  -- bonds (§3.7): at most maxBonds per AG, every bond indexed by maturity under its holder
+  let mut bonds := 0
+  for (hid, h) in s.holders do
+    if h.kind == .company then
+      ensure (h.bonds.size ≤ cfg.rules.maxBonds) s!"§3.7: {hid} has {h.bonds.size} bonds"
+    for (id, b) in h.bonds do
+      ensure (b.id == id) s!"§3.7: bond {id} stored under the wrong id"
+      ensure (s.maturities.get? ⟨b.maturesAt cfg.dayMs, id⟩ == some hid)
+        s!"§3.7: bond {id} of {hid} is not in the maturity index"
+      bonds := bonds + 1
+  ensure (s.maturities.size == bonds) "§3.7: the maturity index lists bonds nobody holds"
+  for (sym, c) in s.companies do
+    -- pending dividends (§3.6.1): the reservation covers the frozen outstanding shares
+    if let some d := c.pendingDividend then
+      ensure (d.reservedCents == d.perShareCents * s.outstanding sym)
+        s!"§3.6.1: {sym}: dividend reservation {d.reservedCents} for {s.outstanding sym} shares"
+      ensure ((s.ordersOf sym).all (·.symbol != sym))
+        s!"§3.6.1: {sym} has orders in its own symbol while its dividend is pending"
+    -- liquidated AGs (§3.10): delisted, nothing left, no shares anywhere
+    if c.status == .liquidated then
+      let h := s.holder sym
+      ensure (c.issued == 0 && totalShares s sym == 0) s!"§3.10: shares of liquidated {sym} remain"
+      ensure (h.cash == 0 && h.reservedCash == 0 && h.positions.isEmpty && h.bonds.isEmpty)
+        s!"§3.10: liquidated {sym} still holds cash, shares or bonds"
+      ensure ((s.ordersOf sym).isEmpty && (s.ordersIn sym).isEmpty)
+        s!"§3.10: orders of or in liquidated {sym} remain"
+      ensure c.pendingDividend.isNone s!"§3.10: liquidated {sym} has a pending dividend"
 
 /-- §4.5 recomputed from the rule, independently of `Auction.allocate`: `allocs` gives `v`
 shares to one side's orders `exec` (those executable at the clearing price) by priority: complete
@@ -166,6 +197,73 @@ def checkAllocation (isBuy : Bool) (sym : Symbol) (exec : Array Auction.AOrder) 
       r := 0
   ensure (Auction.greedyTopUp isBuy exec v == 0)
     s!"I7: auction in {sym}: the {side} allocation needed a top-up of {Auction.greedyTopUp isBuy exec v}"
+
+/-- A valuation point recomputed from §3.4 and §3.5 on the state `s` it was computed on, written
+independently of `Valuation.compute`: per holder `cash + bonds + Σ_{X ≠ h} position · min(mark,
+BVPS_prev)`, BVPS, score, the leaderboard order with competition ranks, and that exactly the
+active, not disqualified AGs are ranked. -/
+def checkValuation (s : WorldState) (t : Time) (v : Valuation) : Except String Unit := do
+  ensure (v.asOf == t) "§3.4: valuation at the wrong time"
+  let cfg := s.config
+  for cv in v.companies do
+    let some c := s.company? cv.symbol | fail s!"§3.4: valuation of unknown {cv.symbol}"
+    if c.status != .active then
+      ensure (cv.score == c.score && cv.nav == c.nav && cv.bvps == c.bvpsPrev)
+        s!"§3.5: liquidated {cv.symbol} must keep its last figures"
+      continue
+    ensure (cv.mark == Valuation.markOf s c t) s!"§3.4.1: mark of {cv.symbol}"
+    let h := s.holder cv.symbol
+    let mut nav : Int := h.cash
+    for (_, b) in h.bonds do nav := nav + b.valueAt cfg.dayMs t
+    for (y, cy) in s.companies do
+      if y == cv.symbol || cy.status != .active then continue
+      let my := (v.companies.find? (·.symbol == y)).map (·.mark) |>.getD cy.mark
+      nav := nav + (h.position y : Int) * (min my cy.bvpsPrev.toNat : Nat)
+    ensure (cv.nav == nav) s!"§3.4.2: NAV of {cv.symbol} is {cv.nav}, recomputed {nav}"
+    let out := s.outstanding cv.symbol
+    ensure (cv.outstanding == out) s!"§3.4.2: outstanding of {cv.symbol}"
+    ensure (out > 0 && cv.bvps == nav / out) s!"§3.4.2: BVPS of {cv.symbol}"
+    ensure (cv.score == (cv.bvps + c.cumDividendsPerShare) * 10000 / c.initialPrice)
+      s!"§3.5: score of {cv.symbol}"
+  ensure (v.companies.size == s.companies.size) "§3.4: a valuation covers every AG"
+  -- the leaderboard
+  let board := v.leaderboard
+  ensure (board.size == s.companies.size) "§3.5: the leaderboard lists every AG"
+  let mut prev : Option LeaderboardEntry := none
+  let mut i := 0
+  for e in board do
+    i := i + 1
+    let some c := s.company? e.symbol | fail s!"§3.5: unknown {e.symbol} on the leaderboard"
+    let ranked := c.status == .active && !c.disqualified
+    ensure (ranked == e.rank.isSome) s!"§3.5: {e.symbol} ranked {e.rank}, status {repr c.status}"
+    if let some p := prev then
+      if p.rank.isSome && e.rank.isSome then
+        ensure (p.score > e.score || (p.score == e.score && p.nav ≥ e.nav))
+          "§3.5: the leaderboard is not sorted by score and NAV"
+        let expect := if p.score == e.score && p.nav == e.nav then p.rank else some i
+        ensure (e.rank == expect) s!"§3.5: {e.symbol} has rank {e.rank}, expected {expect}"
+      else if e.rank.isSome then fail "§3.5: a ranked entry after an unranked one"
+    else if e.rank.isSome then ensure (e.rank == some 1) "§3.5: the first rank is 1"
+    prev := some e
+  -- owners: each owner with a ranked AG appears once, with its best one
+  for o in v.owners do
+    let mine := board.filter (fun e => e.ownerId == o.ownerId && e.rank.isSome)
+    ensure ((mine[0]?.map (·.symbol)) == some o.symbol) s!"§3.5: owner {o.ownerId}'s best AG"
+  let owners := (board.filter (·.rank.isSome)).map (·.ownerId) |>.toList.eraseDups
+  ensure (owners.length == v.owners.size) "§3.5: the owner table lists every owner with a ranked AG"
+
+/-- What an event moves into (positive) or out of the bank. -/
+def bankFlow (e : EventBody) : Int :=
+  match e with
+  | .fill _ _ _ _ _ _ fee issueFee _ => fee + issueFee
+  | .cashTransferred src dst amt _ =>
+    (if dst == HolderId.bank then (amt : Int) else 0) - (if src == HolderId.bank then (amt : Int) else 0)
+  | .bondBought _ b => b.principal
+  | .bondRedeemed _ _ _ amt => -(amt : Int)
+  | .dividendPaid _ _ ps _ =>
+    ps.foldl (init := (0 : Int)) fun acc p =>
+      acc + (p.tax : Int) + (if p.holder == HolderId.bank then (p.gross : Int) - p.tax else 0)
+  | _ => 0
 
 /-- I7, I9 (executions), I10 and I11 across one step from `before` with `events` to `after`. -/
 def checkStep (before : WorldState) (events : Array Event) (after : WorldState)
@@ -238,15 +336,14 @@ def checkStep (before : WorldState) (events : Array Event) (after : WorldState)
         ensure (b' == b && s' == sl && p1 == p && p2 == p && q1 == q && q2 == q)
           "I7: the fills of a trade do not match it"
       | _, _ => fail "I7: a trade is not followed by its two fills"
-    | .fill _ _ _ _ _ _ fee issueFee _ => feeIncome := feeIncome + fee + issueFee
-    | .cashTransferred src dst amt _ =>
-      if dst == HolderId.bank then feeIncome := feeIncome + amt
-      if src == HolderId.bank then feeIncome := feeIncome - amt
+    | .valuationComputed v => checkValuation s e.time v
     | _ => pure ()
+    feeIncome := feeIncome + bankFlow e.body
     s := s.apply e
     i := i + 1
   let bankDelta := (after.holder HolderId.bank).cash - (before.holder HolderId.bank).cash
-  ensure (bankDelta == feeIncome) s!"I7: the bank's cash changed by {bankDelta}, fees and transfers say {feeIncome}"
+  ensure (bankDelta == feeIncome)
+    s!"I7: the bank's cash changed by {bankDelta}, fees, transfers, bonds and dividends say {feeIncome}"
   -- I11
   ensure (encode s == encode after) "I11: replaying the events does not reproduce the state"
 
