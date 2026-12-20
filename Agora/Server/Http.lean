@@ -95,9 +95,14 @@ def admit (app : App) (r : Req) (now : Nat) : IO (Except ApiError Admitted) := d
   let token ← match bearer r with
     | some t => app.db.run (Identity.authenticate · t now)
     | none => pure none
-  if (bearer r).isSome && token.isNone then
-    return .error { status := 401, code := "unauthenticated", detail := "The token is invalid, expired or revoked." }
   let l := app.config.limits
+  if (bearer r).isSome && token.isNone then
+    -- failed attempts count against the client's anonymous bucket, so tokens cannot be guessed fast
+    match ← rateLimit app [(s!"ip:{r.client}", l.anonymousRequestsPerMinute, l.anonymousBurst)] now with
+    | .error e => return .error e
+    | .ok limit =>
+      return .error { status := 401, code := "unauthenticated", detail := "The token is invalid, expired or revoked.",
+                      headers := limit.headers }
   let buckets := match token with
     | some t =>
       [(s!"agent:{t.agentId}", l.agentRequestsPerMinute, l.agentBurst)] ++

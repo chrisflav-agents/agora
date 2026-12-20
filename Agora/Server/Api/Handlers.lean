@@ -147,7 +147,9 @@ def listWorlds (c : Ctx) : H Out := do
   let kind ← qEnum c.req "kind" ["public", "sandbox"]
   let names ← c.names
   let mut items := #[]
-  for (_, a) in (← c.app.actors.get).toList.reverse do
+  let actors := (← c.app.actors.get).values.toArray.qsort fun x y =>
+    x.row.createdWall > y.row.createdWall || (x.row.createdWall == y.row.createdWall && x.row.id < y.row.id)
+  for a in actors do
     if !c.mayView a.row then continue
     let s ← a.state.get
     if let some st := status then if enumStr s.status != st then continue
