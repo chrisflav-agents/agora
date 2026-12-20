@@ -32,7 +32,7 @@ export function ChartFrame({
       </figcaption>
       <p className="sr-only">{summary}</p>
       {legend ? <div className="legend">{legend}</div> : null}
-      <div className="chart-body" aria-hidden={showTable ? true : undefined}>
+      <div className="chart-body">
         {children}
       </div>
       <div id={tableId} hidden={!showTable} className="table-wrap">
