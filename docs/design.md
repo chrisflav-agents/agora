@@ -207,7 +207,9 @@ grid, and it never buys. Its proceeds stay in the fund (they leave the players' 
 *Clarification:* the fund offers the allowance released so far as soon as it can: when an AG is
 founded in an open world, at once; for AGs founded before the world opens, when it opens; and at
 every house turn after that (§5.8.2). The world-day count `n` uses world days of length `d` from
-`start`, not the calendar days of §4.7.1.
+`start`, not the calendar days of §4.7.1. The fund keeps its offer in one order, which is exempt from
+the order collar and `maxOrderQty` (Clarification, §5.8.2), so neither a pumped reference price
+nor a daily tranche above `maxOrderQty` keeps it out of the market.
 
 Why this design:
 
@@ -606,6 +608,12 @@ shares at A$ 10.00, colluder `B` bids for 2 000 shares at A$ 11.00 (top of the b
 5 000; from 10.90 to 11.00 supply is 7 000. Maximum volume 2 000 everywhere, minimum surplus
 3 000 on [10.00, 10.89], supply surplus ⇒ lowest price: **A$ 10.00**. The fund sells 2 000 shares,
 `A` sells none.
+
+*Clarification:* this defence also holds after the price was pumped far above book while the
+fund had nothing to offer (an accomplice bought the allowance out): the next tranche is offered
+at the fund's floor even when that lies outside the order collar around the pumped reference
+price (§5.8.2), and each following auction clears at the bottom of its band as long as the fund's
+offer exceeds the colluders' bids.
 
 ### 3.13 Default world parameters
 
@@ -1277,7 +1285,8 @@ accepts every version ever written (the event log is never rewritten).
 *Clarification:* the engine also records `WorldDayStarted` (day boundary), `HouseTurn` (the next
 house turn in continuous mode), `ClockAdvanced` (manual sandbox clocks) and
 `AuctionScheduled {kind, symbol?, scheduledAt, clearAt}` (the drawn random end of a call round,
-an opening, closing or volatility auction). A `PhaseChanged` without symbol carries the new
+an opening, closing or volatility auction). `HouseOrderRejected {order, code, message}` records an order of
+a house agent that failed validation (§5.8.2); it changes no state. A `PhaseChanged` without symbol carries the new
 market-wide schedule (phase, round, next change). A `Fill` of a buy carries the reservation it
 releases. An event's fields are at the top level of its JSON object next to `seq`, `time`,
 `type` and `v`.
@@ -1356,6 +1365,20 @@ Holds the initial shares of every AG (§3.3). At every house turn, for each AG w
 it keeps one sell order for `allowance − sold − openQuantity` more shares at
 `roundUp(max(P₀, BVPS))`, replacing its order when BVPS changes. Never buys. Receives dividends like
 any holder.
+
+*Clarification:* "one sell order" is meant literally: the fund keeps one order per AG for
+`allowance − sold` shares (less any other sell orders a house actor placed for the fund by
+command). When the allowance grows, an order is partly filled no further, or BVPS changes, the
+order is cancelled and replaced by one order for the full amount, which loses its time priority:
+in call mode at once, in continuous mode as soon as the cancel has taken effect after its speed
+bump. A replacement is not attempted while the symbol is halted or the fund is frozen. The
+fund's offer is **exempt from the order collar** (§3.9 rule 5) and from **`maxOrderQty`** (it
+may be as large as `issued`): its price is set by its floor `roundUp(max(P₀, BVPS))`, not by the
+market, and a pumped reference price must not keep it out of the book, because its offer is the
+defence against pumping (§3.3, §3.12). It still trades only within the auction band and the
+continuous bands (§4.3, §4.7), so after a pump the price comes down band by band. If a house
+order is nevertheless rejected (e.g. for lack of shares), the engine records a
+`HouseOrderRejected {order, code, message}` event instead of dropping it silently.
 
 #### 5.8.3 Noise traders (`noise-1` … `noise-n`)
 

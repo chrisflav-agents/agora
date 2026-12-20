@@ -33,6 +33,37 @@ def buyFromFund (sim : Sim) (sym : String) (qty : Nat) (n : Nat := 3) (holder :=
   let sim ← sim.place (opensAt + minute) n holder sym .buy qty (some 1000) (owner := n)
   sim.tick (round1 + minute)
 
+/-- The founding fund's open orders in `sym`. -/
+def fundOrders (sim : Sim) (sym : String) : List Order := (sim.ordersOf "ipo").filter (·.symbol == sym)
+
+/-- The house orders rejected in `es`. -/
+def houseRejections (es : Array Event) : Array (PlaceOrder × ErrorCode) :=
+  es.filterMap fun e => match e.body with
+    | .houseOrderRejected p code _ => some (p, code)
+    | _ => none
+
+/-- The founding fund's allowance in `sym` minus its sales: what it should offer. -/
+def fundTarget (sim : Sim) (sym : String) : Nat :=
+  let c := (sim.s.company? sym).get!
+  Engine.ipoAllowance sim.s c sim.s.time - c.ipoSold
+
+/-- Run the founding fund of `AAA` through 17 world days at 5 % a day (20 tranches): every day it
+has exactly one order, for the allowance released so far minus its sales. -/
+def fundTranches (cfg : WorldConfig) (dayOffset : Int) : IO Unit := do
+  let cfg := { cfg with economics := { cfg.economics with ipoReleaseBpsPerDay := 500 } }
+  let mut sim ← fourAGs cfg
+  let start := cfg.startsAt
+  sim ← sim.tick (start + dayOffset)
+  sim ← sim.place (start + dayOffset) 3 "CCC" "AAA" .buy 3000 (some 1000)
+  for d in [0:22] do
+    sim ← sim.tick (start + d * day + dayOffset)
+    let os := fundOrders sim "AAA"
+    expectEq os.length 1 s!"day {d + 1}: one order"
+    expectEq (os.foldl (· + ·.remaining) 0) (fundTarget sim "AAA") s!"day {d + 1}: allowance minus sales"
+  expectEq ((sim.s.company? "AAA").get!.ipoSold) 3000 "sold to CCC"
+  expectEq (fundOrders sim "AAA").head!.remaining 97000 "everything not sold, in one order"
+  expectEq (houseRejections sim.events).size 0 "no house order was rejected"
+
 def tests : List Test := [
   test "§3.3 founding: grant from the bank, initial shares to the founding fund" do
     let sim ← fourAGs
@@ -261,7 +292,60 @@ def tests : List Test := [
     sim.rejects (opensAt + 1) (agent 3) (placeCmd "DDD" "AAA" .buy 10 (some 1000)) .notFound
     sim.rejects (opensAt + 1) (agent 3) (placeCmd "CCC" "AAA" .buy 10 (some 1000) (cid := "bad id")) .invalidRequest
     let sim ← sim.place (opensAt + 1) 3 "CCC" "AAA" .buy 10 (some 1000) (cid := "same")
-    sim.rejects (opensAt + 2) (agent 3) (placeCmd "CCC" "BBB" .buy 10 (some 1000) (cid := "same")) .idempotencyConflict
+    sim.rejects (opensAt + 2) (agent 3) (placeCmd "CCC" "BBB" .buy 10 (some 1000) (cid := "same")) .idempotencyConflict,
+  test "§5.8.2 the founding fund keeps one order across 20 tranches (call mode)" do
+    fundTranches callConfig (11 * minute),
+  test "§5.8.2 the founding fund keeps one order across 20 tranches (continuous mode)" do
+    fundTranches continuousConfig (12 * hour),
+  test "§5.8.2 the founding fund's tranche may exceed maxOrderQty (Clarification)" do
+    let sim ← fourAGs { callConfig with rules := { maxOrderQty := 5000 } }
+    let sim ← sim.tick opensAt
+    expectEq ((fundOrders sim "AAA").map (·.quantity)) [10000] "one order for the whole tranche"
+    sim.rejects (opensAt + 1) (agent 3) (placeCmd "CCC" "AAA" .sell 5001 (some 1000)) .quantityOutOfRange
+    let sim ← sim.place (opensAt + 1) 3 "CCC" "AAA" .buy 4000 (some 1000)
+    let sim ← sim.place (opensAt + 1) 4 "DDD" "AAA" .buy 5000 (some 1000)
+    let sim ← sim.tick (round1 + minute)
+    expectEq ((sim.s.company? "AAA").get!.ipoSold) 9000 "the fund sold to both"
+    expectEq ((fundOrders sim "AAA").map (·.remaining)) [1000] "the rest"
+    expectEq (houseRejections sim.events).size 0 "no house order was rejected",
+  test "§3.12/§5.8.2 after a pump above the collar, the founding fund offers at its floor and the price falls" do
+    let sim0 ← fourAGs
+    -- CCC buys out the first day's allowance
+    let mut pump ← buyFromFund sim0 "AAA" 10000
+    expectEq (fundOrders pump "AAA").length 0 "allowance sold out"
+    -- CCC and DDD (different owners) walk AAA up by the band, 1 share per round
+    for n in [1:13] do
+      let ref := (pump.s.instrument? "AAA").get!.refPrice
+      let top := roundDown (ref * 11000 / 10000)
+      let at_ := opensAt + n * 10 * minute + minute
+      pump ← pump.place at_ 3 "CCC" "AAA" .sell 1 (some top)
+      pump ← pump.place at_ 4 "DDD" "AAA" .buy 1 (some top)
+      pump ← pump.tick (at_ + 10 * minute)
+    let ref := (pump.s.instrument? "AAA").get!.refPrice
+    expect (ref > 3000) s!"pumped above 2·P₀ and the collar: {ref}"
+    -- day 2: the fund offers the next tranche at P₀, outside the collar around the reference
+    let sim ← pump.tick (opensAt + day + 11 * minute)
+    expectEq ((fundOrders sim "AAA").map fun o => (o.limit, o.remaining)) [(1000, 10000)] "offered at the floor"
+    expect (!WorldState.withinCollar ref 1000 sim.s.config.rules.orderCollarBps) "outside the collar"
+    expectEq (houseRejections sim.events).size 0 "no house order was rejected"
+    -- the colluder's next bid at the top of the band is filled by the fund at the bottom
+    let t := opensAt + day + 12 * minute
+    let sim ← sim.place t 4 "DDD" "AAA" .buy 1 (some (roundDown (ref * 11000 / 10000)))
+    let sim ← sim.tick (t + 10 * minute)
+    let ref' := (sim.s.instrument? "AAA").get!.refPrice
+    expectEq ref' (roundUp ((ref * 9000 + 9999) / 10000)) "cleared at the bottom of the band"
+    expectEq ((sim.s.company? "AAA").get!.ipoSold) 10001 "the fund sold",
+  test "§5.8 a rejected house order is recorded as HouseOrderRejected" do
+    let sim ← fourAGs
+    let sim ← sim.tick opensAt
+    -- an order of a house actor goes through the same validation; the fund's own offers too
+    let sim := { sim with s := sim.s.modifyHolder "ipo" fun h => h.setReserved "AAA" 200000 }
+    let sim := { sim with s := sim.s.modifyCompany "AAA" ({ · with bvpsPrev := 1234 }) }
+    match step sim.s { time := round1 + minute, actor := .system, command := .tick } with
+    | .error r => throw (IO.userError r.message)
+    | .ok (es, _) =>
+      expect ((houseRejections es).any fun (p, c) => p.symbol == "AAA" && c == .insufficientShares)
+        "the replacement was rejected for lack of shares, and the rejection is an event"
 ]
 
 end AgoraTests.Rules
