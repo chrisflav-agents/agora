@@ -250,12 +250,14 @@ def dividendTests : List Test := [
     -- the same world day: too soon; the next day: fine
     sim.rejects (roundAt 1 + minute) (agent 1) (.declareDividend "AAA" 10) .dividendTooSoon
     sim ← sim.ok (t0 + day) (agent 1) (.declareDividend "AAA" 10),
-  test "§3.6.1 withholding tax ⌈gross · dividendTaxBps / 10 000⌉ goes to the bank" do
+  test "§3.6.1 withholding tax ⌈gross · dividendTaxBps / 10 000⌉ goes to the bank; reserved shares count" do
     let mut sim ← callWorld ["AAA", "BBB"]
     sim ← sim.ok opensAt admin (.adjustConfig { dividendTaxBps := some 1000 })
     sim ← sim.place (opensAt + minute) 2 "BBB" "AAA" .buy 333 (some 1000)
     sim ← sim.round 1
     sim ← sim.ok (roundAt 1 + minute) (agent 1) (.declareDividend "AAA" 7)
+    -- BBB offers all its shares, far above the market: they are still BBB's at the record point
+    sim ← sim.place (roundAt 1 + minute) 2 "BBB" "AAA" .sell 333 (some 1090)
     let cashB := sim.cash "BBB"
     let bank := sim.cash "bank"
     sim ← sim.round 2
@@ -347,6 +349,14 @@ def bondTests : List Test := [
     sim ← sim.ok (opensAt + 41 * day) (agent 1) (.redeemBond "AAA" id)
     expectEq (sim.cash "AAA") (cash + 995000) "early: principal − 0.5 %"
     sim.rejects (opensAt + 41 * day) (agent 1) (.redeemBond "AAA" id) .bondNotActive,
+  test "§3.1/§3.7 a bond whose interest would take the bank beyond the amount limit is refused" do
+    let mut sim ← callWorld ["AAA"]
+    -- the bank stands 5 000 cents above −2⁵⁰ (the test moves the money to AAA)
+    sim := shiftCash sim "AAA" (maxAmountCents - 5000 + sim.cash "bank")
+    expectEq (sim.cash "bank") (-maxAmountCents + 5000) "the bank's balance"
+    -- 28 days at 4 bps on 1 000 000: 11 200 of interest
+    sim.rejects opensAt (agent 1) (.buyBond "AAA" 28 1000000) .amountLimit
+    sim ← sim.ok opensAt (agent 1) (.buyBond "AAA" 1 1000000),
   test "§3.7 at most maxBonds bonds; new rates apply to new bonds only" do
     let cfg := { callConfig with rules := { callConfig.rules with maxBonds := 2 } }
     let mut sim ← callWorld ["AAA"] cfg
@@ -446,6 +456,32 @@ def liquidationTests : List Test := [
       | _ => acc
     expect (ps.any fun p => p.holder == "bank" && p.gross == 62510 && p.tax == 0) "bank: no tax"
     expect (ps.any fun p => p.holder == "BBB" && p.gross == 25000 && p.tax == 2500) "BBB: 10 % tax",
+  test "§3.10 liquidation pays the pending dividend first and cancels the orders of and in the AG" do
+    let mut sim ← liquidationWorld
+    sim ← sim.place (roundAt 1 + minute) 3 "BBB" "XXX" .buy 10 (some 990) (owner := 3)
+    sim ← sim.place (roundAt 1 + minute) 1 "XXX" "YYY" .buy 10 (some 990) (owner := 1)
+    sim ← sim.ok (roundAt 1 + minute) (agent 1 1) (.declareDividend "XXX" 2)
+    let cashB := sim.cash "BBB"
+    let (es, sim') ← stepEvents sim (roundAt 1 + 2 * minute) (agent 1 1) (.liquidate "XXX" "XXX")
+    sim := sim'
+    let kinds := es.filterMap fun e => match e.body with
+      | .orderCancelled .. => some "cancel"
+      | .dividendPaid .. => some "dividend"
+      | .bondRedeemed .. => some "bond"
+      | .companyLiquidated .. => some "liquidated"
+      | _ => none
+    expect (kinds.toList.eraseDups == ["cancel", "dividend", "bond", "liquidated"])
+      s!"orders cancelled, dividend, bonds, delisting in this order: {kinds}"
+    expect ((cancels es).all (·.2 == .liquidation) && (cancels es).size ≥ 2) "with reason liquidation"
+    expectEq (sim.cash "BBB") (cashB + 10001 * 2 + (68970000 - 200000 + 995000) * 10001 / 100000)
+      "BBB got the dividend, then its share of the rest"
+    -- the bank holds 1 YYY from the remainder; when YYY is liquidated in turn it is paid like anyone
+    expectEq (sim.pos "bank" "YYY") 1 "the bank's YYY"
+    let bank := sim.cash "bank"
+    let cashY := sim.cash "YYY"
+    sim ← sim.ok (roundAt 1 + 3 * minute) (agent 4 4) (.liquidate "YYY" "YYY")
+    expectEq (sim.pos "bank" "YYY") 0 "cancelled"
+    expect (sim.cash "bank" ≥ bank + cashY / 100000) "the bank received its share",
   test "§3.10 a holder at the stake limit receives the value instead of shares" do
     let mut sim ← liquidationWorld
     -- BBB buys YYY up to 25 % minus what it would receive (500): it may receive none
