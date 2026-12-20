@@ -243,12 +243,25 @@ def checkValuation (s : WorldState) (t : Time) (v : Valuation) : Except String U
         let expect := if p.score == e.score && p.nav == e.nav then p.rank else some i
         ensure (e.rank == expect) s!"§3.5: {e.symbol} has rank {e.rank}, expected {expect}"
       else if e.rank.isSome then fail "§3.5: a ranked entry after an unranked one"
+      else if p.rank.isNone then
+        ensure (p.score > e.score || (p.score == e.score && (p.nav > e.nav ||
+            (p.nav == e.nav && p.symbol < e.symbol))))
+          "§3.5: unranked entries are not ordered by score, NAV and symbol"
     else if e.rank.isSome then ensure (e.rank == some 1) "§3.5: the first rank is 1"
     prev := some e
-  -- owners: each owner with a ranked AG appears once, with its best one
+  -- owners: each owner with a ranked AG appears once, with its best one, ranked among owners
+  let mut j := 0
+  let mut prevO : Option (OwnerEntry × LeaderboardEntry) := none
   for o in v.owners do
+    j := j + 1
     let mine := board.filter (fun e => e.ownerId == o.ownerId && e.rank.isSome)
-    ensure ((mine[0]?.map (·.symbol)) == some o.symbol) s!"§3.5: owner {o.ownerId}'s best AG"
+    let some best := mine[0]? | fail s!"§3.5: owner {o.ownerId} has no ranked AG"
+    ensure (best.symbol == o.symbol && best.score == o.score) s!"§3.5: owner {o.ownerId}'s best AG"
+    let expect := match prevO with
+      | some (po, pe) => if pe.score == best.score && pe.nav == best.nav then po.rank else j
+      | none => 1
+    ensure (o.rank == expect) s!"§3.5: owner {o.ownerId} has rank {o.rank}, expected {expect}"
+    prevO := some (o, best)
   let owners := (board.filter (·.rank.isSome)).map (·.ownerId) |>.toList.eraseDups
   ensure (owners.length == v.owners.size) "§3.5: the owner table lists every owner with a ranked AG"
 

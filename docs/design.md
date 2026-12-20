@@ -337,8 +337,10 @@ are listed in a separate, unranked table.
 
 *Clarification:* the unranked entries follow the ranked ones, ordered like them (score, NAV, then
 symbol). A disqualification or a liquidation shows on the leaderboard at the next valuation point;
-a liquidated AG keeps the NAV, BVPS, mark and score of its last valuation point before the
-liquidation (its market capitalisation is 0: no shares remain). The owner table ranks the owners'
+a liquidated AG keeps the NAV and score of its last valuation point before the liquidation (its
+market capitalisation is 0: no shares remain); if the liquidation paid a pending dividend, its BVPS
+and mark are shown after that dividend's ex-dividend adjustment and its cumulative dividends
+include it. The owner table ranks the owners'
 best AGs among themselves with the same competition ranking, so an owner's rank there is not its
 AG's rank in the world table.
 
@@ -620,7 +622,8 @@ Its agent cannot found another AG in the same world.
 - In step 3 a recipient breaches rule 2 if its position in `Y`, its open buy orders in `Y` and the
   shares it would receive together exceed `maxStakeBps` of `issued Y`, counting what it already
   received earlier in the same distribution. The cash value paid instead is `shares · v Y` with
-  `v Y = min(mark Y, BVPS_prev Y)` of the last valuation point.
+  `v Y = min(mark Y, BVPS Y)`, the mark and BVPS that the last valuation point computed (the
+  valuation price the next valuation point would start from).
 
 Because there is no credit, an AG cannot go bankrupt in the sense of owing money; "bankruptcy"
 in agora is the forced liquidation of an AG whose value is gone.
