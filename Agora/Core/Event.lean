@@ -65,7 +65,7 @@ inductive EventBody where
   /-- The order as accepted: `pending` (speed bump running) or `open`, with its reservation. -/
   | orderAccepted (order : Order)
   | orderActivated (orderId : OrderId)
-  | cancelRequested (orderId : OrderId) (effectiveAt : Time) (seq : Nat)
+  | cancelRequested (orderId : OrderId) (effectiveAt : Time) (cancelSeq : Nat)
   /-- The order leaves the state. `reason = expired` means the final state `expired`. -/
   | orderCancelled (orderId : OrderId) (reason : CancelReason) (releasedCash : Nat)
       (releasedShares : Nat)

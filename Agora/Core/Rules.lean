@@ -103,7 +103,8 @@ def validateOrder (s : WorldState) (now : Time) (p : PlaceOrder) : Except Reject
       reject .minFloat s!"at least {minFloat} shares must stay outstanding" "quantity"
   -- 4. reservation
   let feeBps := cfg.economics.tradeFeeBps
-  let orderFee : Int := cfg.economics.orderFeeCents
+  -- house funds pay no order fee: it is an anti-spam lever for agents (Clarification, §3.8)
+  let orderFee : Int := if h.kind == .company then cfg.economics.orderFeeCents else 0
   let reservedCash := if p.side == .buy then p.quantity * reservePerShare feeBps limit else 0
   if p.side == .buy then
     if h.availableCash < reservedCash + orderFee then

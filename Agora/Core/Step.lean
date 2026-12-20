@@ -67,7 +67,7 @@ open at once. Charges the order fee (§3.8). -/
 def acceptOrder (o : Order) : M Unit := do
   let s ← state
   let t ← now
-  let fee := s.config.economics.orderFeeCents
+  let fee := if (s.holder o.holder).kind == .company then s.config.economics.orderFeeCents else 0
   let o ← if s.config.matching.mode == .continuous then do
       let m := s.config.matching.continuous
       let d ← draw m.speedBumpMinMs m.speedBumpMaxMs
