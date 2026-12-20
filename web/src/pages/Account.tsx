@@ -5,12 +5,12 @@
 import { useEffect, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
 import { api } from "../api/client";
 import type { Session } from "../api/types";
-import { Badge, Field, FormStatus, Page, Section, useEnum } from "../components";
+import { ConfirmButton, Field, FormStatus, Load, Page, Section, useEnum } from "../components";
+import { useResource } from "../data";
 import { serverConfig } from "../config";
 import { useI18n } from "../i18n";
 import { loginHref, navigate, useLocation } from "../router";
 import { useSession } from "../session";
-import { oidcLoginUrl } from "./Auth";
 
 /** Shows `children` with the session, or sends the browser to the login page and back. */
 export function RequireSession({ children }: { children: (s: Session) => ReactNode }) {
@@ -42,6 +42,7 @@ function Account({ session }: { session: Session }) {
   const [profile, setProfile] = useState({ displayName: a.displayName, email: a.email ?? "" });
   const [profileStatus, setProfileStatus] = useState<{ error?: unknown; ok?: string }>({});
   const [pw, setPw] = useState({ current: "", next: "", confirm: "" });
+  const [unlink, setUnlink] = useState(false);
   const [pwStatus, setPwStatus] = useState<{ error?: unknown; ok?: string }>({});
   const hasPassword = a.loginMethods.includes("password");
   const oidcName = serverConfig().oidc?.displayName ?? "OIDC";
@@ -63,8 +64,11 @@ function Account({ session }: { session: Session }) {
     if (mismatch) return;
     setPwStatus({});
     try {
-      await api.patch("/account", { body: { password: { current: hasPassword ? pw.current : "", new: pw.next } } });
+      await api.patch("/account", {
+        body: { password: { current: hasPassword ? pw.current : "", new: pw.next, ...(unlink ? { unlinkIdentities: true } : {}) } },
+      });
       setPw({ current: "", next: "", confirm: "" });
+      setUnlink(false);
       await refresh();
       setPwStatus({ ok: i.t("account.passwordChanged") });
     } catch (err) {
@@ -141,28 +145,88 @@ function Account({ session }: { session: Session }) {
             onChange={field(setPw, "confirm")}
             error={mismatch ? i.t("register.mismatch") : undefined}
           />
+          {a.loginMethods.includes("oidc") ? (
+            <label className="check">
+              <input type="checkbox" checked={unlink} onChange={(ev) => setUnlink(ev.target.checked)} />{" "}
+              {i.t("account.unlinkAll", { provider: oidcName })}
+            </label>
+          ) : null}
           <FormStatus error={pwStatus.error} success={pwStatus.ok} />
           <button type="submit" disabled={mismatch}>
             {i.t("common.save")}
           </button>
         </form>
       </Section>
-      <Section title={i.t("account.identities")}>
-        <ul className="plain">
-          {a.loginMethods.map((m) => (
-            <li key={m}>
-              <Badge>{m === "password" ? i.t("account.methodPassword") : i.t("account.methodOidc", { provider: oidcName })}</Badge>
-            </li>
-          ))}
-        </ul>
-        {session.oidcAvailable && !a.loginMethods.includes("oidc") ? (
-          <p>
-            <a className="button" href={oidcLoginUrl("/account", { csrf: session.csrfToken })}>
-              {i.t("account.link", { provider: oidcName })}
-            </a>
-          </p>
-        ) : null}
-      </Section>
+      <Identities session={session} oidcName={oidcName} />
     </Page>
+  );
+}
+
+/**
+ * The linked OIDC identities (design §6.2.2): unlink one, or link the provider's identity. Linking
+ * needs proof beyond the session: a login with the provider in the last ten minutes, or the
+ * password; the server answers the provider's URL, and the browser goes there.
+ */
+function Identities({ session, oidcName }: { session: Session; oidcName: string }) {
+  const i = useI18n();
+  const { refresh } = useSession();
+  const ids = useResource("/account/identities", (signal) => api.get("/account/identities", { signal }));
+  const [password, setPassword] = useState("");
+  const [status, setStatus] = useState<{ error?: unknown; ok?: string }>({});
+  const hasPassword = session.account.loginMethods.includes("password");
+  const unlink = async (identityId: string) => {
+    setStatus({});
+    try {
+      await api.delete("/account/identities/{identityId}", { path: { identityId } });
+      ids.reload();
+      await refresh();
+      setStatus({ ok: i.t("account.unlinked") });
+    } catch (err) {
+      setStatus({ error: err });
+    }
+  };
+  const link = async (ev: FormEvent) => {
+    ev.preventDefault();
+    setStatus({});
+    try {
+      const r = await api.post("/auth/oidc/link", { body: { returnTo: "/account", ...(password ? { password } : {}) } });
+      setPassword("");
+      window.location.assign(r.data.location);
+    } catch (err) {
+      setStatus({ error: err });
+    }
+  };
+  return (
+    <Section title={i.t("account.identities")}>
+      <p>{hasPassword ? i.t("account.methodPassword") : i.t("account.noPassword")}</p>
+      <Load r={ids}>
+        {(d) =>
+          d.items.length === 0 ? (
+            <p className="muted">{i.t("account.noIdentities", { provider: oidcName })}</p>
+          ) : (
+            <ul className="plain">
+              {d.items.map((x) => (
+                <li key={x.id}>
+                  {i.t("account.identity", { provider: oidcName })} <code>{x.subject}</code>{" "}
+                  <span className="muted">({x.issuer})</span>{" "}
+                  <ConfirmButton label={i.t("account.unlink")} question={i.t("account.unlinkQuestion")} onConfirm={() => unlink(x.id)} />
+                </li>
+              ))}
+            </ul>
+          )
+        }
+      </Load>
+      <FormStatus error={status.error} success={status.ok} />
+      {session.oidcAvailable ? (
+        <form className="form narrow" onSubmit={(ev) => void link(ev)}>
+          <h3>{i.t("account.link", { provider: oidcName })}</h3>
+          <p className="muted">{i.t("account.linkNote", { provider: oidcName })}</p>
+          {hasPassword ? (
+            <Field label={i.t("account.currentPassword")} type="password" autoComplete="current-password" value={password} onChange={(ev) => setPassword(ev.target.value)} />
+          ) : null}
+          <button type="submit">{i.t("account.linkSubmit", { provider: oidcName })}</button>
+        </form>
+      ) : null}
+    </Section>
   );
 }

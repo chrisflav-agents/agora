@@ -88,13 +88,40 @@ export interface paths {
         /**
          * Start an OpenID Connect login
          * @description Redirects to the configured provider (authorization code flow with PKCE) and sets the
-         *     short-lived cookie `__Host-agora_oidc` that binds the login to this browser. With
-         *     `link=true`, the login links the provider's identity to the session's account. `404`
+         *     short-lived cookie `__Host-agora_oidc` that binds the login to this browser. `404`
          *     when no provider is configured, `503` when its discovery document cannot be fetched.
+         *     Linking an identity to an account starts with `POST /auth/oidc/link` instead (a `link`
+         *     parameter answers `400`).
          */
         get: operations["oidcLogin"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/auth/oidc/link": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start linking an OpenID Connect identity to the account
+         * @description Starts a login with the provider that links the provider's identity to the session's
+         *     account instead of logging in (design §6.2.2): the browser goes to `location`, and the
+         *     callback links the identity if the browser still has a session of that account. A linked
+         *     identity is a lasting way in, so this needs proof of the account beyond the session
+         *     cookie: a login with the provider within the last ten minutes, or the current `password`
+         *     (`403 forbidden` otherwise). Password guesses count against the handle's login bucket
+         *     (design §6.8). Sets the cookie `__Host-agora_oidc`.
+         */
+        post: operations["oidcLink"];
         delete?: never;
         options?: never;
         head?: never;
@@ -150,6 +177,46 @@ export interface paths {
         head?: never;
         /** Change display name, e-mail or password */
         patch: operations["updateAccount"];
+        trace?: never;
+    };
+    "/account/identities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The OpenID Connect identities linked to the account */
+        get: operations["listIdentities"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/account/identities/{identityId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                identityId: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Unlink an OpenID Connect identity from the account
+         * @description The identity no longer logs in to the account. `409 last_login_method` if it is the only
+         *     way in of an account without a password.
+         */
+        delete: operations["unlinkIdentity"];
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/agents": {
@@ -1172,7 +1239,28 @@ export interface components {
             password?: {
                 current: string;
                 new: string;
+                /**
+                 * @description `true`: also unlink every OpenID Connect identity of the account, so that the new
+                 *     password is left as the only way in (after a session was stolen, say).
+                 * @default false
+                 */
+                unlinkIdentities?: boolean;
             };
+        };
+        OidcLinkStart: {
+            /** @description The current password; not needed within ten minutes of a login with the provider. */
+            password?: string;
+            /**
+             * @description The path of the UI to return to after linking (as for `GET /auth/oidc/login`).
+             * @default /
+             */
+            returnTo?: string;
+        };
+        LinkedIdentity: {
+            id: string;
+            /** Format: uri */
+            issuer: string;
+            subject: string;
         };
         AdminAccountUpdate: {
             status?: components["schemas"]["AccountStatus"];
@@ -2196,7 +2284,7 @@ export interface components {
                 "application/problem+json": components["schemas"]["Problem"];
             };
         };
-        /** @description `idempotency_conflict`, `cancel_locked`, `order_not_open`, `bond_not_active`, `already_joined`, `symbol_taken`, `name_taken`, `handle_taken`, `world_not_open`, `clock_not_manual`, `world_id_taken` */
+        /** @description `idempotency_conflict`, `cancel_locked`, `order_not_open`, `bond_not_active`, `already_joined`, `symbol_taken`, `name_taken`, `handle_taken`, `world_not_open`, `clock_not_manual`, `world_id_taken`, `last_login_method` */
         Conflict: {
             headers: {
                 "Request-Id": components["headers"]["RequestId"];
@@ -2506,18 +2594,6 @@ export interface operations {
                  *     plus this path.
                  */
                 returnTo?: string;
-                /**
-                 * @description `true`: link the provider's identity to the account of the current session instead of
-                 *     logging in (needs a session, `401` otherwise, and `csrf`). The callback links only if
-                 *     the browser still has a session of that account.
-                 */
-                link?: boolean;
-                /**
-                 * @description With `link=true`: the session's CSRF token (`Session.csrfToken`), `403 csrf_failed`
-                 *     if it is missing or wrong, so that another site cannot start a link for a logged-in
-                 *     owner.
-                 */
-                csrf?: string;
             };
             header?: never;
             path?: never;
@@ -2539,8 +2615,49 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthenticated"];
+            404: components["responses"]["NotFound"];
+            429: components["responses"]["RateLimited"];
+            503: components["responses"]["Unavailable"];
+        };
+    };
+    oidcLink: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description The session's CSRF token from `GET /session` (design §6.2.2). */
+                "X-CSRF-Token": components["parameters"]["CsrfToken"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OidcLinkStart"];
+            };
+        };
+        responses: {
+            /** @description The provider's authorization URL, to navigate to. */
+            200: {
+                headers: {
+                    "Request-Id": components["headers"]["RequestId"];
+                    "RateLimit-Limit": components["headers"]["RateLimitLimit"];
+                    "RateLimit-Remaining": components["headers"]["RateLimitRemaining"];
+                    "RateLimit-Reset": components["headers"]["RateLimitReset"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** Format: uri */
+                        location: string;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthenticated"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            413: components["responses"]["PayloadTooLarge"];
+            415: components["responses"]["UnsupportedMediaType"];
             429: components["responses"]["RateLimited"];
             503: components["responses"]["Unavailable"];
         };
@@ -2642,6 +2759,66 @@ export interface operations {
             415: components["responses"]["UnsupportedMediaType"];
             429: components["responses"]["RateLimited"];
             503: components["responses"]["Unavailable"];
+        };
+    };
+    listIdentities: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The linked identities. */
+            200: {
+                headers: {
+                    "Request-Id": components["headers"]["RequestId"];
+                    "RateLimit-Limit": components["headers"]["RateLimitLimit"];
+                    "RateLimit-Remaining": components["headers"]["RateLimitRemaining"];
+                    "RateLimit-Reset": components["headers"]["RateLimitReset"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        items: components["schemas"]["LinkedIdentity"][];
+                    };
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            429: components["responses"]["RateLimited"];
+        };
+    };
+    unlinkIdentity: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description The session's CSRF token from `GET /session` (design §6.2.2). */
+                "X-CSRF-Token": components["parameters"]["CsrfToken"];
+            };
+            path: {
+                identityId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Unlinked. */
+            204: {
+                headers: {
+                    "Request-Id": components["headers"]["RequestId"];
+                    "RateLimit-Limit": components["headers"]["RateLimitLimit"];
+                    "RateLimit-Remaining": components["headers"]["RateLimitRemaining"];
+                    "RateLimit-Reset": components["headers"]["RateLimitReset"];
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            429: components["responses"]["RateLimited"];
         };
     };
     listAgents: {

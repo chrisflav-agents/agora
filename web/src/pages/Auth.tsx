@@ -11,14 +11,9 @@ import { hasMessage, useI18n } from "../i18n";
 import { navigate, safeReturnTo, useLocation, Link } from "../router";
 import { useSession } from "../session";
 
-/** The URL that starts the OIDC login (or, with `link`, links the identity to the session's account). */
-export function oidcLoginUrl(returnTo: string, link?: { csrf: string }): string {
-  const q = new URLSearchParams({ returnTo: safeReturnTo(returnTo) });
-  if (link) {
-    q.set("link", "true");
-    q.set("csrf", link.csrf);
-  }
-  return `${API_BASE}/auth/oidc/login?${q.toString()}`;
+/** The URL that starts the OIDC login, returning to `returnTo` (linking starts with `POST /auth/oidc/link`). */
+export function oidcLoginUrl(returnTo: string): string {
+  return `${API_BASE}/auth/oidc/login?${new URLSearchParams({ returnTo: safeReturnTo(returnTo) }).toString()}`;
 }
 
 export function LoginPage() {

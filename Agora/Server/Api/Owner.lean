@@ -24,11 +24,16 @@ that has a handle of `auth.admins` but was made otherwise (registered before the
 to the list, or named after an OIDC claim) is never promoted, and the server warns about it when
 it starts.
 
-*Clarification:* the OIDC login also links accounts. Started with `link=true` by a logged-in
-owner (`GET /auth/oidc/login?link=true&csrf=<csrfToken>`: the session's CSRF token, compared in
-constant time, `403 csrf_failed` without it), the callback links the provider's identity to that
-account instead of logging in, provided the browser still has a session of that account (refused
-if the identity belongs to another account). Logging out drops pending links. A login
+*Clarification:* the OIDC login also links accounts. Started by a logged-in owner with
+`POST /auth/oidc/link` (CSRF-checked like every unsafe request, and with proof of the account: a
+login with the provider within the last ten minutes, or the current password, `403 forbidden`
+otherwise; password guesses count against the handle's login bucket), which answers the
+provider's URL, the callback links the provider's identity to that account instead of logging in,
+provided the browser still has a session of that account (refused if the identity belongs to
+another account). Logging out drops pending links. `GET /account/identities` lists the linked
+identities and `DELETE /account/identities/{identityId}` unlinks one, except the last way in of an
+account without a password (`409 last_login_method`); a password change with
+`"unlinkIdentities": true` unlinks them all. A login
 with an identity the server does not know creates an account (registration `open`: active;
 `approval`: pending; `closed`: refused): its handle comes from the `preferred_username` claim
 (or the e-mail's local part), made valid and unique, its display name from `name`, its e-mail
@@ -182,15 +187,19 @@ def updateAccount (c : Ctx) : H Out := do
   let pw ← match o.get? "password" with
     | none => pure none
     | some j => do
-      let p ← objectWith j ["current", "new"]
+      let p ← objectWith j ["current", "new", "unlinkIdentities"]
       let cur ← reqStr p "current"
       let new ← reqStr p "new"
       unless cur.length ≤ 256 do badRequest "'password.current' has at most 256 characters." (some "password.current")
       unless Password.acceptable new do badRequest "A password has 12–256 characters." (some "password.new")
-      pure (some (cur, new))
+      let unlink ← match p.get? "unlinkIdentities" with
+        | none => pure false
+        | some (.bool b) => pure b
+        | some _ => badRequest "'password.unlinkIdentities' must be a boolean." (some "password.unlinkIdentities")
+      pure (some (cur, new, unlink))
   let newHash ← match pw with
     | none => pure none
-    | some (cur, new) => do
+    | some (cur, new, _) => do
       -- guesses of the current password count like logins (§6.8)
       c.limitHandle s.handle
       let some r ← c.withDb (Auth.accountRow? · s.accountId) | notFound
@@ -213,6 +222,10 @@ def updateAccount (c : Ctx) : H Out := do
       Db.execP db "UPDATE accounts SET password_hash = ? WHERE id = ?" #[.text h, .text s.accountId]
       -- a password change ends all other sessions; this one stays (§6.2.2)
       Auth.endOtherSessions db s.accountId s.idHash
+      -- and, if asked, removes the linked identities: after a stolen session, the password
+      -- alone is left as the way in
+      if pw.any (·.2.2) then
+        Db.execP db "DELETE FROM oidc_identities WHERE account_id = ?" #[.text s.accountId]
   return ok (← c.withDb (Auth.accountJson · s.accountId))
 
 /-! ## OIDC (§6.2.2) -/
@@ -222,9 +235,9 @@ def Ctx.oidcConfig (c : Ctx) : H OidcConfig := do
   | some o => return o
   | none => fail 404 "not_found" "OpenID Connect login is not configured on this server."
 
-def oidcLogin (c : Ctx) : H Out := do
-  let cfg ← c.oidcConfig
-  let returnTo := (c.req.param "returnTo").getD "/"
+/-- Start a login with the provider: store the pending login (linking to `link`, if given) and
+answer the provider's authorization URL and the cookie that binds the login to this browser. -/
+def Ctx.startOidc (c : Ctx) (cfg : OidcConfig) (returnTo : String) (link : Option String) : H (String × String) := do
   unless Auth.validReturnTo returnTo do
     badParam "'returnTo' must be a path of this site: '/' not followed by '/' or '\\', no control characters." (some "returnTo")
   let p ← match ← ((Oidc.provider cfg c.app.oidcCache c.now).toBaseIO : IO _) with
@@ -237,24 +250,77 @@ def oidcLogin (c : Ctx) : H Out := do
   let nonce ← (Oidc.randomToken : IO String)
   let verifier ← (Oidc.randomToken : IO String)
   let browser ← (Oidc.randomToken : IO String)
-  -- linking is asked for explicitly, by a logged-in owner
-  let link ← match c.req.param "link" with
-    | none | some "false" => pure none
-    | some "true" => match c.session with
-      | some s =>
-        -- a GET can be started by any site (the cookie is `SameSite=Lax`): it carries the session's
-        -- CSRF token, so that nobody links an identity of theirs to a victim's account
-        unless (c.req.param "csrf").any (Crypto.constEq · s.csrf) do
-          fail 403 "csrf_failed" "Linking needs the session's CSRF token in 'csrf'."
-        pure (some s.accountId)
-      | none => fail 401 "unauthenticated" "Linking an identity needs an owner session."
-    | some _ => badParam "'link' is true or false." (some "link")
   c.withDb fun db => Db.execP db ("INSERT INTO oidc_logins (state_hash, browser_hash, nonce, verifier, return_to, " ++
       "link_account_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
     #[.text (Crypto.sha256Hex state), .text (Crypto.sha256Hex browser), .text nonce, .text verifier, .text returnTo,
       (link : SqlVal), .int c.now]
-  return redirect (Oidc.authorizationUrl cfg p c.app.config.publicUrl state nonce verifier)
-    #[Auth.setCookie Auth.oidcCookie browser 600]
+  return (Oidc.authorizationUrl cfg p c.app.config.publicUrl state nonce verifier, Auth.setCookie Auth.oidcCookie browser 600)
+
+def oidcLogin (c : Ctx) : H Out := do
+  let cfg ← c.oidcConfig
+  -- linking goes through `POST /auth/oidc/link`, which needs proof of the account
+  if (c.req.param "link").isSome then
+    badParam "Link an identity with POST /auth/oidc/link." (some "link")
+  let (url, cookie) ← c.startOidc cfg ((c.req.param "returnTo").getD "/") none
+  return redirect url #[cookie]
+
+/-- Start linking an identity of the provider to the session's account. A linked identity is a
+lasting way in, so it needs proof beyond the session cookie, like a first password: a login with
+the provider within the last ten minutes, or the current password. -/
+def oidcLink (c : Ctx) : H Out := do
+  let s ← c.requireSession
+  let cfg ← c.oidcConfig
+  let o ← objectWith (← jsonBody c.req) ["password", "returnTo"]
+  let password ← strField o "password"
+  let returnTo := (← strField o "returnTo").getD "/"
+  if let some pw := password then
+    unless pw.length ≤ 256 do badRequest "'password' has at most 256 characters." (some "password")
+  let recent := s.oidcAuthAt.any (c.now < · + recentOidcLoginMs)
+  unless recent do
+    let some pw := password
+      | fail 403 "forbidden" "Linking an identity needs the current password or a recent login with the login provider." (some "password")
+    -- guesses of the password count like logins (§6.8)
+    c.limitHandle s.handle
+    let some r ← c.withDb (Auth.accountRow? · s.accountId) | notFound
+    let okPw ← match r[6]!.str? with
+      | some h => (Password.verify pw h : IO Bool)
+      | none => pure false
+    unless okPw do fail 403 "forbidden" "The password is wrong." (some "password")
+  let (url, cookie) ← c.startOidc cfg returnTo (some s.accountId)
+  return { status := 200, body := Json.mkObj [("location", Json.str url)], headers := #[("Set-Cookie", cookie)] }
+
+/-- The id of a linked identity in the API: derived from its issuer and subject. -/
+def identityId (issuer subject : String) : String :=
+  "oidc_" ++ ((Crypto.sha256Hex (issuer ++ "\n" ++ subject)).take 24).toString
+
+def identityRows (db : SQLite) (accountId : String) : IO (Array Row) :=
+  Db.queryP db "SELECT issuer, subject FROM oidc_identities WHERE account_id = ? ORDER BY issuer, subject" #[.text accountId]
+
+/-- The identities of the provider linked to the session's account. -/
+def listIdentities (c : Ctx) : H Out := do
+  let s ← c.requireSession
+  let rows ← c.withDb (identityRows · s.accountId)
+  let items := rows.map fun r =>
+    Json.mkObj [("id", Json.str (identityId r[0]!.str! r[1]!.str!)), ("issuer", Json.str r[0]!.str!),
+      ("subject", Json.str r[1]!.str!)]
+  return ok (Json.mkObj [("items", Json.arr items)])
+
+/-- Unlink an identity from the session's account; never the last way in (`409 last_login_method`
+for the only identity of an account without a password). -/
+def unlinkIdentity (c : Ctx) (id : String) : H Out := do
+  let s ← c.requireSession
+  let res ← c.withDb fun db => db.transaction (mode := .immediate) do
+    let rows ← identityRows db s.accountId
+    let some r := rows.find? (fun r => identityId r[0]!.str! r[1]!.str! == id) | return 404
+    let hasPassword := ((← Auth.accountRow? db s.accountId).bind (·[6]!.str?)).isSome
+    if rows.size == 1 && !hasPassword then return 409
+    Db.execP db "DELETE FROM oidc_identities WHERE issuer = ? AND subject = ? AND account_id = ?"
+      #[r[0]!, r[1]!, .text s.accountId]
+    return 204
+  match res with
+  | 404 => notFound
+  | 409 => fail 409 "last_login_method" "This is the account's only way to log in; set a password first."
+  | _ => return { status := 204 }
 
 /-- A valid handle from a claim: lower case, `[a-z0-9_-]`, 3–32 characters. -/
 def handleFrom (s : String) : String :=
