@@ -285,6 +285,47 @@ def sse(base, path, token=None, last_event_id=None, seconds=2.0):
     return snapshot
 
 
+class Stream:
+    """An event stream read in the background, for checks while it is open."""
+
+    def __init__(self, base, path, token=None):
+        import threading
+        hs = {"Accept": "text/event-stream"}
+        if token:
+            hs["Authorization"] = f"Bearer {token}"
+        self.r = urllib.request.urlopen(urllib.request.Request(base + path, headers=hs), timeout=60)
+        if self.r.status != 200:
+            raise Failure(f"stream: {self.r.status}")
+        self.msgs = []
+        self.thread = threading.Thread(target=self.read, daemon=True)
+        self.thread.start()
+
+    def read(self):
+        cur = {}
+        try:
+            for raw in self.r:
+                line = raw.decode().rstrip("\n")
+                if line == "":
+                    if cur:
+                        self.msgs.append((cur.get("id"), cur.get("event"), json.loads(cur.get("data", "null"))))
+                    cur = {}
+                elif not line.startswith(":") and ":" in line:
+                    k, v = line.split(":", 1)
+                    cur[k] = v.strip()
+        except Exception:
+            pass
+
+    def closed(self):
+        return not self.thread.is_alive()
+
+    def close(self):
+        try:
+            self.r.fp.raw._sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        self.r.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", default=".lake/build/bin/agora")
@@ -532,23 +573,57 @@ listen = ""
         api.call("POST", f"{W}/clock", {"advanceSeconds": 86400}, token=tok, expect=200)
         cli(binary, config, "verify-world", wid)
 
-        # revocation is immediate (§6.2.3)
+        # the scheme of the Authorization header is case-insensitive (RFC 7235)
+        api.call("GET", "/api/v1/me", headers={"Authorization": f"bearer {tok}"}, expect=200)
+
+        # revocation is immediate (§6.2.3), also for an open stream: it ends, and private messages
+        # stop at once
+        st = Stream(base, f"{W}/stream", token=tok_read)
+        time.sleep(0.5)
+        api.call("POST", f"{me}/orders", dict(order, clientOrderId="rev-1", limitPrice=p0 // 2, quantity=10),
+                 token=tok, expect=201)
+        time.sleep(1)
+        assert any(m[1] == "order" for m in st.msgs), "no private message before the revocation"
         tid = "tok_" + tok_read.split("_")[2]
         cli(binary, config, "token", "revoke", tid)
         api.call("GET", "/api/v1/me", token=tok_read, expect=401)
+        seen = len(st.msgs)
+        deadline = time.time() + 10
+        while not st.closed() and time.time() < deadline:
+            time.sleep(0.2)
+        api.call("POST", f"{me}/orders", dict(order, clientOrderId="rev-2", limitPrice=p0 // 2, quantity=10),
+                 token=tok, expect=201)
+        time.sleep(1)
+        closed = st.closed()
+        late = [m for m in st.msgs[seen:] if m[1] in ("order", "fill", "ledger", "bond")]
+        st.close()
+        if not closed:
+            raise Failure("the stream of a revoked token stays open")
+        if late:
+            raise Failure(f"private messages after the revocation: {late}")
+        try:
+            sse(base, f"{W}/stream", token=tok_read, seconds=0.5)
+            raise Failure("a revoked token opened a stream")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401, e.code
 
         # rate limits (§6.8)
         stop(proc)
         with open(config) as f:
             text = f.read()
         with open(config, "w") as f:
-            f.write(text.replace("anonymousBurst = 1000", "anonymousBurst = 5"))
+            # a burst of 5 refilled at 1 per minute: the 6th request in a row is refused, whatever
+            # the speed of the machine
+            f.write(text.replace("anonymousBurst = 1000", "anonymousBurst = 5")
+                        .replace("anonymousRequestsPerMinute = 6000", "anonymousRequestsPerMinute = 1"))
         proc = start(binary, config, base)
-        statuses = [api.call("GET", "/api/v1/worlds")[0] for _ in range(12)]
-        assert 429 in statuses, statuses
-        _, h, _ = api.call("GET", "/api/v1/worlds")
-        if h.get("Retry-After") is None and h.get("RateLimit-Remaining") == "0":
-            raise Failure("429 without Retry-After")
+        calls = [api.call("GET", "/api/v1/worlds") for _ in range(8)]
+        statuses = [st for st, _, _ in calls]
+        # (the start-up check of the server took some of the burst)
+        assert 429 in statuses and statuses == sorted(statuses) and set(statuses) <= {200, 429}, statuses
+        for st, h, _ in calls:
+            if st == 429 and h.get("Retry-After") is None:
+                raise Failure("429 without Retry-After")
 
         # route table vs openapi.yaml: every agent-facing path was exercised
         owner_facing = ("/auth/", "/session", "/account", "/agents", "/admin/")
