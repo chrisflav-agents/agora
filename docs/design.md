@@ -2238,6 +2238,14 @@ It listens on plain HTTP (default `127.0.0.1:8080`) behind a reverse proxy that 
 lifetimes for hashed assets and `no-cache` for `index.html`. SSE needs the proxy's response
 buffering off for `/api/v1/worlds/*/stream` (documented with the proxy snippets).
 
+*Clarification:* the server answers `GET`/`HEAD` of every path outside `/api/` from `uiDir`: a
+file there (`assets/*` with `Cache-Control: public, max-age=31536000, immutable`), else
+`index.html` (`no-cache`; a missing `assets/*` file is a `404`). Path segments that are empty, start
+with `.` or contain `/`, `\` or control characters, and symbolic links, never name a file. In
+`index.html` every `__AGORA_CONFIG__` (the `content` of `<meta name="agora-config">`) is replaced by
+the attribute-escaped JSON `{"oidc":null|{"displayName":…},"ownerTrading":bool,"registration":…}`.
+Without `uiDir/index.html` the server serves the API only.
+
 ### 9.2 Configuration
 
 TOML, read with Lake's TOML parser (`Lake.Toml`, shipped with the toolchain); unknown keys are an
