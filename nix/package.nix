@@ -4,6 +4,8 @@
 {
   lib,
   stdenv,
+  autoPatchelfHook,
+  linuxHeaders,
   buildNpmPackage,
   importNpmLock,
   nodejs_22,
@@ -57,12 +59,23 @@
         "/c"
       ]);
     };
-    # Lake compiles the C code (the SQLite amalgamation of leansqlite, c/agora_native.c) with the
-    # `cc` of stdenv and links with the toolchain's `leanc`.
-    nativeBuildInputs = [lean.lean-all];
+    # Lake compiles the code Lean generates with the toolchain's clang and links with its `leanc`
+    # (nix/lean-toolchain.nix). The other C code (the SQLite amalgamation of leansqlite,
+    # c/agora_native.c) it compiles with the `cc` on PATH: here, as in the Dockerfile, the same clang
+    # with its builtin headers and the C library headers, rather than stdenv's compiler, whose newer
+    # language default can bind symbols (`__isoc23_*`) that the toolchain's older glibc stubs lack.
+    # autoPatchelfHook then points the linked binary at Nix's dynamic linker and glibc.
+    nativeBuildInputs = [lean autoPatchelfHook];
     configurePhase = ''
       runHook preConfigure
       export HOME=$TMPDIR
+      mkdir -p $TMPDIR/cc
+      cat > $TMPDIR/cc/cc <<EOF
+      #!${stdenv.shell}
+      exec ${lean}/bin/clang -isystem ${lean}/include/clang -isystem ${lib.getDev stdenv.cc.libc}/include -isystem ${linuxHeaders}/include "\$@"
+      EOF
+      chmod +x $TMPDIR/cc/cc
+      export PATH=$TMPDIR/cc:$PATH
       mkdir -p .lake/packages
       ${lib.concatMapStrings (d: ''
           cp -r --no-preserve=mode ${d.src} .lake/packages/${d.name}

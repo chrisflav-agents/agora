@@ -3,18 +3,11 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
-    # Only its Nix library is used (the binary Lean toolchain and the Lake conventions), so none of
-    # its own inputs are needed.
-    lean4-nix = {
-      url = "github:lenianiva/lean4-nix";
-      flake = false;
-    };
   };
 
   outputs = {
     self,
     nixpkgs,
-    lean4-nix,
   }: let
     inherit (nixpkgs) lib;
     systems = ["x86_64-linux" "aarch64-linux"];
@@ -29,13 +22,13 @@
     in
       lib.head (builtins.match "def version : String := \"([^\"]+)\"" line);
 
-    leanManifest = import ./nix/lean-toolchain.nix;
     toolchainFile = lib.trim (builtins.readFile ./lean-toolchain);
 
-    leanFor = pkgs:
-      assert lib.assertMsg (toolchainFile == "leanprover/lean4:${leanManifest.tag}")
-      "nix/lean-toolchain.nix pins ${leanManifest.tag}, but lean-toolchain says ${toolchainFile}";
-        (pkgs.callPackage "${lean4-nix}/lib/toolchain.nix" {}).fetchBinaryLean leanManifest;
+    leanFor = pkgs: let
+      lean = pkgs.callPackage ./nix/lean-toolchain.nix {};
+    in
+      assert lib.assertMsg (toolchainFile == "leanprover/lean4:${lean.tag}")
+      "nix/lean-toolchain.nix pins ${lean.tag}, but lean-toolchain says ${toolchainFile}"; lean;
 
     packagesFor = pkgs:
       pkgs.callPackage ./nix/package.nix {
@@ -49,7 +42,7 @@
     in {
       inherit (p) agora agora-server agora-ui;
       default = p.agora;
-      lean = (leanFor pkgs).lean-all;
+      lean = leanFor pkgs;
     });
 
     overlays.default = final: _prev: {
@@ -67,7 +60,7 @@
 
     devShells = forAllSystems (pkgs: {
       default = pkgs.mkShell {
-        packages = [(leanFor pkgs).lean-all pkgs.nodejs_22 pkgs.python3 pkgs.sqlite];
+        packages = [(leanFor pkgs) pkgs.nodejs_22 pkgs.python3 pkgs.sqlite];
       };
     });
 
