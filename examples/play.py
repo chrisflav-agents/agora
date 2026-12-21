@@ -79,7 +79,9 @@ def main():
             sys.exit(f"{symbol} never traded")
 
     # the agents traded with each other: in one auction of a symbol, one agent's AG bought and
-    # another's sold (fills are grouped by the auction they belong to)
+    # another's sold (fills are grouped by the auction or trade they belong to). In a uniform-price
+    # auction every buy meets some sell, so if the agents bought B and sold S of the volume V,
+    # at least B + S - V shares went from one agent to another
     events = []
     after = 0
     while True:
@@ -89,22 +91,42 @@ def main():
             break
         after = page[-1]["seq"]
     agents = set(tokens)
-    sides = collections.defaultdict(lambda: {"buy": set(), "sell": set()})
+    # (seq, symbol) -> total volume and per side {agent: quantity}
+    volume: dict[tuple[int, str], int] = {}
+    sides = collections.defaultdict(lambda: {"buy": collections.Counter(), "sell": collections.Counter()})
     auction = None
     for e in events:
+        p = e["payload"]
         if e["type"] == "AuctionCleared":
-            auction = (e["seq"], e["payload"].get("symbol"))
+            auction = (e["seq"], p.get("symbol"))
+            volume[auction] = p.get("volume", 0)
         elif e["type"] == "TradeExecuted":
-            auction = (e["seq"], e["payload"].get("symbol"))
+            auction = (e["seq"], p.get("symbol"))
+            volume[auction] = p.get("qty", 0)
         elif e["type"] == "Fill" and auction is not None:
-            p = e["payload"]
             if p.get("holder") in agents:
-                sides[auction][p["side"]].add(p["holder"])
-    crossings = [(k, s) for k, s in sides.items()
+                sides[auction][p["side"]][p["holder"]] += p.get("qty", 0)
+
+    def between_agents(key, s) -> int:
+        """Shares that certainly went from one agent to another in this auction."""
+        bought, sold = sum(s["buy"].values()), sum(s["sell"].values())
+        matched = max(0, bought + sold - volume.get(key, 0))
+        # an agent cannot trade with itself (it never has both sides open)
+        return matched if not set(s["buy"]) & set(s["sell"]) else 0
+
+    crossings = [(k, s, between_agents(k, s)) for k, s in sides.items()
                  if any(b != a for b in s["buy"] for a in s["sell"])]
-    print(f"auctions in which agents traded with each other: {len(crossings)}")
-    for (seq, sym), s in crossings[:5]:
-        print(f"  seq {seq} {sym}: bought by {sorted(s['buy'])}, sold by {sorted(s['sell'])}")
+    proven = [c for c in crossings if c[2] > 0]
+    print(f"auctions in which agents were on opposite sides: {len(crossings)}, "
+          f"with shares certainly matched between agents: {len(proven)} "
+          f"({sum(c[2] for c in proven)} shares)")
+
+    def fmt(c) -> str:
+        return ", ".join(f"{a} {q}" for a, q in sorted(c.items()))
+
+    for (seq, sym), s, matched in (proven or crossings)[:5]:
+        print(f"  seq {seq} {sym} (volume {volume.get((seq, sym), 0)}): bought by {fmt(s['buy'])}; "
+              f"sold by {fmt(s['sell'])}; at least {matched} between agents")
     if not crossings:
         sys.exit("the agents never traded with each other")
     board = clock.leaderboard()

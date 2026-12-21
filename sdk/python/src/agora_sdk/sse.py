@@ -48,7 +48,10 @@ class StreamMessage:
 
 
 class EventStream:
-    """An auto-reconnecting iterator over a world's event stream. Close it from any thread."""
+    """An auto-reconnecting iterator over a world's event stream. Close it from any thread.
+
+    `reconnect=False` ends the iteration (or raises) when the connection ends; `max_reconnects`
+    gives up after that many reconnects without a message in between (default: never)."""
 
     def __init__(self, client: "AgoraClient", world: str, *, types: Iterable[str] | None = None,
                  last_event_id: str | None = None, reconnect: bool = True, min_backoff: float = 0.5,
@@ -88,19 +91,17 @@ class EventStream:
         self.close()
 
     def __iter__(self) -> Iterator[StreamMessage]:
+        # reconnects since the last message: `max_reconnects` bounds these, not all connections
         failures = 0
         while not self._closed.is_set():
             try:
                 resp = self._connect()
-            except RateLimited as e:
-                self._sleep(e.retry_after or self._backoff(failures))
-                failures += 1
-                continue
-            except TransportError:
-                if not self.reconnect or self._exhausted():
+            except (RateLimited, TransportError) as e:
+                if not self.reconnect or self._exhausted(failures):
                     raise
-                self._sleep(self._backoff(failures))
                 failures += 1
+                retry_after = e.retry_after if isinstance(e, RateLimited) else None
+                self._sleep(retry_after or self._backoff(failures))
                 continue
             got_any = False
             try:
@@ -113,13 +114,15 @@ class EventStream:
                 log.info("event stream broke: %s", e)
             finally:
                 self._disconnect()
-            if self._closed.is_set() or not self.reconnect or self._exhausted():
+            if self._closed.is_set() or not self.reconnect:
                 return
             failures = 0 if got_any else failures + 1
+            if self._exhausted(failures):
+                return
             self._sleep(self._backoff(failures))
 
-    def _exhausted(self) -> bool:
-        return self.max_reconnects is not None and self.connections > self.max_reconnects
+    def _exhausted(self, failures: int) -> bool:
+        return self.max_reconnects is not None and failures > self.max_reconnects
 
     def _backoff(self, failures: int) -> float:
         base = min(self.max_backoff, self.min_backoff * (2 ** min(failures, 16)))
@@ -131,7 +134,8 @@ class EventStream:
     def _connect(self) -> http.client.HTTPResponse:
         client = self.client
         u = urllib.parse.urlsplit(client.base_url)
-        path = f"{u.path.rstrip('/')}/api/v1/worlds/{urllib.parse.quote(self.world)}/stream"
+        from .client import path_segment
+        path = f"{u.path.rstrip('/')}/api/v1/worlds/{path_segment(self.world)}/stream"
         if self.types:
             path += "?" + urllib.parse.urlencode({"types": ",".join(self.types)})
         headers = {"Accept": "text/event-stream", "User-Agent": client.user_agent}

@@ -25,3 +25,4 @@ __pycache__/
 /sdk/typescript/dist/
 /sdk/typescript/build-test/
 /examples/llm-agent/dist/
+/examples/llm-agent/build-test/

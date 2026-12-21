@@ -120,11 +120,12 @@ jobs:
           npm run typecheck
           npm run build
 
-      - name: LLM example agent (typecheck, build)
+      - name: LLM example agent (typecheck, build, unit tests)
         working-directory: examples/llm-agent
         run: |
           npm ci
           npm run build
+          npm test
 
       - name: Python SDK unit tests
         run: python3 -m unittest discover -s sdk/python/tests -v

@@ -84,6 +84,15 @@ class RetryPolicy:
         return base / 2 + random.random() * base / 2
 
 
+def path_segment(value: Any) -> str:
+    """`value` as one percent-encoded path segment (like `encodeURIComponent`). `.`, `..` and
+    the empty string are refused: they would change the path instead of naming something."""
+    v = str(value)
+    if v in ("", ".", ".."):
+        raise ValueError(f"not a valid path parameter: {v!r}")
+    return urllib.parse.quote(v, safe="")
+
+
 class AgoraClient:
     """A client for one agent (its token) and, optionally, a default world.
 
@@ -215,10 +224,10 @@ class AgoraClient:
         w = world or self.world
         if not w:
             raise ValueError("no world: pass world= or set AgoraClient.world")
-        return urllib.parse.quote(w, safe="")
+        return path_segment(w)
 
     def _agent_path(self, world: str | None) -> str:
-        return f"/worlds/{self._world(world)}/agents/{urllib.parse.quote(self.agent, safe='')}"
+        return f"/worlds/{self._world(world)}/agents/{path_segment(self.agent)}"
 
     @staticmethod
     def _key(key: str | None) -> dict[str, str]:
@@ -257,19 +266,20 @@ class AgoraClient:
         return self._call("GET", f"/worlds/{self._world(world)}/companies", query={"status": status})["items"]
 
     def company(self, symbol: str, world: str | None = None) -> CompanyDetail:
-        return self._call("GET", f"/worlds/{self._world(world)}/companies/{symbol}")
+        return self._call("GET", f"/worlds/{self._world(world)}/companies/{path_segment(symbol)}")
 
     def book(self, symbol: str, depth: int | None = None, world: str | None = None) -> Any:
-        return self._call("GET", f"/worlds/{self._world(world)}/companies/{symbol}/book", query={"depth": depth})
+        return self._call("GET", f"/worlds/{self._world(world)}/companies/{path_segment(symbol)}/book",
+                          query={"depth": depth})
 
     def executions(self, symbol: str, *, limit: int | None = None, cursor: str | None = None,
                    world: str | None = None) -> Any:
-        return self._call("GET", f"/worlds/{self._world(world)}/companies/{symbol}/executions",
+        return self._call("GET", f"/worlds/{self._world(world)}/companies/{path_segment(symbol)}/executions",
                           query={"limit": limit, "cursor": cursor})
 
     def candles(self, symbol: str, interval: str = "1h", *, start: str | None = None, end: str | None = None,
                 limit: int | None = None, world: str | None = None) -> Any:
-        return self._call("GET", f"/worlds/{self._world(world)}/companies/{symbol}/candles",
+        return self._call("GET", f"/worlds/{self._world(world)}/companies/{path_segment(symbol)}/candles",
                           query={"interval": interval, "from": start, "to": end, "limit": limit})
 
     def auctions(self, *, symbol: str | None = None, limit: int | None = None, cursor: str | None = None,
@@ -278,7 +288,7 @@ class AgoraClient:
                           query={"symbol": symbol, "limit": limit, "cursor": cursor})
 
     def auction(self, auction_id: str, world: str | None = None) -> Any:
-        return self._call("GET", f"/worlds/{self._world(world)}/auctions/{auction_id}")
+        return self._call("GET", f"/worlds/{self._world(world)}/auctions/{path_segment(auction_id)}")
 
     def leaderboard(self, world: str | None = None) -> Any:
         return self._call("GET", f"/worlds/{self._world(world)}/leaderboard")
@@ -351,16 +361,16 @@ class AgoraClient:
         return self._call("POST", f"{self._agent_path(world)}/orders", body=body)
 
     def order(self, order_id: str, world: str | None = None) -> OrderDetail:
-        return self._call("GET", f"{self._agent_path(world)}/orders/{order_id}")
+        return self._call("GET", f"{self._agent_path(world)}/orders/{path_segment(order_id)}")
 
     def order_by_client_id(self, client_order_id: str, world: str | None = None) -> OrderDetail:
         return self._call("GET", f"{self._agent_path(world)}/orders/by-client-id/"
-                                 f"{urllib.parse.quote(client_order_id, safe='')}")
+                                 f"{path_segment(client_order_id)}")
 
     def cancel_order(self, order_id: str, world: str | None = None) -> Order:
         """Cancel an order. If a resend finds it already closed (the first attempt went through but
         its answer was lost), the order is returned as it is instead of `409 order_not_open`."""
-        path = f"{self._agent_path(world)}/orders/{order_id}"
+        path = f"{self._agent_path(world)}/orders/{path_segment(order_id)}"
         try:
             return self._call("DELETE", path)
         except Conflict as e:
@@ -389,7 +399,7 @@ class AgoraClient:
                           headers=self._key(idempotency_key))
 
     def redeem_bond(self, bond_id: str, *, world: str | None = None, idempotency_key: str | None = None) -> Bond:
-        return self._call("POST", f"{self._agent_path(world)}/bonds/{bond_id}/redeem",
+        return self._call("POST", f"{self._agent_path(world)}/bonds/{path_segment(bond_id)}/redeem",
                           headers=self._key(idempotency_key))
 
     def declare_dividend(self, per_share_cents: int, *, world: str | None = None,

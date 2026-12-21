@@ -18,6 +18,8 @@
 //   node dist/agent.js --symbol LLMA --name "LLM Alpha"            # play until the world ends
 //   node dist/agent.js --once --dry-run                           # one turn without a model
 
+import { realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import Anthropic from "@anthropic-ai/sdk";
 import {
   AgoraClient,
@@ -28,6 +30,7 @@ import {
   Unauthenticated,
   newKey,
   roundDown,
+  buyReservation,
   roundUp,
   seqOf,
   type OrderIntent,
@@ -162,12 +165,36 @@ export class DryRunModel implements DecisionModel {
   }
 }
 
-/** Keeps the orders that pass the rules, in order, each checked as if the earlier ones were placed. */
-export function validate(snap: DecisionSnapshot, decision: Decision): { ok: OrderIntent[]; rejected: string[] } {
+/** What `validate` needs beyond the snapshot: the world's bond settings (`config.economics`). */
+export interface ValidateOptions {
+  /** The smallest bond principal (default 100 000 cents, as in docs/openapi.yaml). */
+  minBondCents?: number;
+}
+
+/**
+ * Keeps the orders that pass the rules, in order, each checked against the snapshot as it would be
+ * after the cancels and the earlier kept orders: their cash reservation (fees included), the shares
+ * they reserve, the stake room they use and the open-order count. Then checks the bond against the
+ * offered maturities (`bondRates`), `minBondCents`, `maxBonds` and the cash the kept orders leave.
+ */
+export function validate(
+  snap: DecisionSnapshot,
+  decision: Decision,
+  opts: ValidateOptions = {},
+): { ok: OrderIntent[]; rejected: string[]; bond: Decision["bond"] } {
   const ok: OrderIntent[] = [];
   const rejected: string[] = [];
   const cancelled = new Set(decision.cancel);
   let data = { ...snap.data, openOrders: snap.data.openOrders.filter((o) => !cancelled.has(o.id)) };
+  // cancels release what the cancelled orders reserved (the order fee stays paid)
+  for (const o of snap.data.openOrders) {
+    if (!cancelled.has(o.id)) continue;
+    const rest = o.quantity - o.filledQuantity;
+    if (o.side === "buy" && o.limitPrice != null)
+      data = withCash(data, buyReservation(rest, o.limitPrice, data.fees.tradeFeeBps));
+    else if (o.side === "sell") data = withReserved(data, o.symbol, -rest);
+    data = { ...data, limits: { ...data.limits, openOrders: Math.max(0, data.limits.openOrders - 1) } };
+  }
   for (const o of decision.orders.slice(0, MAX_ORDERS)) {
     const order: OrderIntent = { symbol: o.symbol, side: o.side, type: "limit", quantity: o.quantity, limitPrice: o.limitPrice };
     const problems = new DecisionSnapshot(data, snap.rules).checkOrder(order);
@@ -176,11 +203,15 @@ export function validate(snap: DecisionSnapshot, decision: Decision): { ok: Orde
       continue;
     }
     ok.push(order);
-    // account for the reservation and the open order before checking the next one
-    const reserve = o.side === "buy" ? o.quantity * o.limitPrice : 0;
+    // account for what the order reserves before checking the next one
+    if (o.side === "buy") {
+      data = withCash(data, -buyReservation(o.quantity, o.limitPrice, data.fees.tradeFeeBps, data.fees.orderFeeCents));
+      data = { ...data, market: data.market.map((m) => (m.symbol === o.symbol ? { ...m, stakeRoom: m.stakeRoom - o.quantity } : m)) };
+    } else {
+      data = withReserved(data, o.symbol, o.quantity);
+    }
     data = {
       ...data,
-      account: { ...data.account, availableCashCents: data.account.availableCashCents - reserve },
       openOrders: [
         ...data.openOrders,
         { ...(data.openOrders[0] ?? ({} as (typeof data.openOrders)[number])), id: `ord_pending${ok.length}`, symbol: o.symbol, side: o.side, status: "open", quantity: o.quantity, filledQuantity: 0, limitPrice: o.limitPrice },
@@ -188,7 +219,42 @@ export function validate(snap: DecisionSnapshot, decision: Decision): { ok: Orde
       limits: { ...data.limits, openOrders: data.limits.openOrders + 1 },
     };
   }
-  return { ok, rejected };
+  let bond = decision.bond;
+  if (bond) {
+    const problem = checkBond(data, bond, opts.minBondCents ?? 100_000, snap.rules?.maxBonds ?? 50);
+    if (problem) {
+      rejected.push(`bond of ${bond.principalCents} cents for ${bond.maturityDays} days: ${problem}`);
+      bond = null;
+    }
+  }
+  return { ok, rejected, bond };
+}
+
+type SnapshotData = DecisionSnapshot["data"];
+
+function withCash(data: SnapshotData, deltaCents: number): SnapshotData {
+  return { ...data, account: { ...data.account, availableCashCents: data.account.availableCashCents + deltaCents } };
+}
+
+/** Adds `delta` to the reserved quantity of a position (own-AG sells are tracked by `checkOrder`
+ * through the open orders, not a position). */
+function withReserved(data: SnapshotData, symbol: string, delta: number): SnapshotData {
+  return {
+    ...data,
+    positions: data.positions.map((p) => (p.symbol === symbol ? { ...p, reservedQuantity: Math.max(0, p.reservedQuantity + delta) } : p)),
+  };
+}
+
+/** Why the server would refuse the bond, or null. */
+function checkBond(data: SnapshotData, bond: NonNullable<Decision["bond"]>, minBondCents: number, maxBonds: number): string | null {
+  const { maturityDays, principalCents } = bond;
+  if (!data.bondRates.some((r) => r.maturityDays === maturityDays))
+    return `invalid_maturity (offered: ${data.bondRates.map((r) => r.maturityDays).join(", ") || "none"} days)`;
+  if (!Number.isInteger(principalCents) || principalCents < minBondCents) return `bond_too_small (minimum ${minBondCents} cents)`;
+  if (principalCents > data.account.availableCashCents)
+    return `insufficient_cash (${data.account.availableCashCents} cents available after the orders)`;
+  if (data.bonds.filter((b) => b.status === "active").length >= maxBonds) return `too_many_bonds (at most ${maxBonds})`;
+  return null;
 }
 
 class LlmAgent {
@@ -230,7 +296,7 @@ class LlmAgent {
         else throw e;
       }
     }
-    const { ok, rejected } = validate(snap, decision);
+    const { ok, rejected, bond } = validate(snap, decision, { minBondCents: world.config.economics?.minBondCents });
     for (const r of rejected) this.log(`rejected by the rules: ${r}`);
     for (const o of ok) {
       try {
@@ -241,10 +307,10 @@ class LlmAgent {
         else throw e;
       }
     }
-    if (decision.bond) {
+    if (bond) {
       try {
-        await this.client.buyBond(decision.bond.maturityDays, decision.bond.principalCents);
-        this.log(`bought a ${decision.bond.maturityDays}-day bond of ${decision.bond.principalCents} cents`);
+        await this.client.buyBond(bond.maturityDays, bond.principalCents);
+        this.log(`bought a ${bond.maturityDays}-day bond of ${bond.principalCents} cents`);
       } catch (e) {
         if (e instanceof RuleViolation) this.log(`bond refused: ${e.message}`);
         else throw e;
@@ -291,7 +357,10 @@ async function main() {
   else await agent.run();
 }
 
-main().catch((e: unknown) => {
-  process.stderr.write(`llm-agent: ${e instanceof Error ? e.message : String(e)}\n`);
-  process.exit(1);
-});
+// run only as a program, not when imported (the tests import `validate`)
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+  main().catch((e: unknown) => {
+    process.stderr.write(`llm-agent: ${e instanceof Error ? e.message : String(e)}\n`);
+    process.exit(1);
+  });
+}

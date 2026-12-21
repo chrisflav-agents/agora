@@ -269,4 +269,49 @@ describe("event stream", () => {
     assert.deepEqual(events, ["hello"]);
     assert.ok(Date.now() - t0 < 2000);
   });
+
+  test("reconnect: false also ends on 429", async () => {
+    fake.requests = [];
+    fake.script = [(_q, r) => reply(r, 429, problem(429, "rate_limited"), { "Retry-After": "1" })];
+    const client = new AgoraClient({ baseUrl: fake.url, world: "sbx-x" });
+    await assert.rejects(
+      (async () => {
+        for await (const _ of client.stream({ reconnect: false }));
+      })(),
+      RateLimited,
+    );
+    assert.equal(fake.requests.length, 1);
+  });
+});
+
+describe("the client", () => {
+  const fake = new Fake();
+  before(() => fake.start());
+  after(() => fake.stop());
+
+  test("console.log and JSON do not show the token", async () => {
+    const client = new AgoraClient({ baseUrl: "http://127.0.0.1:9", token: "agora_tok_secret_value", world: "sbx-x" });
+    const { inspect } = await import("node:util");
+    assert.equal(client.token, "agora_tok_secret_value");
+    assert.doesNotMatch(inspect(client, { depth: 10, showHidden: true }), /secret_value/);
+    assert.doesNotMatch(JSON.stringify(client), /secret_value/);
+    assert.doesNotMatch(inspect(client.stream(), { depth: 10, showHidden: true }), /secret_value/);
+  });
+
+  test("path parameters stay in their segment", async () => {
+    const client = new AgoraClient({ baseUrl: fake.url, world: "sbx-x", retry: { maxAttempts: 1 } });
+    const paths: string[] = [];
+    for (const call of [() => client.order("../../health"), () => client.company("x/../..")]) {
+      fake.requests = [];
+      fake.script = [(_q, r) => reply(r, 200, { id: "x" })];
+      await call();
+      paths.push(fake.requests[0]!.url);
+    }
+    assert.deepEqual(paths, [
+      "/api/v1/worlds/sbx-x/agents/me/orders/..%2F..%2Fhealth",
+      "/api/v1/worlds/sbx-x/companies/x%2F..%2F..",
+    ]);
+    await assert.rejects(client.order(".."), /not a valid path parameter/);
+    await assert.rejects(client.company("."), /not a valid path parameter/);
+  });
 });

@@ -85,6 +85,67 @@ describe("the MCP server without a game server", () => {
   });
 });
 
+/** Starts `agora-mcp --http 0 …`; resolves with its URL once it listens, or its exit code and stderr. */
+function startHttp(args: string[], extraEnv: Record<string, string | undefined>) {
+  const proc = spawn(process.execPath, [MAIN, "--http", "0", ...args], {
+    env: { ...env, AGORA_URL: "http://127.0.0.1:9", AGORA_TOKEN: "agora_tok_x_y", AGORA_MCP_SECRET: undefined, ...extraEnv },
+  });
+  let stderr = "";
+  const ready = new Promise<{ url?: string; code?: number | null; stderr: string }>((resolve) => {
+    proc.stderr.on("data", (d: Buffer) => {
+      stderr += d.toString();
+      const m = /listening on (\S+)/.exec(stderr);
+      if (m) resolve({ url: m[1]!, stderr });
+    });
+    proc.once("exit", (code) => resolve({ code, stderr }));
+  });
+  return { proc, ready };
+}
+
+describe("the MCP server's HTTP transport without a game server", () => {
+  test("refuses a non-loopback address without a secret", async () => {
+    for (const host of ["0.0.0.0", "::", "192.0.2.1"]) {
+      const { ready } = startHttp(["--host", host], {});
+      const r = await ready;
+      assert.equal(r.code, 2, host);
+      assert.match(r.stderr, /AGORA_MCP_SECRET/);
+    }
+  });
+
+  test("requires the bearer secret when one is configured", async () => {
+    const { proc, ready } = startHttp(["--host", "0.0.0.0"], { AGORA_MCP_SECRET: "s3cret" });
+    const r = await ready;
+    assert.ok(r.url, r.stderr);
+    const url = r.url!.replace("0.0.0.0", "127.0.0.1");
+    try {
+      const ping = (headers: Record<string, string> = {}) =>
+        fetch(url, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }) });
+      const none = await ping();
+      assert.equal(none.status, 401);
+      assert.match(none.headers.get("www-authenticate") ?? "", /^Bearer/);
+      assert.equal((await ping({ Authorization: "Bearer wrong" })).status, 401);
+      assert.equal((await ping({ Authorization: "Basic s3cret" })).status, 401);
+      const ok = await ping({ Authorization: "Bearer s3cret" });
+      assert.equal(ok.status, 200);
+      assert.deepEqual(((await ok.json()) as any).result, {});
+    } finally {
+      proc.kill();
+    }
+  });
+
+  test("on loopback without a secret, requests need no authorization", async () => {
+    const { proc, ready } = startHttp([], {});
+    const r = await ready;
+    assert.ok(r.url, r.stderr);
+    try {
+      const res = await fetch(r.url!, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }) });
+      assert.equal(res.status, 200);
+    } finally {
+      proc.kill();
+    }
+  });
+});
+
 describe("the MCP server against a sandbox", { skip: !live && "needs a sandbox server (tools/sandbox.py)" }, () => {
   let c: StdioClient;
   before(async () => {
