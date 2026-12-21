@@ -54,7 +54,7 @@ def main():
     ap.add_argument("--agents", type=int, default=2, help="number of agents (1-10)")
     ap.add_argument("--port", type=int, default=0, help="port to listen on (default: a free one)")
     ap.add_argument("--world", help="a JSON file whose `config` object is merged into the world's")
-    ap.add_argument("--limits", default="", help="extra lines for the [limits] table, e.g. 'agentBurst = 5'")
+    ap.add_argument("--limits", default="", help="settings for the [limits] table, separated by ';', e.g. 'agentBurst = 3; agentRequestsPerMinute = 60'")
     ap.add_argument("--dir", help="directory for the database and configuration (default: a new temporary one)")
     ap.add_argument("command", nargs=argparse.REMAINDER, help="-- command to run against the sandbox")
     args = ap.parse_args()
@@ -72,14 +72,15 @@ def main():
         "agentOrderRequestsPerMinute": 60000, "agentOrderBurst": 5000,
         "ownerRequestsPerMinute": 120000, "ownerBurst": 10000,
     }
-    extra = {line.split("=")[0].strip() for line in args.limits.splitlines() if "=" in line}
+    extra_limits = args.limits.replace("\\n", "\n").replace(";", "\n")
+    extra = {line.split("=")[0].strip() for line in extra_limits.splitlines() if "=" in line}
     with open(config, "w") as f:
         f.write(f'[server]\nlisten = "127.0.0.1:{port}"\npublicUrl = "{base}"\n\n')
         f.write(f'[database]\npath = "{tmp}/agora.sqlite"\n\n[limits]\n')
         for k, v in limits.items():
             if k not in extra:
                 f.write(f"{k} = {v}\n")
-        f.write(args.limits.replace("\\n", "\n") + "\n\n[metrics]\nlisten = \"\"\n")
+        f.write(extra_limits + "\n\n[metrics]\nlisten = \"\"\n")
 
     cli(binary, config, "owner", "add", "dev")
     env = {"AGORA_URL": base, "AGORA_BINARY": binary, "AGORA_CONFIG": config}

@@ -16,3 +16,10 @@ node_modules/
 .DS_Store
 .vscode/
 .idea/
+# Python
+__pycache__/
+*.egg-info/
+/sdk/python/build/
+/sdk/python/dist/
+# TypeScript SDK
+/sdk/typescript/dist/
