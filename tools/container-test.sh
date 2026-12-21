@@ -95,7 +95,10 @@ wait_healthy
 [ "$(worlds)" = after,before ] || fail "the worlds changed across a restart: $(worlds)"
 
 echo "== restore"
+# the server ends on docker stop's SIGTERM (through tini), not on the SIGKILL 10 s later
+t0=$(date +%s)
 docker stop "$name" >/dev/null
+[ $(($(date +%s) - t0)) -lt 8 ] || fail "the container did not stop on SIGTERM"
 docker run --rm -v "$volume:/var/lib/agora" -v "$work:/backup:ro" --entrypoint sh "$image" -c \
   'rm -f /var/lib/agora/agora.sqlite-wal /var/lib/agora/agora.sqlite-shm && cp /backup/backup.sqlite /var/lib/agora/agora.sqlite'
 docker start "$name" >/dev/null

@@ -71,8 +71,9 @@ LABEL org.opencontainers.image.title="agora" \
       org.opencontainers.image.source="https://github.com/chrisflav/agora" \
       org.opencontainers.image.licenses="Apache-2.0"
 # ca-certificates: the TLS client of the OIDC login (auth.oidc) trusts the system bundle.
+# tini: as process 1 it passes `docker stop`'s SIGTERM on to agora (process 1 itself would ignore it).
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates \
+ && apt-get install -y --no-install-recommends ca-certificates tini \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --system --gid 10001 agora \
  && useradd --system --uid 10001 --gid agora --home-dir /var/lib/agora --no-create-home \
@@ -89,5 +90,5 @@ EXPOSE 8080
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --start-interval=2s --retries=3 \
   CMD ["/usr/local/lib/agora/healthcheck.sh"]
-ENTRYPOINT ["agora"]
+ENTRYPOINT ["/usr/bin/tini", "--", "agora"]
 CMD ["serve", "--config", "/etc/agora/agora.toml"]

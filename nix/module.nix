@@ -272,7 +272,7 @@ in {
       }
       {
         assertion = cfg.settings.auth.oidc == null || cfg.settings.auth.oidc ? clientSecretFile;
-        message = "services.agora.settings.auth.oidc needs services.agora.oidcClientSecretFile.";
+        message = "services.agora.settings.auth.oidc needs services.agora.oidcClientSecretFile (or a clientSecretFile the agora user can read).";
       }
     ];
 
