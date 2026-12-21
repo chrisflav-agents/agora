@@ -1,0 +1,21 @@
+# The configuration of the container image (docs/design.md §9.2, docs/operations.md). Mount your own
+# file over /etc/agora/agora.toml to change it; keep `database.path` inside the volume
+# /var/lib/agora and `server.uiDir` at the UI shipped in the image.
+
+[server]
+listen = "0.0.0.0:8080"
+publicUrl = "http://127.0.0.1:8080"
+uiDir = "/usr/share/agora/ui"
+# The addresses whose X-Forwarded-For is believed: set the reverse proxy's address as the
+# container sees it (docs/operations.md, "Reverse proxy").
+trustedProxies = []
+
+[database]
+path = "/var/lib/agora/agora.sqlite"
+
+[auth]
+registration = "approval"
+
+[metrics]
+# Reachable from the container network only as long as the port is not published.
+listen = "0.0.0.0:9464"

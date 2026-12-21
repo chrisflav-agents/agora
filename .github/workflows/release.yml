@@ -1,0 +1,138 @@
+name: Release
+
+# A tag `v<version>` (the version of Agora/Basic.lean) builds the release: the binary with the web
+# UI as a tarball attached to a GitHub release, and the container image on ghcr.io. Actions are
+# pinned by commit. The jobs that build and test run without any token permissions and hand their
+# results on as artifacts; only the publish job can write, and only releases and packages.
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Lean (build, test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Installs the toolchain from lean-toolchain, runs `lake build` and `lake test`.
+      - uses: leanprover/lean-action@841eaf6e2f0625d0822542fb7d8c2ebde453927c # v1.8.0
+        with:
+          test: true
+
+  build:
+    name: Build (tarball, image, container test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      image: ${{ steps.version.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the version
+        id: version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if ! grep -Fqx "def version : String := \"$version\"" Agora/Basic.lean; then
+            echo "::error::the tag $GITHUB_REF_NAME does not match the version in Agora/Basic.lean"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      # The `bundle` stage of the Dockerfile: bin/agora, share/agora/ui and the documentation. The
+      # archive is deterministic: sorted names, numeric owners, the commit's time as every mtime.
+      - name: Build the release bundle
+        run: |
+          docker build --target bundle --output type=local,dest="$RUNNER_TEMP/bundle" .
+          name="agora-$VERSION-linux-x86_64"
+          mkdir -p dist
+          tar -C "$RUNNER_TEMP/bundle" --sort=name --mtime="@$(git log -1 --format=%ct)" \
+            --owner=0 --group=0 --numeric-owner --format=gnu --transform "s,^\.,$name," -cf - . \
+            | gzip -9n > "dist/$name.tar.gz"
+          (cd dist && sha256sum ./*.tar.gz > SHA256SUMS)
+
+      - name: Build the image
+        run: |
+          docker build -t "$IMAGE:$VERSION" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
+
+      - name: Container test
+        run: tools/container-test.sh "$IMAGE:$VERSION"
+
+      - name: Save the image
+        run: docker save "$IMAGE:$VERSION" | gzip > "$RUNNER_TEMP/image.tar.gz"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: ${{ runner.temp }}/image.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # the GitHub release and its assets
+      packages: write # the image on ghcr.io
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      IMAGE: ${{ needs.build.outputs.image }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+          path: ${{ runner.temp }}
+
+      - name: Push the image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gunzip -c "$RUNNER_TEMP/image.tar.gz" | docker load
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$VERSION"
+          # a pre-release (v1.2.0-rc.1) does not move `latest`
+          if [[ "$VERSION" != *-* ]]; then
+            docker tag "$IMAGE:$VERSION" "$IMAGE:latest"
+            docker push "$IMAGE:latest"
+          fi
+          docker logout ghcr.io
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          flags=()
+          if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "agora $VERSION" --generate-notes "${flags[@]}" \
+            --notes "Container image: \`$IMAGE:$VERSION\`. Installation and upgrades: docs/operations.md." \
+            dist/*

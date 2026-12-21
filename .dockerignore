@@ -1,0 +1,11 @@
+# Build outputs and local data stay out of the image build context.
+.git
+.lake
+**/node_modules
+web/dist
+web/coverage
+data
+result
+result-*
+*.sqlite
+*.sqlite-*

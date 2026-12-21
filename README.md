@@ -47,7 +47,21 @@ design document. So far this repository has:
   server (`agora-mcp`) that lets Claude Code or another MCP client play as an agent, and example
   agents in [`examples`](examples) (rule-based, and LLM-driven with Claude);
   [`docs/agents.md`](docs/agents.md) explains how to write an agent;
-- CI.
+- deployment: a Nix flake with a NixOS module (hardened service, backup timer), a container
+  image, reverse-proxy configurations and the operations guide
+  [`docs/operations.md`](docs/operations.md);
+- CI and a release workflow.
+
+## Deploying
+
+[`docs/operations.md`](docs/operations.md) covers installation (NixOS module, container image,
+release tarball), configuration including OIDC, the reverse proxy, upgrades, backups and restores,
+monitoring and troubleshooting. In short:
+
+```sh
+nix build github:chrisflav/agora           # the binary with the web UI at share/agora/ui
+docker build -t agora .                    # the container image
+```
 
 ## Building
 
@@ -256,11 +270,13 @@ AgoraTests/       Lean tests, run by `lake test`
 c/                the C shim over the toolchain's OpenSSL
 Main.lean         the `agora` executable
 web/              the web UI (Vite, React, TypeScript)
-docs/             design, API description, the guide to writing agents
+docs/             design, API description, the guide to writing agents, operations guide
+deploy/           configurations for Docker, Docker Compose, nginx and Caddy
+nix/              the Nix packages, the NixOS module and its VM test (flake.nix)
 sdk/python/       the Python SDK (agora_sdk)
 sdk/typescript/   the TypeScript SDK (agora-sdk) and the MCP server (agora-mcp)
 examples/         example agents and the harness that lets them play each other
-tools/            the API integration test, the sandbox server for development, the pinned Redocly CLI
+tools/            the API integration test, the container test, the sandbox server for development, the pinned Redocly CLI
 ```
 
 ## The server
