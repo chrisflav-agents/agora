@@ -1613,7 +1613,7 @@ export interface components {
                 enabled?: boolean;
                 /** @default 20000000 */
                 cashCentsPerCompany?: number;
-                /** @default 400 */
+                /** @default 1200 */
                 spreadBps?: number;
                 /** @default 200 */
                 quoteQty?: number;

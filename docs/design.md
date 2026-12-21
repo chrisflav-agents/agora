@@ -1532,7 +1532,7 @@ per-AG budget whenever an AG is founded.
 For each listed AG: fair value `f = BVPS_prev` (book value, deliberately not the mark, so that
 nobody can move the market maker's quotes by trading small amounts, §3.12); quotes a bid at `roundDown(f · (10 000 −
 spreadBps/2) / 10 000)` and an ask at `roundUp(f · (10 000 + spreadBps/2) / 10 000)` (default
-`spreadBps` 400), each for `quoteQty` shares (default 200), skewed by inventory: per 1 % of its
+`spreadBps` 1 200), each for `quoteQty` shares (default 200), skewed by inventory: per 1 % of its
 inventory limit held, both quotes move down by 1 bps. It stops bidding in an AG when its position
 reaches `maxInventoryBps` (default 500) of `issued`, stops asking when it holds nothing, and stops
 quoting entirely for the rest of the world day if its NAV fell by more than `dailyLossLimitBps`

@@ -98,7 +98,7 @@ structure RulesConfig where
 structure MarketMakerConfig where
   enabled : Bool := true
   cashCentsPerCompany : Nat := 20000000
-  spreadBps : Nat := 400
+  spreadBps : Nat := 1200
   quoteQty : Nat := 200
   maxInventoryBps : Nat := 500
   dailyLossLimitBps : Nat := 200

@@ -49,7 +49,7 @@ def unitTests : List Test := [
   test "§5.8.1 the market maker quotes BVPS ± spread/2 for quoteQty shares, no ask without shares" do
     let sim ← callWorld ["AAA", "BBB"] (houseConfig)
     let bid := ordersOf sim "mm" "AAA" .buy
-    expectEq (bid.map (·.limit)) [980] "bid at 1 000 · (1 − 2 %)"
+    expectEq (bid.map (·.limit)) [940] "bid at 1 000 · (1 − 6 %)"
     expectEq (bid.map (·.quantity)) [200] "quoteQty"
     expectEq (ordersOf sim "mm" "AAA" .sell).length 0 "no ask without shares",
   test "§5.8.1 quotes: inventory skew, inventory limit, cash" do
@@ -61,15 +61,15 @@ def unitTests : List Test := [
     -- 2 500 shares = half of the inventory limit (5 % of 100 000): both quotes 50 bps lower
     let h := h0.setPosition "AAA" 2500
     let (b, a) := MarketMaker.quotes cfg s "AAA" h 100000000
-    expectEq (b.map (·.limit)) (some 975) "bid 1 000 · (1 − 2 % − 0.5 %)"
-    expectEq (a.map (·.limit)) (some 1015) "ask 1 000 · (1 + 2 % − 0.5 %)"
+    expectEq (b.map (·.limit)) (some 935) "bid 1 000 · (1 − 6 % − 0.5 %)"
+    expectEq (a.map (·.limit)) (some 1055) "ask 1 000 · (1 + 6 % − 0.5 %)"
     expectEq (a.map (·.quantity)) (some 200) "ask quoteQty"
     -- at the inventory limit: no bid
     let (b, a) := MarketMaker.quotes cfg s "AAA" (h0.setPosition "AAA" 5000) 100000000
     expect b.isNone "no bid at the inventory limit"
-    expectEq (a.map (·.limit)) (some 1010) "ask skewed by 100 bps"
+    expectEq (a.map (·.limit)) (some 1050) "ask skewed by 100 bps"
     -- little cash: a smaller bid
-    let (b, _) := MarketMaker.quotes cfg s "AAA" h0 (100 * 981)
+    let (b, _) := MarketMaker.quotes cfg s "AAA" h0 (100 * 941)
     expectEq (b.map (·.quantity)) (some 100) "as many shares as the cash covers (price plus fee)",
   test "§5.8.1 the market maker's ask stays a tick below the founding fund's offer" do
     let cfg : MarketMakerConfig := {}
@@ -77,8 +77,8 @@ def unitTests : List Test := [
     expectEq (sim.s.fundOffer? "AAA") (some 1000) "the fund offers at book value"
     let h := (sim.s.holder "mm").setPosition "AAA" 2500
     let (b, a) := MarketMaker.quotes cfg sim.s "AAA" h 100000000
-    expectEq (b.map (·.limit)) (some 975) "the bid is unchanged"
-    expectEq (a.map (·.limit)) (some 999) "ask min(1 015, 1 000 − 1 tick)",
+    expectEq (b.map (·.limit)) (some 935) "the bid is unchanged"
+    expectEq (a.map (·.limit)) (some 999) "ask min(1 055, 1 000 − 1 tick)",
   test "§5.8.1 the market maker stops for the day at its daily loss limit and resumes the next day" do
     let mut sim ← callWorld ["AAA", "BBB"] (houseConfig)
     -- a loss of more than 2 % of its NAV: move cash out of the market maker
