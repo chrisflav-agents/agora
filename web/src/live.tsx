@@ -8,6 +8,7 @@ import { api } from "./api/client";
 import { openWorldStream, type StreamStatus } from "./api/sse";
 import type { World } from "./api/types";
 import { throttle, useResource, type Resource } from "./data";
+import { useSession } from "./session";
 
 type Handler = (type: string, data: unknown) => void;
 
@@ -65,13 +66,21 @@ export function WorldProvider({ worldId, children }: { worldId: string; children
   const reloadWorld = world.reload;
   const clock = useMemo(() => newestClock(world.data, world.at, streamTime, rate), [world.data, world.at, streamTime, rate]);
 
+  // the stream is opened with the session's cookie: once the session is known, and again whenever
+  // it changes (after a logout, without the private messages)
+  const { state: session } = useSession();
+  const viewer = session.status === "loading" ? undefined : (session.session?.account.id ?? null);
+
   useEffect(() => {
+    if (viewer === undefined) return;
     // the world's status and schedule change with these messages; re-read it, not too often
     const refetch = throttle(reloadWorld, 2000);
     const stop = openWorldStream({
       worldId,
       onStatus: setStatus,
       onGap: () => setEpoch((e) => e + 1),
+      // the session ended (logged out elsewhere, expired): drop it and the private data shown
+      onUnauthenticated: () => api.reportUnauthenticated(),
       onMessage: (type, data) => {
         if (type === "hello" || type === "heartbeat") {
           const t = Date.parse((data as { worldTime?: string }).worldTime ?? "");
@@ -88,7 +97,7 @@ export function WorldProvider({ worldId, children }: { worldId: string; children
       stop();
       refetch.cancel();
     };
-  }, [worldId, reloadWorld]);
+  }, [worldId, reloadWorld, viewer]);
 
   useEffect(() => {
     if (epoch > 0) reloadWorld();
