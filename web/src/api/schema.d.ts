@@ -1627,7 +1627,7 @@ export interface components {
                 count?: number;
                 /** @default 5000000 */
                 cashCents?: number;
-                /** @default 576 */
+                /** @default 864 */
                 ordersPerDay?: number;
                 /** @default 100 */
                 maxQty?: number;
@@ -1641,6 +1641,11 @@ export interface components {
                  * @default 1000000
                  */
                 cashCentsPerCompany?: number;
+                /**
+                 * @description Cap on a noise trader's daily top-ups to its base budget over the season, in bps of that budget (design §5.8.3).
+                 * @default 20000
+                 */
+                topUpCapBps?: number;
             };
             fundamental?: {
                 /** @default true */

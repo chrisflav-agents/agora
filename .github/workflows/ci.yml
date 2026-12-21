@@ -33,7 +33,7 @@ jobs:
         run: lake exe agora --version
 
       # The strategy simulation of docs/design.md §3.14 in its quick form (docs/economics.md:
-      # the full protocol takes about half an hour on 16 threads and is run by hand).
+      # the full protocol takes about 15 to 20 minutes on 16 threads and is run by hand).
       - name: Simulation smoke run
         run: lake exe agora simulate --smoke --threads 4
 

@@ -220,9 +220,7 @@ def checkValuation (s : WorldState) (t : Time) (v : Valuation) : Except String U
       let my := (v.companies.find? (·.symbol == y)).map (·.mark) |>.getD cy.mark
       -- §3.4.2: the mark, at most BVPS_prev, at least maxMarkdownBps below it
       let b := cy.bvpsPrev.toNat
-      let floor := b - b * (min 10000 cfg.rules.maxMarkdownBps) / 10000
-      let floor := if b * (10000 - min 10000 cfg.rules.maxMarkdownBps) % 10000 == 0 then floor
-        else b * (10000 - min 10000 cfg.rules.maxMarkdownBps) / 10000
+      let floor := b * (10000 - min 10000 cfg.rules.maxMarkdownBps) / 10000
       nav := nav + (h.position y : Int) * (if my ≥ b then b else if my ≥ floor then my else floor : Nat)
     ensure (cv.nav == nav) s!"§3.4.2: NAV of {cv.symbol} is {cv.nav}, recomputed {nav}"
     let out := s.outstanding cv.symbol

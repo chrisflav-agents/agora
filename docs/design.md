@@ -1406,8 +1406,15 @@ world-wide sequence number `seq` (from 1, gap-free) and the world time it happen
 `DividendDeclared`, `DividendPaid {company, perShare, recipients…}`, `PrngAdvanced`,
 `ValuationComputed {navs, marks, bvps, scores, leaderboard}`, `TradingHalted`, `TradingResumed`.
 
-Events are serialized as JSON with a `type` field and a `v` (schema version) field; the decoder
-accepts every version ever written (the event log is never rewritten).
+Events are serialized as JSON with a `type` field and a `v` (schema version) field; the event
+log is never rewritten.
+
+*Clarification:* `v` is also the engine's rules version: it changes whenever the engine would
+decide the same commands differently (version 2: the house agents of §5.8), because a world's log
+is replayed and its commands re-decided (`verify-world`, §5.9). The server refuses to load a world
+whose events carry another version, with a message naming both versions, instead of continuing it
+under different rules; such a world is run with the engine that created it. The decoder
+accepts only the current version.
 
 *Clarification:* the engine also records `WorldDayStarted` (day boundary), `HouseTurn` (the next
 house turn in continuous mode), `ClockAdvanced` (manual sandbox clocks) and
@@ -1536,8 +1543,10 @@ AG, funded when the AG is founded). Exempt from rule 3 (two-sided quotes) and ru
 for `quoteQty` shares or less: a bid only as large as its available cash covers (price plus fee)
 and the room left under its inventory limit, an ask only as large as its position. A quote that
 no longer matches (BVPS changed, a partial fill, the skew moved) is cancelled and replaced like the
-founding fund's offer. The skew is `⌊position · 100 / inventoryLimit⌋` bps, at most 100, and the ask
-stays at least one tick above the bid. A quote outside the order collar (§3.9 rule 5) is not
+founding fund's offer. The skew is `⌊position · 100 / inventoryLimit⌋` bps, at most 100. While
+the founding fund offers shares of the AG (§5.8.2), the ask is at most one tick below the fund's
+offer price (an ask at or above it would only ever fill after the fund's); it stays at least one
+tick above the bid. A quote outside the order collar (§3.9 rule 5) is not
 placed. "NAV" is the market maker's NAV with the valuation prices of the last valuation point
 (§3.4.2); its loss today is the NAV at the day's start plus the budget received since, minus the
 NAV now. When it exceeds `dailyLossLimitBps` of the former, the engine records
@@ -1574,26 +1583,42 @@ of house turns in a world day (call mode: `dayLengthSeconds / intervalSeconds`; 
 `(closeSecondOfDay − openSecondOfDay) / turnSeconds`, turns outside trading hours are skipped).
 At each house turn, each noise trader places `⌊ordersPerDay / turnsPerDay⌋` orders, and one more
 iff an integer `r` drawn uniformly from `[0, turnsPerDay)` is below `ordersPerDay mod turnsPerDay`
-(default `ordersPerDay` 576, i.e. 4 orders per trader and call round). For each order it picks an
-AG uniformly, a side uniformly (sell only if it holds shares of
-that AG, otherwise buy), a quantity uniformly in `[1, maxQty]` (default 100; a sell at most its
-available shares), and `k` uniformly in `[−priceRangeBps, priceRangeBps]` (default 1 000), with
-limit price `roundDown(⌊BVPS_prev · (10 000 + k) / 10 000⌋)` for buys and
+(default `ordersPerDay` 864, i.e. 6 orders per trader and call round). For each order it draws a
+side: a sell with probability `σ`, the share of its NAV held in shares (valued as in §3.4.2 at the
+last valuation point), if it has available shares of any AG, otherwise a buy; then an AG,
+uniformly among those it has available shares of (sells) or among all (buys); a quantity
+uniformly in `[1, maxQty]` (default 100; a sell at most its available shares, a buy at most what
+its available cash covers at the limit plus fee), and `k` uniformly in
+`[−priceRangeBps, priceRangeBps]` (default 1 000), with limit price
+`roundDown(⌊BVPS_prev · (10 000 + k) / 10 000⌋)` for buys and
 `roundUp(⌈BVPS_prev · (10 000 + k) / 10 000⌉)` for sells, time in force `ioc` (the order takes
-what the book offers at the next auction, or at once in continuous trading, and expires). Orders
-that a rule rejects are dropped silently. Provides unpredictable flow around book value.
+what the book offers at the next auction, or at once in continuous trading, and expires). While
+the founding fund offers shares of the AG, a sell, and a buy once `σ ≥ 50 %`, is limited to one
+tick below the fund's offer price: the noise traders buy new shares from the fund only until half
+their NAV is in shares, and otherwise trade with each other, the market maker and the players. A
+draw for an AG in which the trader has an open order on the other side is dropped, so that a
+noise trader never trades with itself (house funds are exempt from rule 3, and a call auction
+has no self-trade prevention). Orders that a rule rejects are dropped silently. Provides
+unpredictable flow around book value.
+
+At each world-day boundary, a noise trader whose cash is below its base budget
+`B = cashCents + cashCentsPerCompany · (AGs founded)` receives the difference from the bank, as
+long as its top-ups in the season stay within `topUpCapBps` of `B` (default 20 000, i.e. twice
+the base budget): its loss stays within the budget it received, at most `B · (1 + topUpCapBps / 10 000)`.
 
 *Clarification:* noise traders act only at the periodic house turns (after each call round; every
 `turnSeconds` in continuous mode, during the continuous phase and the closing auction), not at the
-extra turns after opening, closing and volatility auctions. With the defaults (5 traders, 20 orders
+extra turns after opening, closing and volatility auctions. With the defaults (5 traders, 30 orders
 a round) every call round of a world with AGs has noise orders, and the defaults of §5.8.3 were
 fixed by the simulation of §3.14 (docs/economics.md). The orders are `ioc` rather than `day`
 orders because unfilled day orders filled the limit of 10 open orders per holder and symbol (§3.9
 rule 6) within hours, after which a noise trader could place nothing in that AG until the day
-ended. A noise buy at or above book value meets the founding fund's offer, so in a world without
-players the noise traders' budgets end up with the fund within a few days, and trading stops once
-the market maker's inventory limit is reached; players who buy the noise sells below book keep
-the flow going (docs/economics.md §5).
+ended. With side draws independent of the holdings and no top-up, every noise buy at or above book
+value met the founding fund's offer, which never buys back: in a world without players the noise
+traders' cash ended up with the fund within 5–10 days, and the market maker, unable to sell above
+the fund's offer, sat at its inventory limit. With the rules above, cash cycles between the noise
+traders and the market maker, and a world of house agents and 10 idle AGs trades in every call
+round of a 30-day season (docs/economics.md §5).
 
 #### 5.8.4 Fundamental trader (`fundamental`)
 
