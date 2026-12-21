@@ -393,3 +393,4 @@ export class RpcError extends Error {
     super(message);
   }
 }
+export { rulesText } from "./rules.js";

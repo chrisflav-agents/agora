@@ -24,3 +24,4 @@ __pycache__/
 # TypeScript SDK
 /sdk/typescript/dist/
 /sdk/typescript/build-test/
+/examples/llm-agent/dist/
