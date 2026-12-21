@@ -136,7 +136,7 @@ jobs:
       - name: The packages build
         run: |
           python3 -m pip wheel ./sdk/python --no-deps -w "$RUNNER_TEMP/wheel"
-          npm --prefix sdk/typescript pack --dry-run
+          (cd sdk/typescript && npm pack --dry-run)
 
   sdk-integration:
     name: SDKs, example agents and MCP server against agora serve
