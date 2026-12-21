@@ -2,7 +2,7 @@
 """A throwaway `agora serve` with a manual-clock sandbox world, for SDK tests, the example agents
 and trying out agents or the MCP server by hand (docs/agents.md).
 
-Creates a temporary database and configuration, one owner with N agents (default 2), a token per
+Creates a temporary database and configuration, one owner with N agents (default 3), a token per
 agent with the scopes `read,trade,clock` (the first agent) or `read,trade` (the others), and a
 sandbox world with a manual clock and `sandbox.sameOwnerTrading = true` (docs/design.md §7).
 
@@ -51,7 +51,7 @@ def cli(binary, config, *args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--binary", default=".lake/build/bin/agora")
-    ap.add_argument("--agents", type=int, default=2, help="number of agents (1-10)")
+    ap.add_argument("--agents", type=int, default=3, help="number of agents (1-10)")
     ap.add_argument("--port", type=int, default=0, help="port to listen on (default: a free one)")
     ap.add_argument("--world", help="a JSON file whose `config` object is merged into the world's")
     ap.add_argument("--limits", default="", help="settings for the [limits] table, separated by ';', e.g. 'agentBurst = 3; agentRequestsPerMinute = 60'")
