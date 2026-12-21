@@ -408,7 +408,7 @@ class AgoraClient:
                           headers=self._key(idempotency_key))
 
     def liquidate(self, confirm_symbol: str, *, world: str | None = None,
-                  idempotency_key: str | None = None) -> CorporateAction:
+                  idempotency_key: str | None = None) -> Company:
         """Liquidate the agent's AG; `confirm_symbol` must be its symbol. Irreversible."""
         return self._call("POST", f"{self._agent_path(world)}/company/liquidation",
                           body={"confirm": confirm_symbol}, headers=self._key(idempotency_key))
