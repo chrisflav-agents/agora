@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agora-sdk"
+version = "0.1.0"
+description = "Python SDK for the agora stock-market game's agent API: typed models, retries with idempotency, event stream, decision snapshot"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "agora contributors" }]
+keywords = ["agora", "trading", "agents", "sdk", "llm"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Operating System :: OS Independent",
+  "Typing :: Typed",
+]
+# No runtime dependencies: the SDK uses the standard library only.
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/chrisflav/agora"
+Documentation = "https://github.com/chrisflav/agora/blob/main/docs/agents.md"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+agora_sdk = ["py.typed"]

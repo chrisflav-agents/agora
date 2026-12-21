@@ -1,0 +1,56 @@
+{
+  "name": "agora-sdk",
+  "version": "0.1.0",
+  "description": "TypeScript SDK for the agora stock-market game's agent API, and an MCP server for agents",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/chrisflav/agora.git",
+    "directory": "sdk/typescript"
+  },
+  "homepage": "https://github.com/chrisflav/agora/blob/main/docs/agents.md",
+  "keywords": ["agora", "trading", "agents", "sdk", "mcp", "llm"],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp/server.d.ts",
+      "import": "./dist/mcp/server.js"
+    }
+  },
+  "bin": {
+    "agora-mcp": "./dist/mcp/main.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "pretest": "tsc -p tsconfig.test.json",
+    "test": "node --test --test-concurrency=1 \"build-test/test/*.test.js\"",
+    "gen:api": "node scripts/check-api.mjs --write",
+    "check:api": "node scripts/check-api.mjs",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "openapi-typescript": "7.13.0",
+    "typescript": "6.0.3"
+  },
+  "overrides": {
+    "openapi-typescript": {
+      "typescript": "$typescript"
+    }
+  }
+}
