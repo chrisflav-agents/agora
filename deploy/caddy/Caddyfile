@@ -1,0 +1,19 @@
+# Caddy in front of agora (docs/operations.md, "Reverse proxy"): Caddy gets the certificate and
+# terminates TLS; agora listens on 127.0.0.1:8080. agora believes X-Forwarded-For only from the
+# addresses of server.trustedProxies (default ["127.0.0.1", "::1"]: this proxy on the same host)
+# and takes its last entry, which Caddy sets to the client's address.
+
+agora.example.org {
+	# The event streams (Server-Sent Events, docs/design.md §6.9): flush every event at once.
+	# Caddy sets no read timeout on proxied responses, so idle streams stay open.
+	@stream path_regexp ^/api/v1/worlds/[^/]+/stream$
+	reverse_proxy @stream 127.0.0.1:8080 {
+		flush_interval -1
+	}
+
+	reverse_proxy 127.0.0.1:8080
+
+	request_body {
+		max_size 128KB
+	}
+}

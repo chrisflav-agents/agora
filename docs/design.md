@@ -2485,6 +2485,18 @@ decisions (§3.9 rule 10); it never acts automatically.
   `HEALTHCHECK` against `/api/v1/health`, volume `/var/lib/agora`.
 - Releases: tagged versions build both artifacts in CI (later phase).
 
+*Clarification:* the NixOS module runs the service as a dedicated system user `agora` instead of
+`DynamicUser`, so that `agora-manage` (the command line as that user) and the backup service can
+share the state directory with it; the hardening is the same. The backup timer keeps the newest
+48 backups and the newest of each of the last 30 days, in `/var/backup/agora`. The Lean stage of
+the image and the Nix package build with the release binaries of the pinned toolchain (checked
+against their checksums); `docs/operations.md` is the operations guide. A tag `v<version>` (the
+version of `Agora/Basic.lean`) runs `.github/workflows/release.yml`: a tarball of the binary and
+the UI attached to a GitHub release, and the image `ghcr.io/chrisflav/agora:<version>`. CI checks
+the deployment with a NixOS VM test (`nix/vm-test.nix`) and a container test
+(`tools/container-test.sh`): both serve UI and API, pass `/health`, survive a restart and come
+back from a backup.
+
 ### 9.7 Logs
 
 JSON lines on stderr: `time`, `level`, `msg`, `requestId`, `principal` (ids only), route template,

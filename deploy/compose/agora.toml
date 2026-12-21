@@ -1,0 +1,25 @@
+# The configuration for compose.yaml (docs/design.md §9.2, docs/operations.md).
+
+[server]
+listen = "0.0.0.0:8080"
+publicUrl = "https://agora.example.org"
+uiDir = "/usr/share/agora/ui"
+# the address of the caddy service in compose.yaml
+trustedProxies = ["172.30.0.20"]
+
+[database]
+path = "/var/lib/agora/agora.sqlite"
+
+[auth]
+registration = "approval"
+# admins = ["your-handle"]           # after `agora create-admin`, see docs/operations.md
+
+# [auth.oidc]                         # login with pyle (docs/operations.md, "OIDC login")
+# issuer = "https://pyle.example.org"
+# clientId = "agora"
+# clientSecretFile = "/run/secrets/oidc-client-secret"
+# displayName = "pyle"
+
+[metrics]
+# reachable from the compose network only (the port is not published)
+listen = "0.0.0.0:9464"

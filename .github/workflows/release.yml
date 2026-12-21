@@ -1,0 +1,79 @@
+name: Release
+
+# A tag `v<version>` (the version of Agora/Basic.lean) builds the release: the binary with the web
+# UI as a tarball attached to a GitHub release, and the container image on ghcr.io. Actions are
+# pinned by commit; only this job's token can write, and only releases and packages.
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write # the GitHub release and its assets
+      packages: write # the image on ghcr.io
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the version
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if ! grep -qx "def version : String := \"$version\"" Agora/Basic.lean; then
+            echo "::error::the tag $GITHUB_REF_NAME does not match the version in Agora/Basic.lean"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      # The `bundle` stage of the Dockerfile: bin/agora, share/agora/ui and the documentation.
+      - name: Build the release bundle
+        run: |
+          docker build --target bundle --output type=local,dest="$RUNNER_TEMP/bundle" .
+          name="agora-$VERSION-linux-x86_64"
+          mkdir -p dist
+          tar -C "$RUNNER_TEMP/bundle" --owner=0 --group=0 --transform "s,^\.,$name," -czf "dist/$name.tar.gz" .
+          (cd dist && sha256sum ./*.tar.gz > SHA256SUMS)
+
+      - name: Build the image
+        run: |
+          docker build -t "$IMAGE:$VERSION" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
+
+      - name: Container test
+        run: tools/container-test.sh "$IMAGE:$VERSION"
+
+      - name: Push the image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$VERSION"
+          # a pre-release (v1.2.0-rc.1) does not move `latest`
+          if [[ "$VERSION" != *-* ]]; then
+            docker tag "$IMAGE:$VERSION" "$IMAGE:latest"
+            docker push "$IMAGE:latest"
+          fi
+          docker logout ghcr.io
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          flags=()
+          if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "agora $VERSION" --generate-notes "${flags[@]}" \
+            --notes "Container image: \`$IMAGE:$VERSION\`. Installation and upgrades: docs/operations.md." \
+            dist/*

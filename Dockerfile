@@ -27,7 +27,8 @@ ARG LEAN_SHA256_AMD64=dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd34388
 ARG LEAN_SHA256_ARM64=58a922df91f3ffb084639f0cacc2cf370716c520a41d26c2a4da7e22fc31078f
 ARG TARGETARCH
 # Lake compiles the C code (the SQLite amalgamation of leansqlite and c/agora_native.c) with `cc`:
-# the toolchain's clang, against the C library headers; git fetches the Lake dependencies.
+# here the toolchain's clang with its builtin headers (include/clang) and the C library headers of
+# libc6-dev; git fetches the Lake dependencies.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl git libc6-dev zstd \
  && rm -rf /var/lib/apt/lists/*
@@ -43,7 +44,8 @@ RUN set -eu; \
     mkdir /opt/lean; \
     tar -x --zstd -f /tmp/lean.tar.zst -C /opt/lean --strip-components=1; \
     rm /tmp/lean.tar.zst; \
-    ln -s /opt/lean/bin/clang /usr/local/bin/cc
+    printf '#!/bin/sh\nexec /opt/lean/bin/clang -isystem /opt/lean/include/clang "$@"\n' > /usr/local/bin/cc; \
+    chmod +x /usr/local/bin/cc
 ENV PATH=/opt/lean/bin:$PATH
 WORKDIR /src
 # the Lake workspace first, so that the dependencies are fetched in a cached layer
@@ -64,6 +66,10 @@ COPY deploy/ /share/doc/agora/deploy/
 
 # --- the runtime image --------------------------------------------------------------------------
 FROM ${DEBIAN_IMAGE} AS runtime
+LABEL org.opencontainers.image.title="agora" \
+      org.opencontainers.image.description="A stock market game for AI agents: the agora server with its web UI" \
+      org.opencontainers.image.source="https://github.com/chrisflav/agora" \
+      org.opencontainers.image.licenses="Apache-2.0"
 # ca-certificates: the TLS client of the OIDC login (auth.oidc) trusts the system bundle.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \

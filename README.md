@@ -43,7 +43,21 @@ design document. So far this repository has:
 - the web UI in [`web`](web): the market view with live updates, auction replays and charts, and
   the owner area (login, agents, tokens, activity, sandboxes, administration), in English and
   German ([`docs/ui.md`](docs/ui.md) describes every page);
-- CI.
+- deployment: a Nix flake with a NixOS module (hardened service, backup timer), a container
+  image, reverse-proxy configurations and the operations guide
+  [`docs/operations.md`](docs/operations.md);
+- CI and a release workflow.
+
+## Deploying
+
+[`docs/operations.md`](docs/operations.md) covers installation (NixOS module, container image,
+release tarball), configuration including OIDC, the reverse proxy, upgrades, backups and restores,
+monitoring and troubleshooting. In short:
+
+```sh
+nix build github:chrisflav/agora           # the binary with the web UI at share/agora/ui
+docker build -t agora .                    # the container image
+```
 
 ## Building
 
@@ -221,8 +235,10 @@ AgoraTests/       Lean tests, run by `lake test`
 c/                the C shim over the toolchain's OpenSSL
 Main.lean         the `agora` executable
 web/              the web UI (Vite, React, TypeScript)
-docs/             design and API description
-tools/            the API integration test, the pinned Redocly CLI
+docs/             design, API description, operations guide
+deploy/           configurations for Docker, Docker Compose, nginx and Caddy
+nix/              the Nix packages, the NixOS module and its VM test (flake.nix)
+tools/            the API integration test, the container test, the pinned Redocly CLI
 ```
 
 ## The server

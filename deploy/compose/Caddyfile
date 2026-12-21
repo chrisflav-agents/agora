@@ -1,0 +1,14 @@
+# Caddy for compose.yaml (docs/operations.md); see deploy/caddy/Caddyfile for the notes.
+
+agora.example.org {
+	@stream path_regexp ^/api/v1/worlds/[^/]+/stream$
+	reverse_proxy @stream agora:8080 {
+		flush_interval -1
+	}
+
+	reverse_proxy agora:8080
+
+	request_body {
+		max_size 128KB
+	}
+}

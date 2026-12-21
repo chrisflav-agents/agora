@@ -1,0 +1,49 @@
+# agora behind Caddy with Docker Compose (docs/operations.md, "Docker"). Copy this directory, set
+# your host name in Caddyfile and agora.toml, then `docker compose up -d`.
+#
+# Caddy has a fixed address on the network, so that agora can name it in server.trustedProxies and
+# believe the client addresses it forwards (rate limits are per client address).
+
+services:
+  agora:
+    image: ghcr.io/chrisflav/agora:latest # or a release tag, e.g. ghcr.io/chrisflav/agora:0.1.0
+    # build: ../..                        # or build the image from this repository
+    restart: unless-stopped
+    volumes:
+      - agora-data:/var/lib/agora
+      - ./agora.toml:/etc/agora/agora.toml:ro
+    # secrets:
+    #   - oidc-client-secret             # mounted at /run/secrets/oidc-client-secret
+    networks:
+      agora:
+        ipv4_address: 172.30.0.10
+
+  caddy:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      agora:
+        ipv4_address: 172.30.0.20
+
+# secrets:
+#   oidc-client-secret:
+#     file: ./oidc-client-secret          # readable by uid 10001 (the agora user of the image)
+
+volumes:
+  agora-data:
+  caddy-data:
+  caddy-config:
+
+networks:
+  agora:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
