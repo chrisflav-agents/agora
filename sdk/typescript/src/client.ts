@@ -19,7 +19,7 @@ import type {
   paths,
 } from "./schema.js";
 import { DecisionSnapshot } from "./snapshot.js";
-import { EventStream, type StreamOptions } from "./sse.js";
+import { EventStream, pathSegment, type StreamOptions } from "./sse.js";
 
 export const VERSION = "0.1.0";
 
@@ -132,7 +132,8 @@ type KeyOpt = WorldOpt & { idempotencyKey?: string };
  */
 export class AgoraClient {
   readonly baseUrl: string;
-  token: string | undefined;
+  // a private field, so `console.log(client)` and `JSON.stringify` do not show the token
+  #token: string | undefined;
   world: string | undefined;
   agent: string;
   timeoutMs: number;
@@ -146,7 +147,7 @@ export class AgoraClient {
 
   constructor(opts: ClientOptions) {
     this.baseUrl = opts.baseUrl.replace(/\/+$/, "");
-    this.token = opts.token;
+    this.#token = opts.token;
     this.world = opts.world;
     this.agent = opts.agent ?? "me";
     this.timeoutMs = opts.timeoutMs ?? 30_000;
@@ -154,6 +155,14 @@ export class AgoraClient {
     this.userAgent = opts.userAgent ?? `agora-sdk-typescript/${VERSION}`;
     this.fetchImpl = opts.fetch ?? fetch;
     this.sleep = opts.sleep ?? sleepMs;
+  }
+
+  /** The agent token (not shown by `console.log`). */
+  get token(): string | undefined {
+    return this.#token;
+  }
+  set token(token: string | undefined) {
+    this.#token = token;
   }
 
   /** `AGORA_URL` (default http://127.0.0.1:8080), `AGORA_TOKEN`, `AGORA_WORLD`. */
@@ -177,7 +186,7 @@ export class AgoraClient {
     let url = (path as string).replace(/\{(\w+)\}/g, (_, name: string) => {
       const v = opts.params?.[name];
       if (v === undefined) throw new Error(`missing path parameter ${name} for ${path}`);
-      return encodeURIComponent(String(v));
+      return pathSegment(String(v));
     });
     const query = new URLSearchParams();
     for (const [k, v] of Object.entries((opts.query ?? {}) as Record<string, unknown>)) {

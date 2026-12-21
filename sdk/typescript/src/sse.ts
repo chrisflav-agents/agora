@@ -10,6 +10,13 @@
 import { RateLimited, TransportError, errorFor } from "./errors.js";
 import type { StreamEvent } from "./schema.js";
 
+/** `value` as one percent-encoded path segment. `.` and `..` are refused: URL parsing (also
+ * of `%2E%2E`) would turn them into a step up the path. */
+export function pathSegment(value: string): string {
+  if (value === "." || value === ".." || value === "") throw new Error(`not a valid path parameter: ${JSON.stringify(value)}`);
+  return encodeURIComponent(value);
+}
+
 export interface StreamMessage {
   /** `<seq>.<k>`; null for derived messages (`hello`, `heartbeat`, `book`, `resync`). */
   id: string | null;
@@ -53,11 +60,15 @@ export class EventStream implements AsyncIterable<StreamMessage> {
   private readonly abort = new AbortController();
   private readonly opts: StreamOptions;
 
+  // private, so `console.log(stream)` does not show the token
+  readonly #conn: Conn;
+
   constructor(
-    private readonly conn: Conn,
+    conn: Conn,
     readonly world: string,
     opts: StreamOptions = {},
   ) {
+    this.#conn = conn;
     this.opts = opts;
     this.lastEventId = opts.lastEventId;
     opts.signal?.addEventListener("abort", () => this.close(), { once: true });
@@ -103,7 +114,7 @@ export class EventStream implements AsyncIterable<StreamMessage> {
         res = await this.connect();
       } catch (e) {
         if (this.closed) return;
-        if (e instanceof RateLimited) {
+        if (e instanceof RateLimited && reconnect && !exhausted()) {
           failures++;
           await this.wait(e.retryAfter !== undefined ? e.retryAfter * 1000 : this.backoff(failures));
           continue;
@@ -133,15 +144,15 @@ export class EventStream implements AsyncIterable<StreamMessage> {
   }
 
   private async connect(): Promise<Response> {
-    let path = `/api/v1/worlds/${encodeURIComponent(this.world)}/stream`;
+    let path = `/api/v1/worlds/${pathSegment(this.world)}/stream`;
     if (this.opts.types?.length) path += `?types=${encodeURIComponent(this.opts.types.join(","))}`;
-    const headers: Record<string, string> = { Accept: "text/event-stream", "User-Agent": this.conn.userAgent };
-    if (this.conn.token) headers.Authorization = `Bearer ${this.conn.token}`;
+    const headers: Record<string, string> = { Accept: "text/event-stream", "User-Agent": this.#conn.userAgent };
+    if (this.#conn.token) headers.Authorization = `Bearer ${this.#conn.token}`;
     if (this.lastEventId) headers["Last-Event-ID"] = this.lastEventId;
     this.connections++;
     let res: Response;
     try {
-      res = await this.conn.fetch(this.conn.baseUrl + path, { headers, signal: this.abort.signal });
+      res = await this.#conn.fetch(this.#conn.baseUrl + path, { headers, signal: this.abort.signal });
     } catch (e) {
       throw new TransportError(`event stream: ${(e as Error).message}`, { cause: e });
     }

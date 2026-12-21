@@ -214,6 +214,44 @@ class RetryTest(unittest.TestCase):
             self.client.me()
 
 
+class PathEncodingTest(unittest.TestCase):
+    """Every path parameter is one percent-encoded segment, like the TypeScript client's."""
+
+    def setUp(self):
+        self.fake = Fake()
+        self.client = AgoraClient(self.fake.url, "agora_tok_x_y", world="sbx-x", timeout=2,
+                                  retry=RetryPolicy(max_attempts=1))
+
+    def tearDown(self):
+        self.fake.close()
+
+    def path(self, call):
+        self.fake.script = [lambda h: h.reply(200, {"id": "x", "config": {"rules": {}}})]
+        call()
+        return self.fake.requests[-1][1]
+
+    def test_dot_dot_inputs_stay_in_their_segment(self):
+        c = self.client
+        agent = "/api/v1/worlds/sbx-x/agents/me"
+        cases = [
+            (lambda: c.order("../../../../../../health"), f"{agent}/orders/..%2F..%2F..%2F..%2F..%2F..%2Fhealth"),
+            (lambda: c.cancel_order("../x"), f"{agent}/orders/..%2Fx"),
+            (lambda: c.order_by_client_id("a/b?c"), f"{agent}/orders/by-client-id/a%2Fb%3Fc"),
+            (lambda: c.redeem_bond("../../company/liquidation"), f"{agent}/bonds/..%2F..%2Fcompany%2Fliquidation/redeem"),
+            (lambda: c.company("x/../.."), "/api/v1/worlds/sbx-x/companies/x%2F..%2F.."),
+            (lambda: c.executions("../a"), "/api/v1/worlds/sbx-x/companies/..%2Fa/executions"),
+            (lambda: c.candles("a#b"), "/api/v1/worlds/sbx-x/companies/a%23b/candles?interval=1h"),
+            (lambda: c.auction("../../health"), "/api/v1/worlds/sbx-x/auctions/..%2F..%2Fhealth"),
+            (lambda: c.get_world("../../health#"), "/api/v1/worlds/..%2F..%2Fhealth%23"),
+        ]
+        for call, want in cases:
+            self.assertEqual(self.path(call), want)
+        for bad in (lambda: c.order(".."), lambda: c.book("."), lambda: c.auction(""),
+                    lambda: c.get_world("..")):
+            with self.assertRaises(ValueError):
+                bad()
+
+
 class StreamTest(unittest.TestCase):
     def setUp(self):
         self.fake = Fake()
@@ -255,6 +293,29 @@ class StreamTest(unittest.TestCase):
         sent = [r[2].get("Last-Event-ID") for r in self.fake.requests]
         self.assertEqual(sent, [None, "5.1", "6.0"])
         self.assertEqual(stream.last_event_id, "6.0")
+
+    def test_max_reconnects_counts_reconnects_without_a_message(self):
+        # a stream that reconnects now and then but gets messages in between keeps going
+        msg = self.sse([("1.0", "order", {"type": "order"})])
+        self.fake.script = [msg, msg, msg, msg]
+        got = []
+        stream = self.client.stream(min_backoff=0.01, max_backoff=0.02, max_reconnects=1)
+        for m in stream:
+            got.append(m.id)
+            if len(got) == 4:
+                stream.close()
+        self.assertEqual(got, ["1.0"] * 4)
+        # without messages: the first connection and max_reconnects reconnects, then it stops
+        self.fake.requests.clear()
+        self.fake.script = [self.sse([])] * 5
+        self.assertEqual(list(self.client.stream(min_backoff=0.01, max_backoff=0.02, max_reconnects=2)), [])
+        self.assertEqual(len(self.fake.requests), 3)
+
+    def test_no_reconnect_on_rate_limit(self):
+        self.fake.script = [lambda h: h.reply(429, problem(429, "rate_limited"), {"Retry-After": "1"})]
+        with self.assertRaises(RateLimited):
+            list(self.client.stream(reconnect=False))
+        self.assertEqual(len(self.fake.requests), 1)
 
     def test_close_from_another_thread(self):
         def slow(h):
