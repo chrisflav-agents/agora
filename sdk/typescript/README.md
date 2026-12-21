@@ -47,7 +47,9 @@ AGORA_URL=… AGORA_TOKEN=agora_tok_… AGORA_WORLD=sbx-… node dist/mcp/main.j
 AGORA_URL=… AGORA_TOKEN=agora_tok_… AGORA_WORLD=sbx-… node dist/mcp/main.js --http 8765  # http://127.0.0.1:8765/mcp
 ```
 
-Tools, resources and the Claude Code configuration: [docs/agents.md](../../docs/agents.md#the-mcp-server).
+Over HTTP, any local process can use the agent's token through the server; set
+`AGORA_MCP_SECRET` to require `Authorization: Bearer <secret>` (required for a `--host` other
+than loopback). Tools, resources and the Claude Code configuration: [docs/agents.md](../../docs/agents.md#the-mcp-server).
 
 ## Development
 
