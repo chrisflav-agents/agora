@@ -134,6 +134,21 @@ def cancels (es : Array Event) : Array (OrderId × CancelReason) :=
     | .orderCancelled id r _ _ => some (id, r)
     | _ => none
 
+/-- The executions in which one holder was on both sides, as `(time, symbol, holder)`: a holder
+with a buy fill and a sell fill in the same call auction (the fills after one `auctionCleared`) or
+the same continuous trade (the fills after one `tradeExecuted`). -/
+def selfTrades (es : Array Event) : Array (Time × Symbol × HolderId) := Id.run do
+  let mut execution : Nat := 0
+  let mut sides : Std.HashMap (Nat × HolderId) (Time × Symbol × Bool × Bool) := {}
+  for e in es do
+    match e.body with
+    | .auctionCleared .. | .tradeExecuted .. => execution := e.seq
+    | .fill _ h sym side _ _ _ _ _ =>
+      let (_, _, b, sl) := sides.getD (execution, h) (e.time, sym, false, false)
+      sides := sides.insert (execution, h) (e.time, sym, b || side == .buy, sl || side == .sell)
+    | _ => pure ()
+  return sides.toArray.filterMap fun ((_, h), (t, sym, b, sl)) => if b && sl then some (t, sym, h) else none
+
 /-- The open orders of a holder. -/
 def Sim.ordersOf (sim : Sim) (h : HolderId) : List Order := sim.s.ordersOf h
 

@@ -44,6 +44,18 @@ def inCollar (s : WorldState) (sym : Symbol) (limit : Nat) : Bool :=
   | some i => withinCollar i.refPrice limit s.config.rules.orderCollarBps
   | none => false
 
+/-- The founding fund's offer price in `sym`, if it has one (§5.8.2). The house funds' sells stay a
+tick below it: at or above it they would only ever fill after the fund's. -/
+def fundOffer? (s : WorldState) (sym : Symbol) : Option Nat :=
+  ((s.ordersOf HolderId.ipo).filter fun o => o.symbol == sym && o.side == .sell).foldl
+    (fun acc o => some (match acc with | some l => min l o.limit | none => o.limit)) none
+
+/-- `limit`, but at most one tick below the founding fund's offer in `sym`, if it has one. -/
+def belowFundOffer (s : WorldState) (sym : Symbol) (limit : Nat) : Nat :=
+  match s.fundOffer? sym with
+  | some p => min limit (prevPrice p)
+  | none => limit
+
 end WorldState
 
 /-- An order the market maker or the fundamental trader wants to have in the book. -/
@@ -77,7 +89,7 @@ def quotes (cfg : MarketMakerConfig) (s : WorldState) (sym : Symbol) (h : Holder
   let half := cfg.spreadBps / 2
   let bidPx := roundDown (f * (10000 - min 10000 (half + skew)) / 10000)
   let askRaw := ceilDiv (f * (10000 + half - min (10000 + half) skew)) 10000
-  let askPx := max (roundUp askRaw) (nextPrice bidPx)
+  let askPx := max (s.belowFundOffer sym (roundUp askRaw)) (nextPrice bidPx)
   let lim := inventoryLimit cfg c.issued
   let feeBps := s.config.economics.tradeFeeBps
   let affordable := if bidPx = 0 then 0 else (max 0 freeCash).toNat / reservePerShare feeBps bidPx
@@ -106,31 +118,50 @@ def turnsPerDay (cfg : WorldConfig) : Nat :=
     let m := cfg.matching.continuous
     max 1 ((m.closeSecondOfDay - m.openSecondOfDay) / cfg.house.turnSeconds)
 
-/-- One noise order (§5.8.3): an AG drawn uniformly, a side drawn uniformly (a sell only if the
-trader has shares of that AG to sell, otherwise a buy), a quantity in `[1, maxQty]` and `k` in
-`[−priceRangeBps, priceRangeBps]`; the limit is `roundDown(⌊BVPS·(10 000 + k)/10 000⌋)` for buys and
-`roundUp(⌈BVPS·(10 000 + k)/10 000⌉)` for sells, time in force `ioc`: the order takes what the
-book offers at the next auction (or at once in continuous trading) and expires, so that noise
-orders never pile up against the limit of open orders per symbol (§3.9 rule 6). -/
+/-- The share of a noise trader's NAV held in shares, in bps, with the prices of the last
+valuation point (§5.8.3): the probability that its next order is a sell. -/
+def sellBps (s : WorldState) (h : Holder) : Nat :=
+  let shares := h.holdingsValue s.lastValuationPrice
+  let nav := h.cash + shares
+  if nav ≤ 0 then 0 else (shares * 10000 / nav).toNat
+
+/-- One noise order (§5.8.3): a side, a sell with probability `sellBps` (the share of its NAV held
+in shares, so that the cash it pays for shares comes back as they are sold) if it has shares to
+sell, otherwise a buy; an AG drawn uniformly from those it has available shares of (sells) or
+from all (buys); a quantity in `[1, maxQty]`, for a sell at most its available shares and for a
+buy at most what its available cash covers; and `k` in `[−priceRangeBps, priceRangeBps]`. The
+limit is `roundDown(⌊BVPS·(10 000 + k)/10 000⌋)` for buys and `roundUp(⌈BVPS·(10 000 + k)/10 000⌉)`
+for sells, time in force `ioc`: the order takes what the book offers at the next auction (or at
+once in continuous trading) and expires, so that noise orders never pile up against the limit of
+open orders per symbol (§3.9 rule 6). A draw on the side opposite to an order the trader still
+has open in that AG is skipped, so that it never trades with itself in an auction (house funds
+are exempt from rule 3). -/
 def draw (cfg : NoiseTradersConfig) (s : WorldState) (syms : Array Symbol) (h : Holder) (g : Prng) :
     Option PlaceOrder × Prng := Id.run do
   if syms.isEmpty then return (none, g)
-  let (i, g) := g.below syms.size
-  let sym := syms[i]!
-  let (sideN, g) := g.below 2
+  let (sideN, g) := g.below 10000
+  let held := syms.filter (h.availableShares · > 0)
+  let sb := sellBps s h
+  let side := if sideN < sb && !held.isEmpty then Side.sell else .buy
+  let pool := if side == .sell then held else syms
+  let (i, g) := g.below pool.size
+  let sym := pool[i]!
   let (q, g) := g.below cfg.maxQty
   let r : Int := cfg.priceRangeBps
   let (k, g) := g.range (-r) r
   let some c := s.company? sym | return (none, g)
+  if (s.ordersOf h.id).any fun o => o.symbol == sym && o.side == side.opposite then return (none, g)
   let f := c.bvpsPrev.toNat
-  let avail := h.availableShares sym
-  let side := if sideN == 1 && avail > 0 then Side.sell else .buy
   let x := (f : Int) * (10000 + k)
   let limit := match side with
-    | .buy => roundDown (x / 10000).toNat
-    | .sell => roundUp (ceilDiv x.toNat 10000)
-  let qty := if side == .sell then min (q + 1) avail else q + 1
-  if limit < 1 || qty == 0 then return (none, g)
+    | .buy =>
+      let l := roundDown (x / 10000).toNat
+      if sb ≥ 5000 then s.belowFundOffer sym l else l
+    | .sell => s.belowFundOffer sym (roundUp (ceilDiv x.toNat 10000))
+  if limit < 1 then return (none, g)
+  let affordable := (max 0 h.availableCash).toNat / reservePerShare s.config.economics.tradeFeeBps limit
+  let qty := if side == .sell then min (q + 1) (h.availableShares sym) else min (q + 1) affordable
+  if qty == 0 then return (none, g)
   return (some { holder := h.id, clientOrderId := "", symbol := sym, side, quantity := qty,
                  limitPrice := some limit, tif := .ioc }, g)
 

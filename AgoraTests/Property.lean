@@ -295,6 +295,11 @@ def runWorld (cfg : WorldConfig) (seed steps : Nat) : IO Coverage := do
     sim ← sim.tick (max sim.s.time cfg.endsAt)
     cov := cov.addEvents (sim.events.extract k sim.events.size)
   expect (sim.s.status == .ended && sim.s.valuation.final) "the season ended with a final valuation"
+  -- nobody is ever on both sides of one execution: not the agents (rule 3, self-trade
+  -- prevention) and not the house agents (§5.8.3); the founding fund is excluded, as the random
+  -- commands place its orders by hand
+  let selfs := (selfTrades sim.events).filter (·.2.2 != HolderId.ipo)
+  expect selfs.isEmpty s!"executions with the same holder on both sides: {selfs.toList.take 3}"
   -- every event survives a JSON round trip
   for e in sim.events do
     match Event.fromJson? (Event.toJson e) with

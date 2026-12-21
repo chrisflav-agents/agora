@@ -55,7 +55,8 @@ def unitTests : List Test := [
   test "§5.8.1 quotes: inventory skew, inventory limit, cash" do
     let cfg : MarketMakerConfig := {}
     let sim ← callWorld ["AAA", "BBB"] (houseConfig)
-    let s := sim.s
+    -- without the founding fund's offer, which caps the ask (see the next test)
+    let s := { sim.s with orders := sim.s.orders.filter fun _ o => o.holder != HolderId.ipo }
     let h0 := s.holder "mm"
     -- 2 500 shares = half of the inventory limit (5 % of 100 000): both quotes 50 bps lower
     let h := h0.setPosition "AAA" 2500
@@ -70,6 +71,14 @@ def unitTests : List Test := [
     -- little cash: a smaller bid
     let (b, _) := MarketMaker.quotes cfg s "AAA" h0 (100 * 981)
     expectEq (b.map (·.quantity)) (some 100) "as many shares as the cash covers (price plus fee)",
+  test "§5.8.1 the market maker's ask stays a tick below the founding fund's offer" do
+    let cfg : MarketMakerConfig := {}
+    let sim ← callWorld ["AAA", "BBB"] (houseConfig)
+    expectEq (sim.s.fundOffer? "AAA") (some 1000) "the fund offers at book value"
+    let h := (sim.s.holder "mm").setPosition "AAA" 2500
+    let (b, a) := MarketMaker.quotes cfg sim.s "AAA" h 100000000
+    expectEq (b.map (·.limit)) (some 975) "the bid is unchanged"
+    expectEq (a.map (·.limit)) (some 999) "ask min(1 015, 1 000 − 1 tick)",
   test "§5.8.1 the market maker stops for the day at its daily loss limit and resumes the next day" do
     let mut sim ← callWorld ["AAA", "BBB"] (houseConfig)
     -- a loss of more than 2 % of its NAV: move cash out of the market maker
@@ -89,7 +98,7 @@ def unitTests : List Test := [
     sim ← sim.tick (t0 + day + 11 * minute)
     expect (!sim.s.house.mmStopped) "a new day"
     expect ((sim.s.ordersOf "mm").length > 0) "quoting again",
-  test "§5.8.3 noise traders: ioc orders within ±10 % of BVPS, at most maxQty shares, 4 per turn" do
+  test "§5.8.3 noise traders: ioc orders within ±10 % of BVPS, at most maxQty shares, 6 per turn" do
     let mut sim ← callWorld ["AAA", "BBB", "CCC"] (houseConfig)
     for n in [1:20] do sim ← sim.round n
     let os := sim.events.filterMap fun e => match e.body with
@@ -100,12 +109,82 @@ def unitTests : List Test := [
       expect (o.tif == .ioc) "time in force ioc"
       expect (o.quantity ≥ 1 && o.quantity ≤ 100) "quantity in [1, maxQty]"
       expect (o.limit ≥ 900 && o.limit ≤ 1100) s!"limit {o.limit} within ±10 % of BVPS 1 000"
-    -- 576 orders a day over 144 rounds: 4 per trader and turn, at the opening turn and 19 rounds
-    expect (os.size ≤ 5 * 4 * 20) s!"at most four orders per trader and turn ({os.size})"
-    expect (os.size ≥ 5 * 4 * 10) s!"most draws give an order ({os.size})"
+    -- 864 orders a day over 144 rounds: 6 per trader and turn, at the opening turn and 19 rounds
+    expect (os.size ≤ 5 * 6 * 20) s!"at most six orders per trader and turn ({os.size})"
+    expect (os.size ≥ 5 * 6 * 10) s!"most draws give an order ({os.size})"
     -- ioc: only the orders of the last turn wait for the next auction; older ones expired
     let open_ := sim.s.orders.values.filter (·.holder.startsWith "noise-")
-    expect (open_.length ≤ 5 * 4) s!"only the last turn's noise orders are open ({open_.length})",
+    expect (open_.length ≤ 5 * 6) s!"only the last turn's noise orders are open ({open_.length})",
+  test "§5.8.3 noise traders sell with the share of their NAV held in shares, below the fund's offer" do
+    let cfg : NoiseTradersConfig := {}
+    let sim ← callWorld ["AAA", "BBB"] (houseConfig)
+    -- without noise-1's open orders, which would block draws on the other side
+    let s := { sim.s with orders := sim.s.orders.filter fun _ o => o.holder != "noise-1" }
+    let syms := #["AAA", "BBB"]
+    let draws (h : Holder) : Array PlaceOrder := Id.run do
+      let mut g := Prng.ofWords 1 2 3 4
+      let mut out := #[]
+      for _ in [0:400] do
+        let (p, g') := NoiseTrader.draw cfg s syms h g
+        g := g'
+        if let some p := p then out := out.push p
+      return out
+    -- only cash: only buys
+    let h0 := { (s.holder "noise-1") with cash := 1000000, reservedCash := 0, positions := {}, reservedShares := {} }
+    expectEq (NoiseTrader.sellBps s h0) 0 "no shares"
+    expect ((draws h0).all (·.side == .buy)) "only buys"
+    -- 3 000 AAA at 1 000 and A$ 10 000 cash: 75 % of the NAV in shares
+    let h1 := h0.setPosition "AAA" 3000
+    expectEq (NoiseTrader.sellBps s h1) 7500 "75 % in shares"
+    let ds := draws h1
+    let sells := ds.filter (·.side == .sell)
+    expect (sells.size * 100 ≥ ds.size * 65 && sells.size * 100 ≤ ds.size * 85)
+      s!"about 75 % sells ({sells.size} of {ds.size})"
+    expect (sells.all (·.symbol == "AAA")) "sells only what it holds"
+    expect (sells.all fun p => p.limitPrice.getD 0 ≤ 999) "sells a tick below the fund's offer at 1 000"
+    -- over half in shares, it buys only from others: below the fund's offer as well
+    expect ((ds.filter (·.side == .buy)).all fun p => p.limitPrice.getD 0 ≤ 999) "buys below the offer"
+    -- a buy never asks for more than its cash covers
+    let h2 := { h0 with cash := 5000 }
+    expect ((draws h2).all fun p => p.quantity * p.limitPrice.getD 0 ≤ 5000) "within its cash",
+  test "§5.8.3 a noise trader never draws against its own open order in an AG" do
+    let cfg : NoiseTradersConfig := {}
+    let mut sim ← callWorld ["AAA"] (houseConfig)
+    -- noise-1 has an open buy in AAA and shares to sell: every draw in AAA is a buy or nothing
+    let h := ((sim.s.holder "noise-1").setPosition "AAA" 100000)
+    let o0 : Order := default
+    let o : Order :=
+      { o0 with id := 999999, holder := "noise-1", symbol := "AAA", side := .buy, limit := 950, quantity := 1 }
+    let s := { sim.s with orders := sim.s.orders.insert o.id o }
+    let mut g := Prng.ofWords 5 6 7 8
+    let mut n := 0
+    for _ in [0:200] do
+      let (p, g') := NoiseTrader.draw cfg s #["AAA"] h g
+      g := g'
+      if let some p := p then
+        expect (p.side == .buy) "no sell next to its own open buy"
+        n := n + 1
+    expect (n > 0) "buys are still drawn",
+  test "§5.8.3 noise traders are topped up to their base budget each day, within the season cap" do
+    -- no noise orders, so that only the test moves the trader's cash
+    let cfg := { houseConfig with house := { noiseTraders := { topUpCapBps := 5000, ordersPerDay := 0 } } }
+    let mut sim ← callWorld ["AAA", "BBB"] cfg
+    -- base budget 5 000 000 + 2 · 1 000 000; cap 50 % of it
+    let base : Nat := 7000000
+    sim := { sim with s := sim.s.modifyHolder "noise-1" (fun h => { h with cash := h.cash - 2000000 })
+                               |>.modifyHolder HolderId.bank (fun h => { h with cash := h.cash + 2000000 }) }
+    let c1 := sim.cash "noise-1"
+    sim ← sim.tick (t0 + day + minute)
+    let topUps := (budgets sim.events).filter (·.1 == "noise-1")
+    expectEq (topUps.back?.map (·.2)) (some ((base : Int) - c1).toNat) "topped up to the base budget"
+    sim := { sim with s := sim.s.modifyHolder "noise-1" (fun h => { h with cash := h.cash - 3000000 })
+                               |>.modifyHolder HolderId.bank (fun h => { h with cash := h.cash + 3000000 }) }
+    let k := sim.events.size
+    sim ← sim.tick (t0 + 2 * day + minute)
+    let b := (budgets (sim.events.extract k sim.events.size)).filter (·.1 == "noise-1")
+    let first := (topUps.back?.map (·.2)).getD 0
+    expectEq (b.map (·.2)) #[base / 2 - first] "what is left of the cap"
+    expectEq (sim.s.house.funded.getD "noise-1" 0) (base + base / 2) "the season's top-ups at the cap",
   test "§5.8.3 noise traders: ordersPerDay = 2 · turnsPerDay gives every trader two orders a turn" do
     let cfg := { houseConfig with house := { noiseTraders := { ordersPerDay := 288 } } }
     let mut sim ← callWorld ["AAA", "BBB"] cfg
@@ -156,14 +235,27 @@ def tradedRounds (sim : Sim) : Nat × Nat := Id.run do
   return (rounds.values.filter id |>.length, rounds.size)
 
 def worldTests : List Test := [
-  test "§11 a world with only house agents and 10 idle AGs trades every round" do
+  test "§11 a world with only house agents and 10 idle AGs trades every round of a 30-day season" do
     let syms := ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "GGG", "HHH", "III", "JJJ"]
     let mut sim ← callWorld syms (houseConfig 3)
-    -- three world days of rounds
-    sim ← sim.tick (t0 + hour + 3 * day + minute)
-    let (traded, total) := tradedRounds sim
-    expect (total ≥ 3 * 144 - 1) s!"{total} rounds ran"
-    expectEq traded total "rounds with an execution",
+    -- a whole 30-day season of rounds, a day at a time
+    for d in [1:31] do
+      let k := sim.events.size
+      sim ← sim.tick (t0 + hour + d * day + minute)
+      let es := sim.events.extract k sim.events.size
+      let (traded, total) := tradedRounds { sim with events := es }
+      expect (total ≥ 143) s!"day {d}: {total} rounds ran"
+      expectEq traded total s!"day {d}: rounds with an execution"
+      expectEq (selfTrades es).size 0 s!"day {d}: executions with the same holder on both sides"
+    -- the noise traders' cash cycles: their top-ups stay within the season cap
+    let cfg : NoiseTradersConfig := {}
+    let base := cfg.cashCents + cfg.cashCentsPerCompany * syms.length
+    for i in [1:cfg.count + 1] do
+      let id := HolderId.noise i
+      let funded := sim.s.house.funded.getD id 0
+      expect (funded ≤ base + base * cfg.topUpCapBps / 10000) s!"{id}: funded {funded} within the cap"
+      let loss : Int := funded - sim.s.houseNav (sim.s.holder id) (t0 + hour + 30 * day + minute)
+      expect (loss ≤ funded) s!"{id}: loss {loss} within its budget {funded}",
   test "§11 house losses stay within their budgets in a 30-day season with scripted strategies" do
     let kinds := Sim.Kind.all ++ Sim.Kind.all
     match Sim.runSeason { houseConfig with house := {} } 30 7 kinds with

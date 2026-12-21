@@ -107,13 +107,15 @@ structure MarketMakerConfig where
 structure NoiseTradersConfig where
   count : Nat := 5
   cashCents : Nat := 5000000
-  ordersPerDay : Nat := 576
+  ordersPerDay : Nat := 864
   maxQty : Nat := 100
   /-- Noise limits lie within `±priceRangeBps` of BVPS (§5.8.3). -/
   priceRangeBps : Nat := 1000
   /-- Budget each noise trader additionally receives for every AG founded (§5.8.3), so that the
   noise flow's budget scales with the size of the world. -/
   cashCentsPerCompany : Nat := 1000000
+  /-- Cap on a noise trader's daily top-ups over the season, in bps of its base budget (§5.8.3). -/
+  topUpCapBps : Nat := 20000
   deriving Repr, BEq, Inhabited
 
 structure FundamentalConfig where
@@ -271,6 +273,7 @@ def validate (c : WorldConfig) : Except String Unit := do
   inRange "house.noiseTraders.maxQty" h.noiseTraders.maxQty 1 100000000
   inRange "house.noiseTraders.priceRangeBps" h.noiseTraders.priceRangeBps 0 5000
   inRange "house.noiseTraders.cashCentsPerCompany" h.noiseTraders.cashCentsPerCompany 0 1000000000000
+  inRange "house.noiseTraders.topUpCapBps" h.noiseTraders.topUpCapBps 0 1000000
   inRange "house.fundamental.cashCents" h.fundamental.cashCents 0 1000000000000
   inRange "house.fundamental.buyBelowBps" h.fundamental.buyBelowBps 0 10000
 

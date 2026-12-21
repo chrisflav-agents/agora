@@ -352,6 +352,24 @@ def fundHouse (h : HolderId) (amount : Nat) : M Unit := do
   if (s.holder HolderId.bank).cash - amount < -maxAmountCents then return
   emit (.cashTransferred HolderId.bank h amount .houseBudget)
 
+/-- The noise traders' daily top-up (§5.8.3): at each world-day boundary, a noise trader whose cash
+is below its base budget `B = cashCents + cashCentsPerCompany · (AGs founded)` receives the
+difference from the bank, as long as its top-ups this season stay within `topUpCapBps` of `B`.
+The founding fund's offer at book value is a one-way sink for the cash they pay for new shares;
+the top-up keeps their flow alive in a world in which nobody else buys their shares. -/
+def noiseTopUp : M Unit := do
+  let s ← state
+  let cfg := s.config.house.noiseTraders
+  let base := cfg.cashCents + cfg.cashCentsPerCompany * s.companies.size
+  let cap := base * cfg.topUpCapBps / 10000
+  for i in [1:cfg.count + 1] do
+    let id := HolderId.noise i
+    let some h := s.holder? id | continue
+    if h.frozen then continue
+    let toppedUp := s.house.funded.getD id 0 - base
+    let amount := min ((base : Int) - h.cash).toNat (cap - toppedUp)
+    fundHouse id amount
+
 /-- A world day starts for the house agents: the base of the market maker's daily loss limit and
 the fundamental trader's quotas (§5.8.1, §5.8.4). -/
 def houseDay : M Unit := do
@@ -607,6 +625,7 @@ def dayBoundary : M Unit := do
     if o.tif == .day then cancelNow o .expired
   emit (.worldDayStarted s.schedule.nextDay (s.schedule.nextDay + s.config.dayMs))
   if s.config.matching.mode == .continuous then valuationPoint
+  noiseTopUp
   houseDay
   let s ← state
   let floor := s.config.economics.startingCashCents * s.config.rules.liquidationNavBps
