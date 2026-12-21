@@ -846,10 +846,13 @@ defaults activity never paid: marks stayed at `P₀` in the thin markets while b
 every holding lost against bonds, and the noise flow was too small to harvest. No setting of the
 levers alone changed that, so two rule changes were made: holdings are valued at book value by
 default (`maxMarkdownBps`, §3.4.2), and the noise traders' orders are immediate-or-cancel within
-±10 % of book (§5.8.3). With the noise flow and budget of §5.8.3 (576 orders a day per trader,
-A$ 10 000 per trader and AG) both criteria hold: harvesting the noise flow pays about 65–115 bps
-over bonds-only even when 19 of 20 AGs do it, and no strategy leads every mix by 25 bps. Bond
-rates, fees and the market maker keep their first defaults.
+±10 % of book (§5.8.3). So that a world of house agents alone keeps trading, the noise traders
+sell in proportion to the shares they hold, stay below the founding fund's offer and are topped up
+daily within a season cap, and the market maker's ask stays below that offer (§5.8.1, §5.8.3).
+With the noise flow and budget of §5.8.3 (864 orders a day per trader, A$ 10 000 per trader and
+AG, top-ups up to twice that) and a market-maker spread of 1 200 bps, both criteria hold:
+harvesting the noise flow pays about 80–150 bps over bonds-only even when 19 of 20 AGs do it, and
+no strategy leads every mix by 25 bps. Bond rates and fees keep their first defaults.
 
 ---
 
