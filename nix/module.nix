@@ -25,22 +25,33 @@
     exec ${pkgs.util-linux}/bin/runuser -u ${user} -- ${agora} "$@" --config ${configFile}
   '';
 
-  # Recovery (docs/design.md §9.4): stop, copy the backup into place, start.
+  # Recovery (docs/design.md §9.4): stop the server and the backups, move the database aside, copy
+  # the backup into place, start again. The database is moved with its write-ahead log: the server
+  # does not checkpoint on stop, so the newest commits of the kept copy can still be in `-wal`, and
+  # the restored database must not pick up a log that is not its own.
   restore = pkgs.writeShellScriptBin "agora-restore" ''
     set -eu
     if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
       echo "usage: agora-restore <backup file>" >&2
       exit 2
     fi
+    systemctl=${pkgs.systemd}/bin/systemctl
     db=${lib.escapeShellArg cfg.settings.database.path}
-    ${pkgs.systemd}/bin/systemctl stop agora.service
-    if [ -e "$db" ]; then
-      mv "$db" "$db.before-restore-$(date -u +%Y%m%dT%H%M%SZ)"
-    fi
-    # the write-ahead log of the replaced database must not be applied to the restored one
-    rm -f "$db-wal" "$db-shm"
+    kept="$db.before-restore-$(date -u +%Y%m%dT%H%M%SZ)"
+    ${lib.optionalString cfg.backup.enable ''
+      # a backup must not open (and so create) the database while it is moved aside
+      $systemctl stop agora-backup.timer agora-backup.service
+      trap '$systemctl start agora-backup.timer' EXIT
+    ''}
+    $systemctl stop agora.service
+    for suffix in "" -wal -shm; do
+      if [ -e "$db$suffix" ]; then
+        mv "$db$suffix" "$kept$suffix"
+      fi
+    done
     install -o ${user} -g ${user} -m 0640 "$1" "$db"
-    ${pkgs.systemd}/bin/systemctl start agora.service
+    $systemctl start agora.service
+    if [ -e "$kept" ]; then echo "the previous database is kept as $kept (with its -wal, if any)"; fi
     echo "restored $1; check the worlds with: agora-manage verify-world <worldId>"
   '';
 
@@ -63,7 +74,9 @@
     dir=${lib.escapeShellArg cfg.backup.directory}
     stamp=$(date -u +%Y%m%dT%H%M%SZ)
     tmp="$dir/.agora-$stamp.sqlite.partial"
-    rm -f "$tmp"
+    # a failed or killed run leaves no partial copy behind, and none of an earlier one survives
+    trap 'rm -f "$tmp"' EXIT
+    rm -f "$dir"/.agora-*.sqlite.partial
     if [ -e "$dir/agora-$stamp.sqlite" ]; then
       echo "$dir/agora-$stamp.sqlite exists" >&2
       exit 1

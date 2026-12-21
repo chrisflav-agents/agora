@@ -76,7 +76,10 @@ in {
         # older backups: two of 2026-12-01, one of 2026-12-02
         for stamp in ["20261201T010000Z", "20261201T020000Z", "20261202T010000Z"]:
             machine.succeed(f"install -o agora -g agora -m 0640 /dev/null /var/backup/agora/agora-{stamp}.sqlite")
+        # the partial copy of an interrupted run
+        machine.succeed("install -o agora -g agora -m 0640 /dev/null /var/backup/agora/.agora-20261130T010000Z.sqlite.partial")
         machine.succeed("systemctl start agora-backup.service")
+        machine.fail("ls -A /var/backup/agora | grep -q partial")
         files = machine.succeed("ls /var/backup/agora").split()
         new = [f for f in files if f.startswith("agora-") and f not in
                ["agora-20261201T010000Z.sqlite", "agora-20261201T020000Z.sqlite", "agora-20261202T010000Z.sqlite"]]
@@ -98,6 +101,9 @@ in {
     with subtest("the service comes back from the backup"):
         machine.succeed(f"agora-restore {backup}")
         healthy()
+        # the replaced database is kept, and the backups are scheduled again
+        machine.succeed("ls /var/lib/agora/agora.sqlite.before-restore-*")
+        machine.succeed("systemctl is-active agora-backup.timer")
         assert worlds() == '["before"]', worlds()
         machine.succeed("agora-manage verify-world before")
         index = machine.succeed(f"curl -fsS {api}/")
