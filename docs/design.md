@@ -1579,14 +1579,21 @@ AG uniformly, a side uniformly (sell only if it holds shares of
 that AG, otherwise buy), a quantity uniformly in `[1, maxQty]` (default 100; a sell at most its
 available shares), and `k` uniformly in `[−priceRangeBps, priceRangeBps]` (default 1 000), with
 limit price `roundDown(⌊BVPS_prev · (10 000 + k) / 10 000⌋)` for buys and
-`roundUp(⌈BVPS_prev · (10 000 + k) / 10 000⌉)` for sells, time in force `day`. Orders that a
-rule rejects are dropped silently. Provides unpredictable flow around book value.
+`roundUp(⌈BVPS_prev · (10 000 + k) / 10 000⌉)` for sells, time in force `ioc` (the order takes
+what the book offers at the next auction, or at once in continuous trading, and expires). Orders
+that a rule rejects are dropped silently. Provides unpredictable flow around book value.
 
 *Clarification:* noise traders act only at the periodic house turns (after each call round; every
 `turnSeconds` in continuous mode, during the continuous phase and the closing auction), not at the
 extra turns after opening, closing and volatility auctions. With the defaults (5 traders, 20 orders
 a round) every call round of a world with AGs has noise orders, and the defaults of §5.8.3 were
-fixed by the simulation of §3.14 (docs/economics.md).
+fixed by the simulation of §3.14 (docs/economics.md). The orders are `ioc` rather than `day`
+orders because unfilled day orders filled the limit of 10 open orders per holder and symbol (§3.9
+rule 6) within hours, after which a noise trader could place nothing in that AG until the day
+ended. A noise buy at or above book value meets the founding fund's offer, so in a world without
+players the noise traders' budgets end up with the fund within a few days, and trading stops once
+the market maker's inventory limit is reached; players who buy the noise sells below book keep
+the flow going (docs/economics.md §5).
 
 #### 5.8.4 Fundamental trader (`fundamental`)
 
