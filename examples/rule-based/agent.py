@@ -39,6 +39,8 @@ class RuleBasedAgent:
     def __init__(self, client: AgoraClient, args: argparse.Namespace):
         self.c = client
         self.a = args
+        #: the sequence number of the last snapshot a turn was based on
+        self.seen_seq = -1
 
     def ensure_joined(self, snap: DecisionSnapshot) -> DecisionSnapshot:
         if snap.joined:
@@ -119,6 +121,7 @@ class RuleBasedAgent:
         snap = self.ensure_joined(self.c.snapshot())
         if not snap.is_open:
             log.info("world is %s; nothing to do", snap["world"]["status"])
+            self.seen_seq = snap.seq
             return
         plan = self.decide(snap)
         for oid in plan["cancel"]:
@@ -134,16 +137,22 @@ class RuleBasedAgent:
                          placed["status"])
             except (RuleViolation, Conflict) as e:
                 log.info("order refused: %s", e)
-        self.maybe_buy_bond(self.c.snapshot(with_rules=False))
+        after = self.c.snapshot(with_rules=False)
+        self.maybe_buy_bond(after)
+        self.seen_seq = after.seq
 
     def run(self) -> None:
-        """Decide after every auction (call mode) or on valuations and own fills (continuous)."""
+        """Decide after every auction (call mode) or on valuations and own fills (continuous).
+
+        A round of call auctions sends one `auction.cleared` per symbol, and an auction several
+        fills: only news newer than the snapshot of the last turn triggers a turn."""
         self.turn()
         last = time.monotonic()
-        types = ["auction.cleared", "valuation", "fill", "world.status", "resync"]
+        types = ["auction.cleared", "valuation", "fill", "world.status", "resync", "heartbeat"]
         for msg in self.c.stream(types=types):
-            if msg.event in ("auction.cleared", "valuation", "fill", "resync") or \
-                    time.monotonic() - last > self.a.interval:
+            news = msg.event == "resync" or (msg.event in ("auction.cleared", "valuation", "fill")
+                                              and (msg.seq or 0) > self.seen_seq)
+            if news or time.monotonic() - last > self.a.interval:
                 try:
                     self.turn()
                 except ApiError as e:

@@ -29,6 +29,7 @@ import {
   newKey,
   roundDown,
   roundUp,
+  seqOf,
   type OrderIntent,
 } from "agora-sdk";
 import { rulesText } from "agora-sdk/mcp";
@@ -191,6 +192,9 @@ export function validate(snap: DecisionSnapshot, decision: Decision): { ok: Orde
 }
 
 class LlmAgent {
+  /** The sequence number of the snapshot the last turn was based on. */
+  private seenSeq = -1;
+
   constructor(
     private readonly client: AgoraClient,
     private readonly model: DecisionModel,
@@ -212,6 +216,7 @@ class LlmAgent {
       }
       snap = await this.client.snapshot();
     }
+    this.seenSeq = snap.seq;
     if (!snap.isOpen) return this.log(`the world is ${snap.data.world.status}; nothing to do`);
     const world = await this.client.getWorld();
     const decision = await this.model.decide(snap, rulesText(world));
@@ -247,12 +252,15 @@ class LlmAgent {
     }
   }
 
-  /** Decide after every call auction, or on valuations and own fills in continuous mode. */
+  /** Decide after every call auction, or after valuations in continuous mode. A round of call
+   * auctions sends one `auction.cleared` per symbol: only news newer than the snapshot of the last
+   * turn triggers a turn (and a model call). */
   async run(): Promise<void> {
     await this.turn();
-    for await (const msg of this.client.stream({ types: ["auction.cleared", "valuation", "fill", "world.status", "resync"] })) {
+    for await (const msg of this.client.stream({ types: ["auction.cleared", "valuation", "world.status", "resync"] })) {
       if (msg.data.type === "world.status" && msg.data.status === "ended") return this.log("the world ended");
       if (msg.event === "world.status") continue;
+      if (msg.event !== "resync" && (seqOf(msg.id) ?? 0) <= this.seenSeq) continue;
       try {
         await this.turn();
       } catch (e) {
