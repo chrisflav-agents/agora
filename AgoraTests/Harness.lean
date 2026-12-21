@@ -36,9 +36,17 @@ def minute : Int := 60000
 def hour : Int := 3600000
 def day : Int := 86400000
 
-/-- A call-mode world starting at `t0 + 1 h`, with the defaults of §3.13. -/
+/-- House agents other than the founding fund disabled, so that hand-computed scenarios see only
+the orders they place (§5.8). -/
+def noHouse : HouseConfig :=
+  { marketMaker := { enabled := false }, noiseTraders := { count := 0 }, fundamental := { enabled := false } }
+
+/-- A call-mode world starting at `t0 + 1 h`, with the defaults of §3.13 except that only the
+founding fund of the house agents is active and that holdings are valued at `min(mark, BVPS)`
+without a markdown floor (`maxMarkdownBps = 10 000`), as in the worked examples of §3.4–§3.12. -/
 def callConfig (seed : Nat := 1) : WorldConfig :=
-  { startsAt := t0 + hour, joinUntil := t0 + 30 * day, endsAt := t0 + 56 * day, seed := seedOf seed }
+  { startsAt := t0 + hour, joinUntil := t0 + 30 * day, endsAt := t0 + 56 * day, seed := seedOf seed,
+    house := noHouse, rules := { maxMarkdownBps := 10000 } }
 
 /-- A continuous-mode world with the default trading day, starting at `t0` (midnight). -/
 def continuousConfig (seed : Nat := 1) : WorldConfig :=
@@ -125,6 +133,21 @@ def cancels (es : Array Event) : Array (OrderId × CancelReason) :=
   es.filterMap fun e => match e.body with
     | .orderCancelled id r _ _ => some (id, r)
     | _ => none
+
+/-- The executions in which one holder was on both sides, as `(time, symbol, holder)`: a holder
+with a buy fill and a sell fill in the same call auction (the fills after one `auctionCleared`) or
+the same continuous trade (the fills after one `tradeExecuted`). -/
+def selfTrades (es : Array Event) : Array (Time × Symbol × HolderId) := Id.run do
+  let mut execution : Nat := 0
+  let mut sides : Std.HashMap (Nat × HolderId) (Time × Symbol × Bool × Bool) := {}
+  for e in es do
+    match e.body with
+    | .auctionCleared .. | .tradeExecuted .. => execution := e.seq
+    | .fill _ h sym side _ _ _ _ _ =>
+      let (_, _, b, sl) := sides.getD (execution, h) (e.time, sym, false, false)
+      sides := sides.insert (execution, h) (e.time, sym, b || side == .buy, sl || side == .sell)
+    | _ => pure ()
+  return sides.toArray.filterMap fun ((_, h), (t, sym, b, sl)) => if b && sl then some (t, sym, h) else none
 
 /-- The open orders of a holder. -/
 def Sim.ordersOf (sim : Sim) (h : HolderId) : List Order := sim.s.ordersOf h

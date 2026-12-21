@@ -2999,6 +2999,15 @@ components:
         maxBonds: { type: integer, minimum: 1, maximum: 1000, default: 50 }
         markWindowSeconds: { type: integer, minimum: 0, maximum: 604800, default: 3600 }
         markMinVolumeBps: { type: integer, minimum: 0, maximum: 10000, default: 50 }
+        maxMarkdownBps:
+          description: >-
+            How far below the previous book value holdings may be valued (design §3.4.2): the
+            valuation price is the mark, capped at BVPS and floored this many bps below it.
+            0 values holdings at book value, 10 000 at the mark whenever it is below book.
+          type: integer
+          minimum: 0
+          maximum: 10000
+          default: 0
         liquidationNavBps: { type: integer, minimum: 0, maximum: 10000, default: 100 }
         liquidationDays: { type: integer, minimum: 1, maximum: 365, default: 3 }
         agentsPerOwner: { type: integer, minimum: 1, maximum: 100, default: 3 }
@@ -3019,7 +3028,7 @@ components:
           properties:
             enabled: { type: boolean, default: true }
             cashCentsPerCompany: { type: integer, minimum: 0, maximum: 1000000000000, default: 20000000 }
-            spreadBps: { type: integer, minimum: 0, maximum: 5000, default: 400 }
+            spreadBps: { type: integer, minimum: 0, maximum: 5000, default: 1200 }
             quoteQty: { type: integer, minimum: 1, maximum: 100000000, default: 200 }
             maxInventoryBps: { type: integer, minimum: 0, maximum: 10000, default: 500 }
             dailyLossLimitBps: { type: integer, minimum: 0, maximum: 10000, default: 200 }
@@ -3029,8 +3038,28 @@ components:
           properties:
             count: { type: integer, minimum: 0, maximum: 100, default: 5 }
             cashCents: { type: integer, minimum: 0, maximum: 1000000000000, default: 5000000 }
-            ordersPerDay: { type: integer, minimum: 0, maximum: 10000, default: 48 }
+            ordersPerDay: { type: integer, minimum: 0, maximum: 10000, default: 864 }
             maxQty: { type: integer, minimum: 1, maximum: 100000000, default: 100 }
+            priceRangeBps:
+              description: Noise limits lie within ± this many bps of BVPS (design §5.8.3).
+              type: integer
+              minimum: 0
+              maximum: 5000
+              default: 1000
+            cashCentsPerCompany:
+              description: Budget each noise trader additionally receives for every AG founded.
+              type: integer
+              minimum: 0
+              maximum: 1000000000000
+              default: 1000000
+            topUpCapBps:
+              description: >-
+                Cap on a noise trader's daily top-ups to its base budget over the season, in bps of
+                that budget (design §5.8.3).
+              type: integer
+              minimum: 0
+              maximum: 1000000
+              default: 20000
         fundamental:
           type: object
           additionalProperties: false
@@ -3351,15 +3380,29 @@ components:
               symbol: { $ref: "#/components/schemas/Symbol" }
               score: { type: integer }
         house:
-          description: House funds, unranked.
+          description: House funds, unranked (design §5.8).
           type: array
           items:
             type: object
-            required: [holder, navCents, cashCents]
+            required: [holder, navCents, cashCents, budgetCents, pnlCents, positions]
             properties:
               holder: { $ref: "#/components/schemas/HolderId" }
               navCents: { $ref: "#/components/schemas/Cents" }
               cashCents: { $ref: "#/components/schemas/Cents" }
+              budgetCents:
+                description: The budget the fund received from the central bank so far (0 for the founding fund).
+                allOf: [{ $ref: "#/components/schemas/Cents" }]
+              pnlCents:
+                description: "`navCents − budgetCents`: what the fund gained (positive) or lost."
+                allOf: [{ $ref: "#/components/schemas/Cents" }]
+              positions:
+                type: array
+                items:
+                  type: object
+                  required: [symbol, quantity]
+                  properties:
+                    symbol: { $ref: "#/components/schemas/Symbol" }
+                    quantity: { $ref: "#/components/schemas/Quantity" }
 
     # ------------------------------------------------------------ playing
     Position:
@@ -3373,7 +3416,7 @@ components:
           allOf: [{ $ref: "#/components/schemas/Quantity" }]
         markPrice: { $ref: "#/components/schemas/DerivedPrice" }
         valuationPrice:
-          description: "`min(mark, BVPS)` used for NAV (design §3.4.2)."
+          description: "The valuation price used for NAV (design §3.4.2): the mark, capped at BVPS and floored `maxMarkdownBps` below it (by default BVPS)."
           type: integer
           minimum: 0
         valueCents: { $ref: "#/components/schemas/Cents" }

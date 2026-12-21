@@ -76,9 +76,15 @@ def applyBody (s : WorldState) (time : Time) : EventBody → WorldState
   | .companyDisqualified sym _ => s.modifyCompany sym ({ · with disqualified := true })
   | .holderFrozen h _ => s.modifyHolder h ({ · with frozen := true })
   | .holderUnfrozen h => s.modifyHolder h ({ · with frozen := false })
-  | .cashTransferred src dst amt _ =>
+  | .cashTransferred src dst amt reason =>
     let s := s.modifyHolder src fun h => { h with cash := h.cash - amt }
-    s.modifyHolder dst fun h => { h with cash := h.cash + amt }
+    let s := s.modifyHolder dst fun h => { h with cash := h.cash + amt }
+    if reason == .houseBudget then
+      let hs := s.house
+      { s with house := { hs with
+          funded := hs.funded.insert dst (hs.funded.getD dst 0 + amt),
+          mmDayStartNav := if dst == HolderId.mm then hs.mmDayStartNav + amt else hs.mmDayStartNav } }
+    else s
   | .sharesIssued sym qty to =>
     let week : Int := 7 * s.config.dayMs
     let s := s.modifyCompany sym fun c =>
@@ -212,6 +218,11 @@ def applyBody (s : WorldState) (time : Time) : EventBody → WorldState
     let s := if holder == HolderId.ipo && side == .sell then
         s.modifyCompany sym fun c => { c with ipoSold := c.ipoSold + q }
       else s
+    let s := if holder == HolderId.fundamental && side == .buy then
+        let hs := s.house
+        { s with house := { hs with
+            fundamentalBought := hs.fundamentalBought.insert sym (hs.fundamentalBought.getD sym 0 + q) } }
+      else s
     match s.order? id with
     | none => s
     | some o =>
@@ -231,6 +242,9 @@ def applyBody (s : WorldState) (time : Time) : EventBody → WorldState
   | .prngAdvanced g => { s with prng := g }
   | .clockAdvanced _ => s
   | .houseOrderRejected .. => s
+  | .houseDayStarted nav =>
+    { s with house := { s.house with mmDayStartNav := nav, mmStopped := false, fundamentalBought := {} } }
+  | .marketMakerStopped _ => { s with house := { s.house with mmStopped := true } }
 
 /-- Apply one event (§5.1): total, no validation. -/
 def apply (s : WorldState) (e : Event) : WorldState :=

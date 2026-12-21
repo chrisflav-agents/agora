@@ -30,6 +30,19 @@ namespace Store
 
 def worldCols : String := "id, name, description, kind, owner_id, config, created_at, created_wall"
 
+/-- A world whose events an older engine wrote cannot be run by this one (§5.9): the event version
+changes whenever the engine would decide the same commands differently, so its log would no longer
+replay against `verify`'s re-decision and its configuration may lack fields this engine needs. -/
+def checkEventVersion (c : SQLite) (id : WorldId) : IO Unit := do
+  let some r ← Db.query1 c "SELECT MIN(v), MAX(v) FROM events WHERE world_id = ?" #[.text id] | return
+  if r[0]! == .null then return
+  let (lo, hi) := (r[0]!.nat!, r[1]!.nat!)
+  if lo != eventVersion || hi != eventVersion then
+    throw (IO.userError (s!"world {id} was recorded with event version {lo}" ++
+      (if hi != lo then s!"–{hi}" else "") ++ s!", but this engine writes and runs version {eventVersion} " ++
+      "only: its rules decide commands differently, so the world cannot be continued or verified " ++
+      "by this version; run it with the engine that created it, or remove it"))
+
 def worldOfRow (r : Row) : IO WorldRow := do
   let cfg ← match (Json.parse r[5]!.str!) >>= fromJson? with
     | .ok c => pure c
@@ -44,11 +57,15 @@ def insertWorld (c : SQLite) (w : WorldRow) : IO Unit :=
       .text (toJson w.config).compress, .int w.createdAt, .int w.createdWall]
 
 def worlds (c : SQLite) : IO (Array WorldRow) := do
-  (← Db.queryP c ("SELECT " ++ worldCols ++ " FROM worlds ORDER BY created_wall, id")).mapM worldOfRow
+  (← Db.queryP c ("SELECT " ++ worldCols ++ " FROM worlds ORDER BY created_wall, id")).mapM fun r => do
+    checkEventVersion c r[0]!.str!
+    worldOfRow r
 
 def world? (c : SQLite) (id : WorldId) : IO (Option WorldRow) := do
   match ← Db.query1 c ("SELECT " ++ worldCols ++ " FROM worlds WHERE id = ?") #[.text id] with
-  | some r => some <$> worldOfRow r
+  | some r =>
+    checkEventVersion c id
+    some <$> worldOfRow r
   | none => pure none
 
 /-- The handles of agents and owners, for the views. -/

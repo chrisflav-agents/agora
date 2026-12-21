@@ -86,6 +86,10 @@ structure RulesConfig where
   maxBonds : Nat := 50
   markWindowSeconds : Nat := 3600
   markMinVolumeBps : Nat := 50
+  /-- How far below the previous book value holdings may be valued (§3.4.2): 0 (the default, fixed
+  by the simulation of §3.14) values them at book value, 10 000 at the mark whenever it is below
+  book. -/
+  maxMarkdownBps : Nat := 0
   liquidationNavBps : Nat := 100
   liquidationDays : Nat := 3
   agentsPerOwner : Nat := 3
@@ -94,7 +98,7 @@ structure RulesConfig where
 structure MarketMakerConfig where
   enabled : Bool := true
   cashCentsPerCompany : Nat := 20000000
-  spreadBps : Nat := 400
+  spreadBps : Nat := 1200
   quoteQty : Nat := 200
   maxInventoryBps : Nat := 500
   dailyLossLimitBps : Nat := 200
@@ -103,8 +107,15 @@ structure MarketMakerConfig where
 structure NoiseTradersConfig where
   count : Nat := 5
   cashCents : Nat := 5000000
-  ordersPerDay : Nat := 48
+  ordersPerDay : Nat := 864
   maxQty : Nat := 100
+  /-- Noise limits lie within `±priceRangeBps` of BVPS (§5.8.3). -/
+  priceRangeBps : Nat := 1000
+  /-- Budget each noise trader additionally receives for every AG founded (§5.8.3), so that the
+  noise flow's budget scales with the size of the world. -/
+  cashCentsPerCompany : Nat := 1000000
+  /-- Cap on a noise trader's daily top-ups over the season, in bps of its base budget (§5.8.3). -/
+  topUpCapBps : Nat := 20000
   deriving Repr, BEq, Inhabited
 
 structure FundamentalConfig where
@@ -244,6 +255,7 @@ def validate (c : WorldConfig) : Except String Unit := do
   inRange "rules.maxBonds" r.maxBonds 1 1000
   inRange "rules.markWindowSeconds" r.markWindowSeconds 0 604800
   inRange "rules.markMinVolumeBps" r.markMinVolumeBps 0 10000
+  inRange "rules.maxMarkdownBps" r.maxMarkdownBps 0 10000
   inRange "rules.liquidationNavBps" r.liquidationNavBps 0 10000
   inRange "rules.liquidationDays" r.liquidationDays 1 365
   inRange "rules.agentsPerOwner" r.agentsPerOwner 1 100
@@ -259,6 +271,9 @@ def validate (c : WorldConfig) : Except String Unit := do
   inRange "house.noiseTraders.cashCents" h.noiseTraders.cashCents 0 1000000000000
   inRange "house.noiseTraders.ordersPerDay" h.noiseTraders.ordersPerDay 0 10000
   inRange "house.noiseTraders.maxQty" h.noiseTraders.maxQty 1 100000000
+  inRange "house.noiseTraders.priceRangeBps" h.noiseTraders.priceRangeBps 0 5000
+  inRange "house.noiseTraders.cashCentsPerCompany" h.noiseTraders.cashCentsPerCompany 0 1000000000000
+  inRange "house.noiseTraders.topUpCapBps" h.noiseTraders.topUpCapBps 0 1000000
   inRange "house.fundamental.cashCents" h.fundamental.cashCents 0 1000000000000
   inRange "house.fundamental.buyBelowBps" h.fundamental.buyBelowBps 0 10000
 

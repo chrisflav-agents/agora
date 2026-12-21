@@ -1589,6 +1589,11 @@ export interface components {
             markWindowSeconds?: number;
             /** @default 50 */
             markMinVolumeBps?: number;
+            /**
+             * @description How far below the previous book value holdings may be valued (design §3.4.2): the valuation price is the mark, capped at BVPS and floored this many bps below it. 0 values holdings at book value, 10 000 at the mark whenever it is below book.
+             * @default 0
+             */
+            maxMarkdownBps?: number;
             /** @default 100 */
             liquidationNavBps?: number;
             /** @default 3 */
@@ -1608,7 +1613,7 @@ export interface components {
                 enabled?: boolean;
                 /** @default 20000000 */
                 cashCentsPerCompany?: number;
-                /** @default 400 */
+                /** @default 1200 */
                 spreadBps?: number;
                 /** @default 200 */
                 quoteQty?: number;
@@ -1622,10 +1627,25 @@ export interface components {
                 count?: number;
                 /** @default 5000000 */
                 cashCents?: number;
-                /** @default 48 */
+                /** @default 864 */
                 ordersPerDay?: number;
                 /** @default 100 */
                 maxQty?: number;
+                /**
+                 * @description Noise limits lie within ± this many bps of BVPS (design §5.8.3).
+                 * @default 1000
+                 */
+                priceRangeBps?: number;
+                /**
+                 * @description Budget each noise trader additionally receives for every AG founded.
+                 * @default 1000000
+                 */
+                cashCentsPerCompany?: number;
+                /**
+                 * @description Cap on a noise trader's daily top-ups to its base budget over the season, in bps of that budget (design §5.8.3).
+                 * @default 20000
+                 */
+                topUpCapBps?: number;
             };
             fundamental?: {
                 /** @default true */
@@ -1825,11 +1845,19 @@ export interface components {
                 symbol: components["schemas"]["Symbol"];
                 score: number;
             }[];
-            /** @description House funds, unranked. */
+            /** @description House funds, unranked (design §5.8). */
             house: {
                 holder: components["schemas"]["HolderId"];
                 navCents: components["schemas"]["Cents"];
                 cashCents: components["schemas"]["Cents"];
+                /** @description The budget the fund received from the central bank so far (0 for the founding fund). */
+                budgetCents: components["schemas"]["Cents"];
+                /** @description `navCents − budgetCents`: what the fund gained (positive) or lost. */
+                pnlCents: components["schemas"]["Cents"];
+                positions: {
+                    symbol: components["schemas"]["Symbol"];
+                    quantity: components["schemas"]["Quantity"];
+                }[];
             }[];
         };
         Position: {
@@ -1838,7 +1866,7 @@ export interface components {
             /** @description Shares reserved for open sell orders. */
             reservedQuantity: components["schemas"]["Quantity"];
             markPrice: components["schemas"]["DerivedPrice"];
-            /** @description `min(mark, BVPS)` used for NAV (design §3.4.2). */
+            /** @description The valuation price used for NAV (design §3.4.2): the mark, capped at BVPS and floored `maxMarkdownBps` below it (by default BVPS). */
             valuationPrice: number;
             valueCents: components["schemas"]["Cents"];
         };

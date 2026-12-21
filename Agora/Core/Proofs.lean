@@ -28,8 +28,9 @@ And, for valuation, bonds, dividends and liquidation (§3.4, §3.6.1, §3.7, §3
 - `tax_le_gross`: the dividend withholding tax never exceeds the dividend;
 - `distribution_le`: the pro-rata shares of a liquidation never exceed what the AG has, so the
   bank's remainder is never negative;
-- `valuationPrice_le_bvps`, `valuationPrice_le_mark`: holdings are valued at most at the
-  issuer's previous book value and at most at the mark.
+- `valuationPrice_le_bvps`, `valuationPrice_le_mark`, `valuationPrice_ge_floor`: holdings are
+  valued at most at the issuer's previous book value, at most at the mark when there is no
+  markdown floor, and at least `maxMarkdownBps` below the previous book value.
 -/
 
 namespace Agora.Proofs
@@ -697,7 +698,8 @@ theorem totalCash_apply_transfer (s : WorldState) (seq : Nat) (time : Time) (src
     Invariants.totalCash (s.apply ⟨seq, time, .cashTransferred src dst amt r⟩) =
       Invariants.totalCash s := by
   rw [totalCash_eq, totalCash_eq]
-  exact sumOver_cash_move _ _ _ amt _ _ (fun _ => rfl) (fun _ => rfl) hs hd
+  simp only [WorldState.apply, WorldState.applyBody, WorldState.modifyHolder]
+  split <;> exact sumOver_cash_move _ _ _ amt _ _ (fun _ => rfl) (fun _ => rfl) hs hd
 
 /-- **Buying a bond preserves I1**: the principal moves to the bank. -/
 theorem totalCash_apply_bondBought (s : WorldState) (seq : Nat) (time : Time) (h : HolderId)
@@ -846,10 +848,26 @@ theorem distribution_le (c O : Nat) (ps : List Nat) (h : ps.sum ≤ O) :
 /-! ## Valuation (§3.4.2) -/
 
 /-- Holdings are never valued above the issuer's previous book value. -/
-theorem valuationPrice_le_bvps (mark : Nat) (bvps : Int) :
-    Valuation.valuationPrice mark bvps ≤ bvps.toNat := Nat.min_le_right _ _
+theorem valuationPrice_le_bvps (d mark : Nat) (bvps : Int) :
+    Valuation.valuationPrice d mark bvps ≤ bvps.toNat := Nat.min_le_right _ _
 
+/-- Without a markdown floor (`maxMarkdownBps = 10 000`), holdings are never valued above the
+mark either. -/
 theorem valuationPrice_le_mark (mark : Nat) (bvps : Int) :
-    Valuation.valuationPrice mark bvps ≤ mark := Nat.min_le_left _ _
+    Valuation.valuationPrice 10000 mark bvps ≤ mark := by
+  simp only [Valuation.valuationPrice, Nat.min_self, Nat.sub_self, Nat.mul_zero, Nat.zero_div,
+    Nat.max_zero]
+  exact Nat.min_le_left _ _
+
+/-- Holdings are valued at least `maxMarkdownBps` below the previous book value. -/
+theorem valuationPrice_ge_floor (d mark : Nat) (bvps : Int) :
+    bvps.toNat * (10000 - min 10000 d) / 10000 ≤ Valuation.valuationPrice d mark bvps := by
+  unfold Valuation.valuationPrice
+  apply Nat.le_min.mpr
+  constructor
+  · exact Nat.le_max_right _ _
+  · apply Nat.div_le_of_le_mul
+    rw [Nat.mul_comm 10000]
+    exact Nat.mul_le_mul_left _ (Nat.sub_le _ _)
 
 end Agora.Proofs

@@ -28,6 +28,15 @@ def bank : HolderId := "bank"
 /-- The founding fund (§3.3, §5.8.2). -/
 def ipo : HolderId := "ipo"
 
+/-- The market maker (§5.8.1). -/
+def mm : HolderId := "mm"
+
+/-- The `i`-th noise trader, `noise-1` … `noise-n` (§5.8.3). -/
+def noise (i : Nat) : HolderId := s!"noise-{i}"
+
+/-- The fundamental trader (§5.8.4). -/
+def fundamental : HolderId := "fundamental"
+
 end HolderId
 
 /-- A symbol is 3–5 upper-case ASCII letters (§3.3). -/

@@ -8,6 +8,7 @@ import { ApiClient } from "./api/client";
 import { loadValuationHistory, parseValuationEvent, scoreSeries } from "./history";
 import { clockNow, clockRate, newestClock } from "./live";
 import { expiryFor } from "./pages/AgentDetail";
+import { houseRole } from "./pages/Leaderboard";
 import { applyValuation } from "./pages/Market";
 import { sandboxBody } from "./pages/Sandboxes";
 
@@ -159,5 +160,15 @@ describe("owner forms", () => {
     expect(body.config.matching).toEqual({ mode: "call", call: { intervalSeconds: 60 } });
     expect(body.config.sandbox).toEqual({ sameOwnerTrading: false });
     expect("seed" in body.config).toBe(false);
+  });
+});
+
+describe("houseRole", () => {
+  it("names what each house fund does", () => {
+    expect(houseRole("ipo")).toBe("house.role.ipo");
+    expect(houseRole("mm")).toBe("house.role.mm");
+    expect(houseRole("noise-3")).toBe("house.role.noise");
+    expect(houseRole("fundamental")).toBe("house.role.fundamental");
+    expect(houseRole("other")).toBe("house.role.other");
   });
 });

@@ -103,6 +103,16 @@ def restartTest : IO Unit := do
   let dump ← db.run (tableDump · w.id)
   let _ ← db.tx fun conn => Store.rebuildReadModels conn w now
   expectEq (← db.run (tableDump · w.id)) dump "read models after a rebuild"
+  -- a log that an engine with another event version wrote is refused with a clear message, and so
+  -- is such an event on its own
+  let e1 := (Event.toJson { seq := 1, time := t0, body := .worldEnded }).setObjVal! "v" (toJson 1)
+  expect (Event.fromJson? e1 |>.isOk |> not) "an event of version 1 is refused"
+  db.run fun c => Db.execP c "UPDATE events SET v = 1 WHERE world_id = ?" #[.text w.id]
+  match ← (db.run (Store.world? · w.id)).toBaseIO with
+  | .ok _ => throw (IO.userError "a world recorded with event version 1 was loaded")
+  | .error e =>
+    let why := s!"event version 1, but this engine writes and runs version {eventVersion}"
+    expect (((toString e).splitOn why).length == 2) s!"the reason is given: {e}"
 
 /-- Stop the scheduler of an actor and wait until its loop has seen it (it sleeps at most 1 s). -/
 def stopScheduler (a : WorldActor) : IO Unit := do

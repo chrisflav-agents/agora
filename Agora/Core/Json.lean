@@ -46,14 +46,17 @@ deriving instance ToJson, FromJson for HolderKind, Bond, Holder, CompanyStatus, 
   Company, HoldingsNotice, CompanyValuation, LeaderboardEntry, OwnerEntry, HouseEntry, Valuation,
   MaturityKey, Side, OrderType, TimeInForce, OrderStatus, Order, Phase, BookKey, Execution,
   VolatilityAuction, Instrument, WorldStatus, BumpKey, PendingKey, PendingAction, ClientKey,
-  Schedule, IdCounters, WorldState
+  Schedule, HouseState, IdCounters, WorldState
 deriving instance ToJson, FromJson for Actor, PlaceOrder, Command, Envelope, ErrorCode
 deriving instance ToJson, FromJson for CancelReason, TransferReason, RedemptionReason,
   DividendPayment, AuctionKind, CurvePoint,
   ScheduleUpdate, EventBody
 
-/-- The current schema version of events. -/
-def eventVersion : Nat := 1
+/-- The current version of events. It changes with the format of an event and also whenever the
+engine would decide the same commands differently (2: the house agents of §5.8 and their budgets),
+so that a world recorded by an older engine is refused instead of being re-decided differently
+(`Store.checkEventVersion`). -/
+def eventVersion : Nat := 2
 
 private def capitalize (s : String) : String :=
   match s.toList with
@@ -82,7 +85,8 @@ def Event.fromJson? (j : Json) : Except String Event := do
   let seq ← j.getObjValAs? Nat "seq"
   let time ← j.getObjValAs? Int "time"
   let v ← j.getObjValAs? Nat "v"
-  if v != 1 then throw s!"unknown event schema version {v}"
+  if v != eventVersion then
+    throw s!"event version {v} is not the version {eventVersion} of this engine, which decides commands differently"
   let ty ← j.getObjValAs? String "type"
   let fields ← match j with
     | .obj kvs => pure (kvs.toArray.filter fun (k, _) => !["seq", "time", "type", "v"].contains k)

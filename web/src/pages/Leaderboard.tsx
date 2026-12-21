@@ -8,7 +8,7 @@ import { LineChart } from "../charts/LineChart";
 import { Badge, Load, Page, Score, Section, useEnum } from "../components";
 import { useResource } from "../data";
 import { loadValuationHistory, scoreSeries } from "../history";
-import { useI18n } from "../i18n";
+import { useI18n, type MessageKey } from "../i18n";
 import { useLiveReload, useWorld } from "../live";
 import { href, Link } from "../router";
 
@@ -74,19 +74,41 @@ export function LeaderboardPage() {
                     <tr>
                       <th scope="col">{i.t("leaderboard.holder")}</th>
                       <th scope="col" className="num">
+                        {i.t("leaderboard.budget")}
+                      </th>
+                      <th scope="col" className="num">
                         {i.t("company.nav")}
+                      </th>
+                      <th scope="col" className="num">
+                        {i.t("leaderboard.pnl")}
                       </th>
                       <th scope="col" className="num">
                         {i.t("company.cash")}
                       </th>
+                      <th scope="col">{i.t("leaderboard.positions")}</th>
                     </tr>
                   </thead>
                   <tbody>
                     {d.house.map((h) => (
                       <tr key={h.holder}>
-                        <th scope="row">{h.holder}</th>
+                        <th scope="row">
+                          {h.holder} <span className="muted">({i.t(houseRole(h.holder))})</span>
+                        </th>
+                        <td className="num">{i.money(h.budgetCents)}</td>
                         <td className="num">{i.money(h.navCents)}</td>
+                        <td className="num">{i.money(h.pnlCents)}</td>
                         <td className="num">{i.money(h.cashCents)}</td>
+                        <td>
+                          {h.positions.length === 0
+                            ? "–"
+                            : h.positions.map((p, k) => (
+                                <span key={p.symbol}>
+                                  {k > 0 ? ", " : ""}
+                                  <Link to={href("company", { world: worldId, symbol: p.symbol })}>{p.symbol}</Link>{" "}
+                                  {i.int(p.quantity)}
+                                </span>
+                              ))}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
@@ -98,6 +120,15 @@ export function LeaderboardPage() {
       </Load>
     </Page>
   );
+}
+
+/** The message key naming what a house fund does (design §5.8). */
+export function houseRole(holder: string): MessageKey {
+  if (holder === "ipo") return "house.role.ipo";
+  if (holder === "mm") return "house.role.mm";
+  if (holder === "fundamental") return "house.role.fundamental";
+  if (holder.startsWith("noise-")) return "house.role.noise";
+  return "house.role.other";
 }
 
 export function LeaderboardTable({

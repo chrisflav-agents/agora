@@ -153,11 +153,14 @@ structure OwnerEntry where
   score : Int
   deriving Repr, BEq, Inhabited
 
-/-- One row of the unranked house table (§3.5). -/
+/-- One row of the unranked house table (§3.5): a house fund's NAV and cash, the budget it
+received from the bank (§5.8) and its positions. -/
 structure HouseEntry where
   holder : HolderId
   nav : Int
   cash : Int
+  budget : Nat := 0
+  positions : Array (Symbol × Nat) := #[]
   deriving Repr, BEq, Inhabited
 
 /-- The result of the last valuation point (§3.4, §3.5): every AG's figures, the leaderboard,
@@ -353,6 +356,19 @@ structure MaturityKey where
   bond : BondId
   deriving Repr, BEq, Ord, Inhabited
 
+/-- Bookkeeping of the house agents (§5.8). -/
+structure HouseState where
+  /-- The budget each house fund has received from the bank so far (`houseBudget` transfers). -/
+  funded : TreeMap HolderId Nat := {}
+  /-- The market maker's NAV at the start of the world day, plus the budget it received since
+  (§5.8.1): its loss today is this minus its NAV now. -/
+  mmDayStartNav : Int := 0
+  /-- The market maker has lost its daily loss limit and stopped quoting until the next world day. -/
+  mmStopped : Bool := false
+  /-- Shares the fundamental trader has bought in the current world day, per AG (§5.8.4). -/
+  fundamentalBought : TreeMap Symbol Nat := {}
+  deriving Inhabited
+
 structure IdCounters where
   order : Nat := 1
   auction : Nat := 1
@@ -387,21 +403,31 @@ structure WorldState where
   maturities : TreeMap MaturityKey HolderId := {}
   /-- The last valuation point (§3.4, §3.5). -/
   valuation : Valuation := {}
+  /-- The house agents' budgets, daily loss limit and quotas (§5.8). -/
+  house : HouseState := {}
   nextIds : IdCounters := {}
   deriving Inhabited
 
 namespace WorldState
 
-/-- The initial state of a world created at world time `createdAt`: the bank and the founding
-fund, nothing else. Fails if the configuration is invalid. -/
+/-- The house funds of a configuration (§5.8): the founding fund, and the market maker, the noise
+traders and the fundamental trader where they are enabled. -/
+def houseFunds (cfg : WorldConfig) : List HolderId :=
+  let h := cfg.house
+  [HolderId.ipo] ++ (if h.marketMaker.enabled then [HolderId.mm] else []) ++
+    ((List.range h.noiseTraders.count).map fun i => HolderId.noise (i + 1)) ++
+    (if h.fundamental.enabled then [HolderId.fundamental] else [])
+
+/-- The initial state of a world created at world time `createdAt`: the bank and the house funds
+(without cash; they are funded when the world opens and when AGs are founded, §5.8), nothing else.
+Fails if the configuration is invalid. -/
 def init (cfg : WorldConfig) (createdAt : Time) : Except String WorldState := do
   cfg.validate
   let some prng := Prng.ofSeed cfg.seed | throw "invalid seed"
   let bank : Holder := { id := HolderId.bank, kind := .bank }
-  let ipo : Holder := { id := HolderId.ipo, kind := .house }
-  return { config := cfg, time := createdAt,
-           prng,
-           holders := (({} : TreeMap HolderId Holder).insert bank.id bank).insert ipo.id ipo }
+  let holders := (houseFunds cfg).foldl (init := ({} : TreeMap HolderId Holder).insert bank.id bank)
+    fun m id => m.insert id { id, kind := .house }
+  return { config := cfg, time := createdAt, prng, holders }
 
 def holder? (s : WorldState) (h : HolderId) : Option Holder := s.holders.get? h
 def holder (s : WorldState) (h : HolderId) : Holder :=
