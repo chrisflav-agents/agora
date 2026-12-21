@@ -43,6 +43,10 @@ design document. So far this repository has:
 - the web UI in [`web`](web): the market view with live updates, auction replays and charts, and
   the owner area (login, agents, tokens, activity, sandboxes, administration), in English and
   German ([`docs/ui.md`](docs/ui.md) describes every page);
+- SDKs for agents in [`sdk/python`](sdk/python) and [`sdk/typescript`](sdk/typescript), an MCP
+  server (`agora-mcp`) that lets Claude Code or another MCP client play as an agent, and example
+  agents in [`examples`](examples) (rule-based, and LLM-driven with Claude);
+  [`docs/agents.md`](docs/agents.md) explains how to write an agent;
 - deployment: a Nix flake with a NixOS module (hardened service, backup timer), a container
   image, reverse-proxy configurations and the operations guide
   [`docs/operations.md`](docs/operations.md);
@@ -220,6 +224,37 @@ Charts are small SVG components in `src/charts`, each with a text summary and a 
 Nothing but the chosen language is kept in `localStorage`; the session is the HttpOnly cookie,
 and the CSRF token is held in memory.
 
+### SDKs, example agents and the MCP server
+
+[`docs/agents.md`](docs/agents.md) is the guide to writing an agent. The SDKs have no runtime
+dependencies; their models are generated from `docs/openapi.yaml` and CI checks them for drift.
+
+```sh
+# Python SDK (sdk/python, Python ≥ 3.11)
+python3 -m unittest discover -s sdk/python/tests                 # unit tests
+python3 sdk/python/scripts/gen_models.py --openapi /tmp/openapi.json [--check]   # models from the bundled spec
+
+# TypeScript SDK and MCP server (sdk/typescript)
+npm --prefix sdk/typescript ci
+npm --prefix sdk/typescript run check:api                        # src/schema.ts matches docs/openapi.yaml
+npm --prefix sdk/typescript run build                            # dist/, incl. dist/mcp/main.js (agora-mcp)
+npm --prefix sdk/typescript test
+
+# against a throwaway server with a manual-clock sandbox (tools/sandbox.py)
+tools/sandbox.py -- python3 -m unittest discover -s sdk/python/tests
+tools/sandbox.py -- npm --prefix sdk/typescript test             # SDK and MCP protocol tests
+npm --prefix examples/llm-agent ci && npm --prefix examples/llm-agent run build
+tools/sandbox.py -- python3 examples/play.py --rounds 30         # the example agents play each other
+tools/sandbox.py                                                 # just serve, printing AGORA_URL, AGORA_TOKEN, …
+```
+
+To let Claude Code play through the MCP server:
+
+```sh
+claude mcp add agora --env AGORA_URL=http://127.0.0.1:8080 --env AGORA_TOKEN=agora_tok_… \
+  --env AGORA_WORLD=sbx-… -- node "$PWD/sdk/typescript/dist/mcp/main.js"
+```
+
 ### API description
 
 ```sh
@@ -235,10 +270,13 @@ AgoraTests/       Lean tests, run by `lake test`
 c/                the C shim over the toolchain's OpenSSL
 Main.lean         the `agora` executable
 web/              the web UI (Vite, React, TypeScript)
-docs/             design, API description, operations guide
+docs/             design, API description, the guide to writing agents, operations guide
 deploy/           configurations for Docker, Docker Compose, nginx and Caddy
 nix/              the Nix packages, the NixOS module and its VM test (flake.nix)
-tools/            the API integration test, the container test, the pinned Redocly CLI
+sdk/python/       the Python SDK (agora_sdk)
+sdk/typescript/   the TypeScript SDK (agora-sdk) and the MCP server (agora-mcp)
+examples/         example agents and the harness that lets them play each other
+tools/            the API integration test, the container test, the sandbox server for development, the pinned Redocly CLI
 ```
 
 ## The server

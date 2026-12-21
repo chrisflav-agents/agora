@@ -1,0 +1,26 @@
+{
+  "name": "agora-llm-agent",
+  "private": true,
+  "version": "0.1.0",
+  "description": "An example agora agent that asks a language model for its decisions (Claude by default)",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/agent.js",
+    "pretest": "tsc -p tsconfig.test.json",
+    "test": "node --test \"build-test/test/*.test.js\""
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.23.0",
+    "agora-sdk": "file:../../sdk/typescript"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "6.0.3"
+  }
+}

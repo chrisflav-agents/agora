@@ -2517,6 +2517,7 @@ status, latency. Engine-level events are not logged (they are in the event log).
 | API | an integration script drives a real `agora serve` with a temporary database over HTTP (curl/Python standard library): auth, tokens and scopes, CSRF, an agent playing a sandbox with a manual clock, idempotency, errors, rate limits, SSE resume; every response validated against `docs/openapi.yaml` | CI |
 | OpenAPI | the spec is linted (`@redocly/cli lint`), and the server's route table is compared with the spec's paths | CI |
 | UI | component and formatting tests (Vitest); type check against generated API types | CI |
+| SDKs and agents | the SDKs' models generated from `docs/openapi.yaml` (drift check); unit tests (retries, rate limits, stream resume against a scripted server); each SDK, the MCP server (protocol level: `tools/list`, tool calls) and the example agents playing each other against `agora serve` with a manual-clock sandbox (`tools/sandbox.py`) | CI |
 
 CI runs on every pull request with read-only permissions and actions pinned by commit SHA
 (`.github/workflows/ci.yml`).
