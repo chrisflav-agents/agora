@@ -132,6 +132,12 @@ jobs:
       - name: TypeScript SDK unit tests
         run: npm --prefix sdk/typescript test
 
+      # Packaging metadata (the packages are not published).
+      - name: The packages build
+        run: |
+          python3 -m pip wheel ./sdk/python --no-deps -w "$RUNNER_TEMP/wheel"
+          npm --prefix sdk/typescript pack --dry-run
+
   sdk-integration:
     name: SDKs, example agents and MCP server against agora serve
     runs-on: ubuntu-latest
