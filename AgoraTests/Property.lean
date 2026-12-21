@@ -42,10 +42,14 @@ def smallConfig (mode : MatchingMode) (sandbox : Bool) (seed : Nat) : WorldConfi
     economics := { startingCashCents := 10000000, initialShares := 10000, ipoReleaseBpsPerDay := 2000,
                    orderFeeCents := if seed % 3 == 0 then 5 else 0 },
     -- a high liquidation floor, so that AGs that pay out their cash are force-liquidated
-    rules := { maxOrderQty := 5000, liquidationNavBps := 3000, liquidationDays := 3 },
-    -- a market maker small enough for the random orders to move it to its daily loss limit
+    -- odd seeds value holdings at book (the default), even seeds at the mark below book (§3.4.2)
+    rules := { maxOrderQty := 5000, liquidationNavBps := 3000, liquidationDays := 3,
+               maxMarkdownBps := if seed % 2 == 0 then 10000 else 0 },
+    -- all house agents, with a market maker small enough for the random orders to move it to
+    -- its daily loss limit and a noise flow light enough to leave the random orders' paths
     house := { turnSeconds := 300,
-               marketMaker := { cashCentsPerCompany := 300000, dailyLossLimitBps := 50 } } }
+               marketMaker := { cashCentsPerCompany := 300000, dailyLossLimitBps := 50 },
+               noiseTraders := { count := 2, ordersPerDay := 30, cashCentsPerCompany := 100000 } } }
 
 structure Gen where
   g : Prng

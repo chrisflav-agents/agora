@@ -3402,7 +3402,7 @@ components:
           allOf: [{ $ref: "#/components/schemas/Quantity" }]
         markPrice: { $ref: "#/components/schemas/DerivedPrice" }
         valuationPrice:
-          description: "`min(mark, BVPS)` used for NAV (design §3.4.2)."
+          description: "The valuation price used for NAV (design §3.4.2): the mark, capped at BVPS and floored `maxMarkdownBps` below it (by default BVPS)."
           type: integer
           minimum: 0
         valueCents: { $ref: "#/components/schemas/Cents" }

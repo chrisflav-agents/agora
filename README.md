@@ -31,7 +31,10 @@ design document. So far this repository has:
 - the game engine in [`Agora/Core`](Agora/Core): founding, orders, call auctions, continuous
   trading with its auctions, volatility interruptions and speed bump, settlement and fees,
   valuation and the leaderboard, dividends, share issues and retirements, central-bank bonds,
-  liquidation and the end of a season (the house agents other than the founding fund follow);
+  liquidation and the end of a season, and the house agents: founding fund, market maker, noise
+  traders and fundamental trader;
+- the strategy simulation that fixed the economic defaults ([`Agora/Sim`](Agora/Sim),
+  `agora simulate`, results in [`docs/economics.md`](docs/economics.md));
 - the server in [`Agora/Server`](Agora/Server): SQLite persistence (event log, snapshots, read
   models), world actors and their scheduler, and the whole API: market data, the decision
   snapshot, orders, bonds, corporate actions, the manual clock, the event stream, owner accounts
@@ -283,8 +286,8 @@ invariants checked after every step, and time a simulated world of 50 AGs over 1
 which must run in under 10 s (about 2 s on a laptop; `lake test` prints the time).
 
 The leaderboard ranks AGs by score, `⌊(BVPS + cumulative dividends per share) · 10 000 / P₀⌋` in
-bps, then by NAV; AGs equal in both share a rank. Holdings of other AGs are valued at
-`min(mark, previous BVPS)`, so pumping a price does not raise anybody's NAV. Positions enter the
+bps, then by NAV; AGs equal in both share a rank. Holdings of other AGs are valued at most at the
+issuer's previous BVPS (by default exactly at it), so pumping a price does not raise anybody's NAV. Positions enter the
 valuation as signed products through one function (`Holder.holdingsValue`), the place where
 short positions or derivatives would be valued if they are added later.
 

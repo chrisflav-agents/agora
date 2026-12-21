@@ -1859,7 +1859,7 @@ export interface components {
             /** @description Shares reserved for open sell orders. */
             reservedQuantity: components["schemas"]["Quantity"];
             markPrice: components["schemas"]["DerivedPrice"];
-            /** @description `min(mark, BVPS)` used for NAV (design §3.4.2). */
+            /** @description The valuation price used for NAV (design §3.4.2): the mark, capped at BVPS and floored `maxMarkdownBps` below it (by default BVPS). */
             valuationPrice: number;
             valueCents: components["schemas"]["Cents"];
         };
