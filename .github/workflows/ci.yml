@@ -99,3 +99,40 @@ jobs:
       # Intended findings are listed in .redocly.lint-ignore.yaml.
       - name: Lint docs/openapi.yaml
         run: tools/redocly/node_modules/.bin/redocly lint docs/openapi.yaml
+
+  # The deployment (docs/design.md §9.6, §11 row 7; docs/operations.md): the image is built and
+  # tools/container-test.sh checks UI, API, health, a restart and a restore from a backup.
+  docker:
+    name: Docker (image, container test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the image
+        run: docker build --pull -t agora:ci .
+
+      - name: Container test
+        run: tools/container-test.sh agora:ci
+
+  # The flake's packages and the NixOS VM test of nix/vm-test.nix (`nix flake check` builds every
+  # check of this system: the package and the VM test).
+  nix:
+    name: Nix (flake, NixOS VM test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # enables KVM for the VM test
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: |
+            system-features = nixos-test benchmark big-parallel kvm
+
+      - name: Check the flake
+        run: nix flake check --print-build-logs --keep-going

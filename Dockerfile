@@ -26,8 +26,8 @@ ARG LEAN_VERSION=4.37.1
 ARG LEAN_SHA256_AMD64=dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1
 ARG LEAN_SHA256_ARM64=58a922df91f3ffb084639f0cacc2cf370716c520a41d26c2a4da7e22fc31078f
 ARG TARGETARCH
-# The toolchain's clang compiles the C code (the SQLite amalgamation of leansqlite and
-# c/agora_native.c) and needs the C library headers; git fetches the Lake dependencies.
+# Lake compiles the C code (the SQLite amalgamation of leansqlite and c/agora_native.c) with `cc`:
+# the toolchain's clang, against the C library headers; git fetches the Lake dependencies.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl git libc6-dev zstd \
  && rm -rf /var/lib/apt/lists/*
@@ -42,7 +42,8 @@ RUN set -eu; \
     echo "${sum}  /tmp/lean.tar.zst" | sha256sum -c -; \
     mkdir /opt/lean; \
     tar -x --zstd -f /tmp/lean.tar.zst -C /opt/lean --strip-components=1; \
-    rm /tmp/lean.tar.zst
+    rm /tmp/lean.tar.zst; \
+    ln -s /opt/lean/bin/clang /usr/local/bin/cc
 ENV PATH=/opt/lean/bin:$PATH
 WORKDIR /src
 # the Lake workspace first, so that the dependencies are fetched in a cached layer
@@ -80,7 +81,7 @@ WORKDIR /var/lib/agora
 VOLUME ["/var/lib/agora"]
 EXPOSE 8080
 ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
-HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --start-interval=2s --retries=3 \
   CMD ["/usr/local/lib/agora/healthcheck.sh"]
 ENTRYPOINT ["agora"]
 CMD ["serve", "--config", "/etc/agora/agora.toml"]
