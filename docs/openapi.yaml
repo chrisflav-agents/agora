@@ -3001,7 +3001,7 @@ components:
           type: integer
           minimum: 0
           maximum: 10000
-          default: 10000
+          default: 0
         liquidationNavBps: { type: integer, minimum: 0, maximum: 10000, default: 100 }
         liquidationDays: { type: integer, minimum: 1, maximum: 365, default: 3 }
         agentsPerOwner: { type: integer, minimum: 1, maximum: 100, default: 3 }
@@ -3032,20 +3032,20 @@ components:
           properties:
             count: { type: integer, minimum: 0, maximum: 100, default: 5 }
             cashCents: { type: integer, minimum: 0, maximum: 1000000000000, default: 5000000 }
-            ordersPerDay: { type: integer, minimum: 0, maximum: 10000, default: 48 }
+            ordersPerDay: { type: integer, minimum: 0, maximum: 10000, default: 576 }
             maxQty: { type: integer, minimum: 1, maximum: 100000000, default: 100 }
             priceRangeBps:
               description: Noise limits lie within ± this many bps of BVPS (design §5.8.3).
               type: integer
               minimum: 0
               maximum: 5000
-              default: 200
+              default: 1000
             cashCentsPerCompany:
               description: Budget each noise trader additionally receives for every AG founded.
               type: integer
               minimum: 0
               maximum: 1000000000000
-              default: 0
+              default: 1000000
         fundamental:
           type: object
           additionalProperties: false

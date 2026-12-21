@@ -109,7 +109,9 @@ def turnsPerDay (cfg : WorldConfig) : Nat :=
 /-- One noise order (§5.8.3): an AG drawn uniformly, a side drawn uniformly (a sell only if the
 trader has shares of that AG to sell, otherwise a buy), a quantity in `[1, maxQty]` and `k` in
 `[−priceRangeBps, priceRangeBps]`; the limit is `roundDown(⌊BVPS·(10 000 + k)/10 000⌋)` for buys and
-`roundUp(⌈BVPS·(10 000 + k)/10 000⌉)` for sells, time in force `day`. -/
+`roundUp(⌈BVPS·(10 000 + k)/10 000⌉)` for sells, time in force `ioc`: the order takes what the
+book offers at the next auction (or at once in continuous trading) and expires, so that noise
+orders never pile up against the limit of open orders per symbol (§3.9 rule 6). -/
 def draw (cfg : NoiseTradersConfig) (s : WorldState) (syms : Array Symbol) (h : Holder) (g : Prng) :
     Option PlaceOrder × Prng := Id.run do
   if syms.isEmpty then return (none, g)
@@ -130,7 +132,7 @@ def draw (cfg : NoiseTradersConfig) (s : WorldState) (syms : Array Symbol) (h : 
   let qty := if side == .sell then min (q + 1) avail else q + 1
   if limit < 1 || qty == 0 then return (none, g)
   return (some { holder := h.id, clientOrderId := "", symbol := sym, side, quantity := qty,
-                 limitPrice := some limit, tif := .day }, g)
+                 limitPrice := some limit, tif := .ioc }, g)
 
 /-- How many orders a noise trader places at one house turn: it draws `r` uniformly from
 `[0, turnsPerDay)` and places one order iff `r < ordersPerDay mod turnsPerDay`, plus

@@ -42,10 +42,11 @@ def noHouse : HouseConfig :=
   { marketMaker := { enabled := false }, noiseTraders := { count := 0 }, fundamental := { enabled := false } }
 
 /-- A call-mode world starting at `t0 + 1 h`, with the defaults of §3.13 except that only the
-founding fund of the house agents is active. -/
+founding fund of the house agents is active and that holdings are valued at `min(mark, BVPS)`
+without a markdown floor (`maxMarkdownBps = 10 000`), as in the worked examples of §3.4–§3.12. -/
 def callConfig (seed : Nat := 1) : WorldConfig :=
   { startsAt := t0 + hour, joinUntil := t0 + 30 * day, endsAt := t0 + 56 * day, seed := seedOf seed,
-    house := noHouse }
+    house := noHouse, rules := { maxMarkdownBps := 10000 } }
 
 /-- A continuous-mode world with the default trading day, starting at `t0` (midnight). -/
 def continuousConfig (seed : Nat := 1) : WorldConfig :=

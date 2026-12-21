@@ -130,8 +130,9 @@ def runSeason (base : WorldConfig) (days seed : Nat) (kinds : Array Kind) (check
           s := s'
         | .error r =>
           rejected := rejected + 1
-          let cmd := ((repr c).pretty.splitOn " ").head!
-          let key := s!"{kinds[i]!.name} | {cmd} {(repr r.code).pretty}"
+          let short (x : String) : String :=
+            ((x.takeWhile (fun ch => !ch.isWhitespace)).toString.splitOn ".").getLast!
+          let key := s!"{kinds[i]!.name} | {short (repr c).pretty} {short (repr r.code).pretty}"
           rejections := rejections.insert key (rejections.getD key 0 + 1)
     if check then
       match Invariants.check s with

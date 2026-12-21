@@ -219,7 +219,7 @@ def tests : List Test := [
     let _ ← sim.place (opensAt + 1) 3 "CCC" "AAA" .buy 1 (some 500)
     let _ ← sim.place (opensAt + 1) 3 "CCC" "AAA" .buy 1 (some 1500),
   test "§3.9 rule 6: open orders per holder and per symbol, quantity limits" do
-    let sim0 ← fourAGs { callConfig with rules := { maxOpenOrders := 3, maxOrderQty := 5000 } }
+    let sim0 ← fourAGs { callConfig with rules := { callConfig.rules with maxOpenOrders := 3, maxOrderQty := 5000 } }
     let mut sim ← sim0.tick opensAt
     for sym in ["AAA", "BBB", "DDD"] do
       sim ← sim.place (opensAt + 1) 3 "CCC" sym .buy 1 (some 1000)
@@ -305,7 +305,7 @@ def tests : List Test := [
   test "§5.8.2 the founding fund keeps one order across 20 tranches (continuous mode)" do
     fundTranches continuousConfig (12 * hour),
   test "§5.8.2 the founding fund's tranche may exceed maxOrderQty (Clarification)" do
-    let sim ← fourAGs { callConfig with rules := { maxOrderQty := 5000 } }
+    let sim ← fourAGs { callConfig with rules := { callConfig.rules with maxOrderQty := 5000 } }
     let sim ← sim.tick opensAt
     expectEq ((fundOrders sim "AAA").map (·.quantity)) [10000] "one order for the whole tranche"
     sim.rejects (opensAt + 1) (agent 3) (placeCmd "CCC" "AAA" .sell 5001 (some 1000)) .quantityOutOfRange

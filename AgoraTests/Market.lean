@@ -116,7 +116,7 @@ def orderTests : List Test := [
     sim.rejects (t0 + hour) (agent 1) (placeCmd "AAA" "BBB" .buy 0 (some 1000)) .quantityOutOfRange
     sim.rejects (t0 + hour) (agent 1) (placeCmd "AAA" "BBB" .buy 100001 (some 1000))
       .quantityOutOfRange
-    let cfg := { callConfig with rules := { maxOrderQty := 50 } }
+    let cfg := { callConfig with rules := { callConfig.rules with maxOrderQty := 50 } }
     let sim ← callWorld ["AAA", "BBB"] cfg
     sim.rejects (t0 + hour) (agent 1) (placeCmd "AAA" "BBB" .buy 51 (some 1000)) .quantityOutOfRange
     let _ ← sim.place (t0 + hour) 1 "AAA" "BBB" .buy 50 (some 1000)

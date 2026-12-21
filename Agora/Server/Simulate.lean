@@ -159,8 +159,10 @@ def run (args : List String) : IO UInt32 := do
   let seasons := ms.foldl (fun a m => a + m.results.size) 0
   let fills := ms.foldl (fun a m => m.results.foldl (fun a r => a + r.fills) a) 0
   let rej := ms.foldl (fun a m => m.results.foldl (fun a r => a + r.rejected) a) 0
+  let rounds := ms.foldl (fun a m => m.results.foldl (fun a r => a + r.rounds) a) 0
+  let traded := ms.foldl (fun a m => m.results.foldl (fun a r => a + r.tradedRounds) a) 0
   let txt := s!"Seasons: {seasons} ({o.seeds} seeds, {o.ags} AGs, {o.days} days), {secs} s; " ++
-    s!"{fills} fills, {rej} rejected agent commands.\n\n" ++
+    s!"{fills} fills, {rej} rejected agent commands; {traded} of {rounds} call rounds had executions.\n\n" ++
     "Mean final score (bps) with 95 % bootstrap interval:\n\n" ++ report o.kinds ms v ++
     "\nHouse funds over all seasons (loss = budget − final NAV):\n\n" ++ houseSummary ms ++
     "\nRejected agent commands per season, by strategy and reason:\n\n" ++ rejectionSummary ms

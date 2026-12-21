@@ -1589,7 +1589,7 @@ export interface components {
             markMinVolumeBps?: number;
             /**
              * @description How far below the previous book value holdings may be valued (design §3.4.2): the valuation price is the mark, capped at BVPS and floored this many bps below it. 0 values holdings at book value, 10 000 at the mark whenever it is below book.
-             * @default 10000
+             * @default 0
              */
             maxMarkdownBps?: number;
             /** @default 100 */
@@ -1625,18 +1625,18 @@ export interface components {
                 count?: number;
                 /** @default 5000000 */
                 cashCents?: number;
-                /** @default 48 */
+                /** @default 576 */
                 ordersPerDay?: number;
                 /** @default 100 */
                 maxQty?: number;
                 /**
                  * @description Noise limits lie within ± this many bps of BVPS (design §5.8.3).
-                 * @default 200
+                 * @default 1000
                  */
                 priceRangeBps?: number;
                 /**
                  * @description Budget each noise trader additionally receives for every AG founded.
-                 * @default 0
+                 * @default 1000000
                  */
                 cashCentsPerCompany?: number;
             };

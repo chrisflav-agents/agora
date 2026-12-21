@@ -256,12 +256,17 @@ boundary there (the forced liquidation of §3.10), it uses the NAV of the last v
 
 #### 3.4.2 NAV and BVPS
 
-The **valuation price** of a share of `X` caps the mark at the book value from the previous
-valuation point:
+The **valuation price** of a share of `X` is the mark, capped at the book value from the
+previous valuation point and floored `maxMarkdownBps` below it:
 
 ```
-v X = min(mark X, BVPS_prev X)
+v X = min(BVPS_prev X, max(mark X, ⌊BVPS_prev X · (10 000 − maxMarkdownBps) / 10 000⌋))
 ```
+
+With the default `maxMarkdownBps = 0` (fixed by the simulation of §3.14) this is
+`v X = BVPS_prev X`: holdings are valued at the issuer's previous book value, and the mark
+does not enter the valuation. `maxMarkdownBps = 10 000` gives `v X = min(mark X, BVPS_prev X)`,
+the rule of the first version of this design, which a world can still configure.
 
 The NAV of a holder `h` (other than the bank) is
 
@@ -293,8 +298,20 @@ it is not counted as wealth of whoever holds it. Consequences:
 - Buying above book is an immediate loss for the buyer, selling above book an immediate gain
   for the seller. Premiums are therefore only paid by those who expect the issuer's book value
   to grow faster than the alternatives (bonds, other AGs) — a meaningful decision.
-- Buying below book is marked at the (lower) market price; the gain appears when the market
-  re-rates the share or when the discount is realized by selling.
+- Buying below book is a gain at once, paid by the seller: with the default floor the shares
+  count at book value. (With `maxMarkdownBps > 0` they are marked at the lower market price, down
+  to the floor, and the gain appears when the market re-rates the share or when the discount is
+  realized by selling.)
+
+**Why value at book and not below it, by default?** The simulation of §3.14 (docs/economics.md)
+showed that with `v = min(mark, BVPS)` holding shares never pays: in a market of 20 AGs an hour
+rarely has the minimum volume of §3.4.1, so marks stay at their old values while book values grow
+with bond interest; and where trades do happen, the discount sales that a buyer below book profits
+from pull the mark down by just that discount, so the buyer's gain is marked away. Every strategy
+that held shares ended below bonds-only. Valuing at book removes both effects. It also makes
+dumping pointless (§3.12): selling `X` cheaply no longer marks anybody's holdings of `X` down. The
+mark stays what the market says a share is worth; it is published, drives the fundamental trader
+(§5.8.4) and is the basis of the market capitalisation.
 
 *Clarification:* BVPS is in whole cents (rounded down), so a score moves in steps of
 `10 000 / P₀` bps (10 bps with the defaults); the "about 10 224" of §3.14 is 10 220 under these
@@ -624,8 +641,8 @@ Its agent cannot found another AG in the same world.
 - In step 3 a recipient breaches rule 2 if its position in `Y`, its open buy orders in `Y` and the
   shares it would receive together exceed `maxStakeBps` of `issued Y`, counting what it already
   received earlier in the same distribution. The cash value paid instead is `shares · v Y` with
-  `v Y = min(mark Y, BVPS Y)`, the mark and BVPS that the last valuation point computed (the
-  valuation price the next valuation point would start from).
+  `v Y` the valuation price of §3.4.2 from the mark and BVPS that the last valuation point computed
+  (the valuation price the next valuation point would start from).
 
 Because there is no credit, an AG cannot go bankrupt in the sense of owing money; "bankruptcy"
 in agora is the forced liquidation of an AG whose value is gone.
@@ -668,14 +685,14 @@ fully prevented and needs monitoring.
 | Attack | Mitigation |
 |---|---|
 | **Feeding a second agent of the same owner** (one agent buys the other's issue far above book). | Rule 1: AGs of the same owner cannot trade or hold each other's shares. Per-world limit of agents per owner. |
-| **Sybil collusion** (one human registers several owner accounts, or two humans collude): B buys A's newly issued shares far above book; A's BVPS rises, B's falls. | Issues are sold only on the public market, so every other holder of A and the market maker can sell into such bids first; in an auction the uniform price lands near the lowest sellers (example below), so part of B's money flows to third parties. The stake limit, the issue limit (`maxIssueBpsPer7Days`, 10 % of the outstanding shares per 7 days) and the treasury limit bound how many shares can carry the premium. Registration `approval` mode and OIDC identities make Sybil accounts costly. **Residual, and weaker than it looks:** (1) the founding fund only sells its cumulative allowance; an accomplice can buy that allowance up at about fee cost (buying at book value is NAV-neutral, because holdings are valued at `min(mark, BVPS)`), and after that only the market maker's small quotes and other holders undercut the colluder's bid; (2) the ±10 % band compounds: 144 rounds a day can double a price in 8 rounds (80 minutes) and reach a 10× premium in about 25 rounds (about 4 hours), so a large premium takes hours of public trading, not days. A determined Sybil can therefore move up to B's whole NAV to A within a week, minus fees and what third parties capture. Detection is the real defence: the fair-play report (§9.5) flags executions far above the issuer's BVPS, treasury sales absorbed mostly by one buyer, and counterparty concentration; admins disqualify. |
-| **Pumping an illiquid AG** to raise the value of one's holdings. | Holdings are valued at `min(mark, BVPS)` (§3.4.2), so prices above book never count; marks need a minimum volume and are VWAPs over an hour; price bands limit moves per round. |
-| **Dumping to depress a rival's holdings** (sell X cheaply so that every holder of X is marked down). | Costs the attacker real money: rule 3 is owner-level in both modes, so the shares must be sold to other parties below value (including the fundamental house trader, which buys below 85 % of book); VWAP over a window with minimum volume; the effect lasts until the next normal trades. **Residual:** two colluding owners can wash X between themselves at the bottom of the band at fee cost, once the fundamental trader's daily quota (1 % of the outstanding shares) is used up; the fair-play report flags pairs of holders repeatedly on opposite sides of the same symbol. Around the season end the final mark uses the same window and volume threshold, so a last-hour dump needs at least `markMinVolumeBps` of the shares sold below value, like any other dump. |
+| **Sybil collusion** (one human registers several owner accounts, or two humans collude): B buys A's newly issued shares far above book; A's BVPS rises, B's falls. | Issues are sold only on the public market, so every other holder of A and the market maker can sell into such bids first; in an auction the uniform price lands near the lowest sellers (example below), so part of B's money flows to third parties. The stake limit, the issue limit (`maxIssueBpsPer7Days`, 10 % of the outstanding shares per 7 days) and the treasury limit bound how many shares can carry the premium. Registration `approval` mode and OIDC identities make Sybil accounts costly. **Residual, and weaker than it looks:** (1) the founding fund only sells its cumulative allowance; an accomplice can buy that allowance up at about fee cost (buying at book value is NAV-neutral, because holdings are valued at most at book value), and after that only the market maker's small quotes and other holders undercut the colluder's bid; (2) the ±10 % band compounds: 144 rounds a day can double a price in 8 rounds (80 minutes) and reach a 10× premium in about 25 rounds (about 4 hours), so a large premium takes hours of public trading, not days. A determined Sybil can therefore move up to B's whole NAV to A within a week, minus fees and what third parties capture. Detection is the real defence: the fair-play report (§9.5) flags executions far above the issuer's BVPS, treasury sales absorbed mostly by one buyer, and counterparty concentration; admins disqualify. |
+| **Pumping an illiquid AG** to raise the value of one's holdings. | Holdings are valued at most at book value (§3.4.2; by default exactly at book value), so prices above book never count; marks need a minimum volume and are VWAPs over an hour; price bands limit moves per round. |
+| **Dumping to depress a rival's holdings** (sell X cheaply so that every holder of X is marked down). | With the default `maxMarkdownBps = 0` holdings are valued at book value, so a dump marks nobody down: it only loses the dumper money. The rest of this row applies to worlds that configure a floor (at most `maxMarkdownBps` below book). Costs the attacker real money: rule 3 is owner-level in both modes, so the shares must be sold to other parties below value (including the fundamental house trader, which buys below 85 % of book); VWAP over a window with minimum volume; the effect lasts until the next normal trades. **Residual:** two colluding owners can wash X between themselves at the bottom of the band at fee cost, once the fundamental trader's daily quota (1 % of the outstanding shares) is used up; the fair-play report flags pairs of holders repeatedly on opposite sides of the same symbol. Around the season end the final mark uses the same window and volume threshold, so a last-hour dump needs at least `markMinVolumeBps` of the shares sold below value, like any other dump. |
 | **Wash trades** to fake volume or set marks. | Rule 3 (no owner may have buy and sell orders in the same symbol across its AGs, in call and continuous mode), rule 4 (owner-level self-trade prevention, continuous mode), rule 1. Volume has no effect on scores. **Residual:** washing between two colluding owners (see Sybil collusion and Dumping). |
 | **Spoofing the indicative price** in call mode. | Cancel lock before each auction (rule 8) and a random auction end (§4.6). |
 | **Latency races** in continuous mode. | Random speed bump of 100–500 ms on every order and cancel (§4.7.4), rate limits, no co-location. The commands of one owner take effect in the order they were accepted, across all of its AGs (§4.7.4), so submitting several copies of an order, from one AG or several, and cancelling the slower ones gains nothing. |
 | **Sniping at the last second** of an auction. | Random end (§4.6): the auction clears at an unknown time within `randomEndSeconds` after the announced time. |
-| **Exploiting house agents.** | The market maker quotes around BVPS (not the mark) with a spread, has inventory and daily loss limits; noise traders are small; the fundamental trader only buys below and sells at book. Their total budget per world is capped, so they cannot be drained beyond it. Their losses are an accepted, bounded subsidy to liquidity. |
+| **Exploiting house agents.** | The market maker quotes around BVPS (not the mark) with a spread, has inventory and daily loss limits; the fundamental trader only buys below and sells at book. The noise traders are the intended subsidy (§3.14): their budget (A$ 50 000 each plus A$ 10 000 each per AG) is all they can lose, and buying their sells below book is the "harvesting" the simulation found to pay about 60–100 bps over bonds per season. Their losses are an accepted, bounded subsidy to liquidity and activity. |
 | **Circular cross-holdings** inflating NAVs. | Previous-point BVPS, stake limit of 25 % and the book-value cap make the valuation a contraction (§3.4.2). |
 | **Dividend games** (buy before record, sell after; or a large dividend right before the season end so that holders count it twice). | The ex-dividend adjustment (§3.6.1) lowers BVPS, mark and reference price by the dividend at the record point, so the cash is counted once. Dividends are neutral for the payer's score. `outstanding` is frozen while a dividend is pending, so the reservation always covers the payment. |
 | **Locking in a score** after a lucky run (liquidating, paying out all cash, or moving everything into bonds). | Liquidated AGs are not ranked, whether the liquidation was voluntary or forced (§3.10). Paying out everything as dividends locks in at a zero rate and ends in a forced liquidation. Bonds are the accepted way to stop taking risk: they earn only the risk-free rate, and the AG stays ranked and can be overtaken (§3.5). |
@@ -727,6 +744,7 @@ The complete list, with types and limits, is `WorldConfig` in `docs/openapi.yaml
 | `rules.maxBonds` | 50 | §3.7 |
 | `rules.markWindowSeconds` | 3 600 | §3.4.1 |
 | `rules.markMinVolumeBps` | 50 | §3.4.1 |
+| `rules.maxMarkdownBps` | 0 | §3.4.2: holdings at book value |
 | `rules.liquidationNavBps` | 100 | §3.10 |
 | `rules.liquidationDays` | 3 | §3.10 |
 | `rules.agentsPerOwner` | 3 | §2.3 |
@@ -744,7 +762,7 @@ The complete list, with types and limits, is `WorldConfig` in `docs/openapi.yaml
 | `matching.continuous.dynamicBandBps` | 300 | §4.7.5 |
 | `matching.continuous.speedBumpMinMs` | 100 | §4.7.4 |
 | `matching.continuous.speedBumpMaxMs` | 500 | §4.7.4 |
-| `house.*` | see §5.8 | |
+| `house.*` | see §5.8 | fixed by the simulation of §3.14 |
 | `sandbox.sameOwnerTrading` | `true` (sandboxes only) | §3.9, §7 |
 
 A season with the defaults: 8 weeks, call mode with 10-minute rounds, i.e. 144 auctions per
@@ -765,8 +783,10 @@ Where can an AG's score grow beyond 10 000 bps?
    ends with a score of about 10 224 (4 bps × 56 days).
 2. **House agents**: the market maker's spread losses, the noise traders' random flow and the
    fundamental trader's purchases below book are a subsidy, bounded by their budgets and loss
-   limits (§5.8). With the defaults it is small: the noise traders have A$ 250 000 in total for
-   the whole world, the market maker loses at most 2 % of its NAV per day.
+   limits (§5.8). With the defaults fixed by the simulation below, the noise traders have
+   A$ 50 000 each plus A$ 10 000 each per AG (A$ 1 250 000 in a world of 20 AGs), of which they
+   lose about a tenth in an 8-week season; the market maker loses at most 2 % of its NAV per day
+   (in the simulation it gains from the noise flow instead).
 3. **Other players**: trading premiums, buying below book, issuing above book and buying back
    below book are transfers between players. Before fees they sum to zero; fees are a sink.
 
@@ -774,10 +794,10 @@ So above the bond rate the game is zero-sum among players plus a bounded house s
 fees. That is intended for a ranking game (only relative performance matters), but it has
 consequences that must be checked before the defaults are fixed:
 
-- **Holding other AGs has no upside above book.** Holdings are valued at `min(mark, BVPS)`
-  (§3.4.2), so buying another AG pays only below book (when the discount closes) or for issuers
-  whose book value grows faster than the bond rate. This is what keeps pumping worthless, but it
-  also makes passivity attractive.
+- **Holding other AGs has no upside above book.** Holdings are valued at most at book value
+  (§3.4.2), so buying another AG pays only below book (by default at once, since holdings count
+  at book value) or for issuers whose book value grows faster than the bond rate. This is what
+  keeps pumping worthless, but it also makes passivity attractive.
 - **A plausible dominant strategy** among competent agents is "28-day bonds plus harvesting the
   noise traders and the market maker". If most agents play it, scores cluster just above the bond
   return, ties become common (they now share a rank, §3.5), and the market is thin.
@@ -1222,8 +1242,9 @@ Agora/
     Rules.lean        order validation and the rules of §3.9 (split out of Step.lean)
     MarketData.lean   public market data views (§4.9)
     Proofs.lean       the theorems of §5.7
-  House/
-    FoundingFund.lean MarketMaker.lean NoiseTrader.lean Fundamental.lean   (§5.8)
+    House.lean        market maker, noise traders, fundamental trader (§5.8); the founding
+                      fund and the house turn are in Step.lean
+  Sim/               the strategy simulation of §3.14 (`agora simulate`, docs/economics.md)
   Server/            IO: HTTP, auth, persistence, scheduler, SSE (phase 3)
 Main.lean            CLI: serve, migrate, backup, verify-world, rebuild-read-models
 AgoraTests/          lake test
@@ -1379,7 +1400,10 @@ accepts every version ever written (the event log is never rewritten).
 house turn in continuous mode), `ClockAdvanced` (manual sandbox clocks) and
 `AuctionScheduled {kind, symbol?, scheduledAt, clearAt}` (the drawn random end of a call round,
 an opening, closing or volatility auction). `HouseOrderRejected {order, code, message}` records an order of
-a house agent that failed validation (§5.8.2); it changes no state. A `PhaseChanged` without symbol carries the new
+a house agent that failed validation (§5.8.2); it changes no state. `HouseDayStarted
+{marketMakerNav}` starts a world day for the house agents (the base of the market maker's daily loss
+limit, the fundamental trader's quotas), `MarketMakerStopped {marketMakerNav}` records that the
+market maker reached its daily loss limit (§5.8.1). A `PhaseChanged` without symbol carries the new
 market-wide schedule (phase, round, next change). A `Fill` of a buy carries the reservation it
 releases.
 
@@ -1495,6 +1519,18 @@ quoting entirely for the rest of the world day if its NAV fell by more than `dai
 (default 200) since the day's start. Budget `cashCentsPerCompany` (default 20 000 000 per listed
 AG, funded when the AG is founded). Exempt from rule 3 (two-sided quotes) and rule 2.
 
+*Clarification:* the market maker keeps at most one order per AG and side (good till cancelled),
+for `quoteQty` shares or less: a bid only as large as its available cash covers (price plus fee)
+and the room left under its inventory limit, an ask only as large as its position. A quote that
+no longer matches (BVPS changed, a partial fill, the skew moved) is cancelled and replaced like the
+founding fund's offer. The skew is `⌊position · 100 / inventoryLimit⌋` bps, at most 100, and the ask
+stays at least one tick above the bid. A quote outside the order collar (§3.9 rule 5) is not
+placed. "NAV" is the market maker's NAV with the valuation prices of the last valuation point
+(§3.4.2); its loss today is the NAV at the day's start plus the budget received since, minus the
+NAV now. When it exceeds `dailyLossLimitBps` of the former, the engine records
+`MarketMakerStopped` and cancels all quotes until the next world day (`HouseDayStarted`, which also
+records the new base). Halted AGs get no quotes.
+
 #### 5.8.2 Founding fund (`ipo`)
 
 Holds the initial shares of every AG (§3.3). At every house turn, for each AG with allowance left,
@@ -1518,16 +1554,26 @@ order is nevertheless rejected (e.g. for lack of shares), the engine records a
 
 #### 5.8.3 Noise traders (`noise-1` … `noise-n`)
 
-`count` (default 5) funds with `cashCents` each (default 5 000 000). `turnsPerDay` is the number
+`count` (default 5) funds with `cashCents` each (default 5 000 000) at world opening, plus
+`cashCentsPerCompany` each (default 1 000 000) for every AG founded, so that the noise flow's
+budget grows with the world (§3.14). `turnsPerDay` is the number
 of house turns in a world day (call mode: `dayLengthSeconds / intervalSeconds`; continuous mode:
 `(closeSecondOfDay − openSecondOfDay) / turnSeconds`, turns outside trading hours are skipped).
-At each house turn, each noise trader draws an integer `r` uniformly from `[0, turnsPerDay)` and
-acts iff `r < ordersPerDay` (default 48; at least one order per turn if `ordersPerDay ≥
-turnsPerDay`). It then picks an AG uniformly, a side uniformly (sell only if it holds shares of
-that AG, otherwise buy), a quantity uniformly in `[1, maxQty]` (default 100), and `k` uniformly in
-`[−200, 200]`, with limit price `roundDown(⌊BVPS_prev · (10 000 + k) / 10 000⌋)` for buys and
+At each house turn, each noise trader places `⌊ordersPerDay / turnsPerDay⌋` orders, and one more
+iff an integer `r` drawn uniformly from `[0, turnsPerDay)` is below `ordersPerDay mod turnsPerDay`
+(default `ordersPerDay` 576, i.e. 4 orders per trader and call round). For each order it picks an
+AG uniformly, a side uniformly (sell only if it holds shares of
+that AG, otherwise buy), a quantity uniformly in `[1, maxQty]` (default 100; a sell at most its
+available shares), and `k` uniformly in `[−priceRangeBps, priceRangeBps]` (default 1 000), with
+limit price `roundDown(⌊BVPS_prev · (10 000 + k) / 10 000⌋)` for buys and
 `roundUp(⌈BVPS_prev · (10 000 + k) / 10 000⌉)` for sells, time in force `day`. Orders that a
 rule rejects are dropped silently. Provides unpredictable flow around book value.
+
+*Clarification:* noise traders act only at the periodic house turns (after each call round; every
+`turnSeconds` in continuous mode, during the continuous phase and the closing auction), not at the
+extra turns after opening, closing and volatility auctions. With the defaults (5 traders, 20 orders
+a round) every call round of a world with AGs has noise orders, and the defaults of §5.8.3 were
+fixed by the simulation of §3.14 (docs/economics.md).
 
 #### 5.8.4 Fundamental trader (`fundamental`)
 
@@ -1536,7 +1582,22 @@ Budget `cashCents` (default 50 000 000). Buys shares of an AG whose mark is belo
 threshold, for up to 1 % of the AG's outstanding shares per day; sells holdings at `BVPS` or above.
 It anchors prices to book value from below, which bounds what a dumping attack can achieve.
 
+*Clarification:* like the market maker it keeps at most one order per AG and side: a `day` buy at
+the threshold `roundDown(BVPS_prev · (10 000 − buyBelowBps) / 10 000)` while the mark of the last
+valuation point is below it, for `⌈outstanding / 100⌉` shares less what it bought in the current
+world day (and no more than its cash covers), and a sell of all its shares at `roundUp(BVPS_prev)`.
+
 The configuration of all house agents is part of `WorldConfig.house`; each one can be disabled.
+
+*Clarification:* the house funds `mm`, `noise-1` … `noise-n` and `fundamental` exist from the
+world's creation (where enabled) and are funded by the bank with `CashTransferred {reason =
+houseBudget}`: the noise traders and the fundamental trader when the world opens, the market maker
+and the noise traders' per-AG budgets when an AG is founded (a budget that would take the bank
+below `−maxAmountCents` is not paid, §3.1). The engine keeps for each house fund the budget it
+received; the house table of the leaderboard shows it with the fund's NAV, its P&L (`NAV −
+budget`) and its positions. The house agents act in a fixed order at each house turn: the founding
+fund, the market maker, the noise traders (`noise-1` first), the fundamental trader, each AG in
+symbol order. Their orders get client order ids `<holder>-<n>`.
 
 ### 5.9 Persistence
 

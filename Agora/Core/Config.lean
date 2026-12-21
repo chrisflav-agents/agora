@@ -86,9 +86,10 @@ structure RulesConfig where
   maxBonds : Nat := 50
   markWindowSeconds : Nat := 3600
   markMinVolumeBps : Nat := 50
-  /-- How far below the previous book value holdings may be valued (§3.4.2); 10 000 values them at
-  the mark whenever it is below book. -/
-  maxMarkdownBps : Nat := 10000
+  /-- How far below the previous book value holdings may be valued (§3.4.2): 0 (the default, fixed
+  by the simulation of §3.14) values them at book value, 10 000 at the mark whenever it is below
+  book. -/
+  maxMarkdownBps : Nat := 0
   liquidationNavBps : Nat := 100
   liquidationDays : Nat := 3
   agentsPerOwner : Nat := 3
@@ -106,13 +107,13 @@ structure MarketMakerConfig where
 structure NoiseTradersConfig where
   count : Nat := 5
   cashCents : Nat := 5000000
-  ordersPerDay : Nat := 48
+  ordersPerDay : Nat := 576
   maxQty : Nat := 100
   /-- Noise limits lie within `±priceRangeBps` of BVPS (§5.8.3). -/
-  priceRangeBps : Nat := 200
+  priceRangeBps : Nat := 1000
   /-- Budget each noise trader additionally receives for every AG founded (§5.8.3), so that the
   noise flow's budget scales with the size of the world. -/
-  cashCentsPerCompany : Nat := 0
+  cashCentsPerCompany : Nat := 1000000
   deriving Repr, BEq, Inhabited
 
 structure FundamentalConfig where

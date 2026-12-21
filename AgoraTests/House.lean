@@ -34,14 +34,17 @@ def unitTests : List Test := [
       "house funds"
     sim ← sim.found (t0 + 1) 1 "AAA"
     sim ← sim.found (t0 + 2) 2 "BBB"
-    -- the market maker's budget comes with each AG
-    expectEq (budgets sim.events) #[("mm", 20000000), ("mm", 20000000)] "market maker budget per AG"
+    -- the market maker's and the noise traders' budgets come with each AG
+    let perAG := #[("mm", 20000000), ("noise-1", 1000000), ("noise-2", 1000000), ("noise-3", 1000000),
+      ("noise-4", 1000000), ("noise-5", 1000000)]
+    expectEq (budgets sim.events) (perAG ++ perAG) "budgets per AG"
     let k := sim.events.size
     sim ← sim.tick (t0 + hour)
     let b := budgets (sim.events.extract k sim.events.size)
     expectEq b #[("noise-1", 5000000), ("noise-2", 5000000), ("noise-3", 5000000), ("noise-4", 5000000),
       ("noise-5", 5000000), ("fundamental", 50000000)] "budgets at opening"
     expectEq (sim.s.house.funded.getD "mm" 0) 40000000 "recorded budget"
+    expectEq (sim.s.house.funded.getD "noise-1" 0) 7000000 "recorded budget of a noise trader"
     expectEq sim.s.house.mmDayStartNav 40000000 "the day starts with the budget",
   test "§5.8.1 the market maker quotes BVPS ± spread/2 for quoteQty shares, no ask without shares" do
     let sim ← callWorld ["AAA", "BBB"] (houseConfig)
@@ -86,7 +89,7 @@ def unitTests : List Test := [
     sim ← sim.tick (t0 + day + 11 * minute)
     expect (!sim.s.house.mmStopped) "a new day"
     expect ((sim.s.ordersOf "mm").length > 0) "quoting again",
-  test "§5.8.3 noise traders: day orders within ±2 % of BVPS, at most maxQty shares" do
+  test "§5.8.3 noise traders: ioc orders within ±10 % of BVPS, at most maxQty shares, 4 per turn" do
     let mut sim ← callWorld ["AAA", "BBB", "CCC"] (houseConfig)
     for n in [1:20] do sim ← sim.round n
     let os := sim.events.filterMap fun e => match e.body with
@@ -94,12 +97,16 @@ def unitTests : List Test := [
       | _ => none
     expect (os.size ≥ 5) s!"noise orders were placed ({os.size})"
     for o in os do
-      expect (o.tif == .day) "time in force day"
+      expect (o.tif == .ioc) "time in force ioc"
       expect (o.quantity ≥ 1 && o.quantity ≤ 100) "quantity in [1, maxQty]"
-      expect (o.limit ≥ 980 && o.limit ≤ 1020) s!"limit {o.limit} within ±2 % of BVPS 1 000"
-    -- the expected number of orders: 5 traders · 48 orders a day over 144 rounds, 19 rounds
-    expect (os.size ≤ 5 * 19) "at most one order per trader and turn when ordersPerDay < turnsPerDay",
-  test "§5.8.3 noise traders: ordersPerDay ≥ turnsPerDay gives every trader an order at every turn" do
+      expect (o.limit ≥ 900 && o.limit ≤ 1100) s!"limit {o.limit} within ±10 % of BVPS 1 000"
+    -- 576 orders a day over 144 rounds: 4 per trader and turn, at the opening turn and 19 rounds
+    expect (os.size ≤ 5 * 4 * 20) s!"at most four orders per trader and turn ({os.size})"
+    expect (os.size ≥ 5 * 4 * 10) s!"most draws give an order ({os.size})"
+    -- ioc: only the orders of the last turn wait for the next auction; older ones expired
+    let open_ := sim.s.orders.values.filter (·.holder.startsWith "noise-")
+    expect (open_.length ≤ 5 * 4) s!"only the last turn's noise orders are open ({open_.length})",
+  test "§5.8.3 noise traders: ordersPerDay = 2 · turnsPerDay gives every trader two orders a turn" do
     let cfg := { houseConfig with house := { noiseTraders := { ordersPerDay := 288 } } }
     let mut sim ← callWorld ["AAA", "BBB"] cfg
     let k := sim.events.size
@@ -162,7 +169,8 @@ def worldTests : List Test := [
     match Sim.runSeason { houseConfig with house := {} } 30 7 kinds with
     | .error e => throw (IO.userError e)
     | .ok r =>
-      expectEq r.tradedRounds r.rounds "trades in every round"
+      -- most rounds trade (the strategies' bids are the noise traders' main counterparty)
+      expect (r.tradedRounds * 4 ≥ r.rounds * 3) s!"{r.tradedRounds} of {r.rounds} rounds traded"
       for h in r.house do
         let loss : Int := h.funded - h.nav
         expect (h.nav ≥ 0) s!"{h.holder}: NAV {h.nav} ≥ 0"
