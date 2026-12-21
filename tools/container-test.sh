@@ -83,9 +83,11 @@ create_world before
 wait_worlds before
 
 echo "== backup"
-docker exec "$name" agora backup --config "$config" --to /var/lib/agora/backup.sqlite
-docker cp "$name:/var/lib/agora/backup.sqlite" "$work/backup.sqlite"
-chmod 0644 "$work/backup.sqlite"
+# as docs/operations.md does it: into the container's /tmp, out with `docker cp`, deleted in there
+docker exec "$name" sh -c "umask 077 && agora backup --config $config --to /tmp/backup.sqlite"
+docker cp "$name:/tmp/backup.sqlite" "$work/backup.sqlite"
+docker exec "$name" rm -f /tmp/backup.sqlite
+[ "$(stat -c %a "$work/backup.sqlite")" = 600 ] || fail "the backup is not private: $(stat -c %a "$work/backup.sqlite")"
 create_world after
 wait_worlds after,before
 
@@ -99,8 +101,16 @@ echo "== restore"
 t0=$(date +%s)
 docker stop "$name" >/dev/null
 [ $(($(date +%s) - t0)) -lt 8 ] || fail "the container did not stop on SIGTERM"
-docker run --rm -v "$volume:/var/lib/agora" -v "$work:/backup:ro" --entrypoint sh "$image" -c \
-  'rm -f /var/lib/agora/agora.sqlite-wal /var/lib/agora/agora.sqlite-shm && cp /backup/backup.sqlite /var/lib/agora/agora.sqlite'
+# as docs/operations.md does it: the replaced database moves aside with its -wal and -shm, the
+# backup comes in through standard input
+docker run --rm -i -v "$volume:/var/lib/agora" --entrypoint sh "$image" -c '
+  set -e; umask 027; cd /var/lib/agora
+  kept=agora.sqlite.before-restore-$(date -u +%Y%m%dT%H%M%SZ)
+  for s in "" -wal -shm; do if [ -e "agora.sqlite$s" ]; then mv "agora.sqlite$s" "$kept$s"; fi; done
+  cat > agora.sqlite' <"$work/backup.sqlite"
+docker run --rm -v "$volume:/var/lib/agora" --entrypoint sh "$image" -c \
+  'ls agora.sqlite.before-restore-* >/dev/null && [ "$(stat -c %a agora.sqlite)" = 640 ]' \
+  || fail "the replaced database was not kept, or the restored one has the wrong mode"
 docker start "$name" >/dev/null
 wait_healthy
 [ "$(worlds)" = before ] || fail "the restored database has the worlds '$(worlds)'"

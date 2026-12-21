@@ -145,6 +145,20 @@ Unpack the release tarball (e.g. to `/opt/agora`); the binary needs only the C l
 hardening options worth copying. To build from source: `lake build agora` (with the toolchain of
 `lean-toolchain`, via elan, and a C compiler as `cc`), and `npm ci && npm run build` in `web/`.
 
+### What the builds pin
+
+- **Nix**: nixpkgs by `flake.lock`, the Lean toolchain by the checksum of its release archive
+  (`nix/lean-toolchain.nix`, which must match `lean-toolchain`), the npm packages by
+  `web/package-lock.json`. The Lake dependencies (leansqlite) are fetched by the git revision in
+  `lake-manifest.json`: a SHA-1 commit id, which is weaker than the SHA-256 checksums of the rest.
+- **Docker**: the base images and the Dockerfile frontend (`docker/dockerfile:1`) by digest, the
+  Lean toolchain by checksum, npm by `web/package-lock.json`, the Lake dependencies by git
+  revision as above. The Debian packages (`ca-certificates`, `tini`, and the build stage's `git`,
+  `libc6-dev`, …) are installed from the current Debian archive of the pinned base image, not at
+  fixed versions, so an image built later is not bit-for-bit the same.
+- **Release tarball**: built from the image's `bundle` stage as a deterministic archive (sorted
+  names, numeric owners, the tagged commit's time as every file's time).
+
 ## Configure
 
 The configuration file is TOML, described with all keys and defaults in design.md §9.2; unknown
@@ -251,25 +265,40 @@ backups off the host (restic, borg, …).
 
 - **NixOS**: `agora-backup.timer`, see above. `systemctl start agora-backup` backs up now;
   `journalctl -u agora-backup` shows the runs.
-- **Docker**: `docker exec agora agora backup --config /etc/agora/agora.toml --to
-  /var/lib/agora/backup-$(date -u +%Y%m%dT%H%M%SZ).sqlite`, then `docker cp` it out, e.g. from a
-  cron job on the host.
+- **Docker**: back up into the container's `/tmp`, not into the data volume, copy the file into a
+  directory on the host that only you can read, and delete it in the container. The backups contain
+  the password and token hashes, so keep them private (`umask 077`). For example, from a cron job
+  on the host:
 
-**Restore**: stop the server, replace the database by the backup, **remove the `-wal` and `-shm`
-files** of the replaced database (they belong to it and would corrupt the restored one), start.
-Worlds resume from their latest snapshot and events; what fell due while the server was down
-happens once, at the time the server is back (design.md §9.4).
+  ```sh
+  umask 077
+  mkdir -p /var/backup/agora
+  stamp=$(date -u +%Y%m%dT%H%M%SZ)
+  docker exec agora sh -c "umask 077 && agora backup --config /etc/agora/agora.toml --to /tmp/agora-$stamp.sqlite"
+  docker cp "agora:/tmp/agora-$stamp.sqlite" /var/backup/agora/
+  docker exec agora rm -f "/tmp/agora-$stamp.sqlite"
+  ```
 
-- **NixOS**: `sudo agora-restore /var/backup/agora/agora-20270104T120000Z.sqlite` (it keeps the
-  replaced database next to it as `agora.sqlite.before-restore-<time>`).
-- **Docker**:
+**Restore**: stop the server, move the database aside **together with its `-wal` and `-shm`
+files**, put the backup in its place, start. The `-wal` file belongs to the replaced database: the
+server does not checkpoint it on stop, so it can hold that database's newest commits, and next to
+the restored database it would corrupt it. Worlds resume from their latest snapshot and events;
+what fell due while the server was down happens once, at the time the server is back (design.md
+§9.4).
+
+- **NixOS**: `sudo agora-restore /var/backup/agora/agora-20270104T120000Z.sqlite`. It stops
+  `agora-backup.timer` for the duration and keeps the replaced database, with its `-wal` and
+  `-shm` files, next to it as `agora.sqlite.before-restore-<time>`.
+- **Docker**: the backup goes in through standard input, so the container (uid 10001) writes it
+  with its own owner and mode 0640:
 
   ```sh
   docker stop agora
-  docker run --rm -v agora-data:/var/lib/agora -v "$PWD:/backup:ro" --entrypoint sh \
-    ghcr.io/chrisflav/agora:0.1.0 -c \
-    'rm -f /var/lib/agora/agora.sqlite-wal /var/lib/agora/agora.sqlite-shm &&
-     cp /backup/backup.sqlite /var/lib/agora/agora.sqlite'
+  docker run --rm -i -v agora-data:/var/lib/agora --entrypoint sh ghcr.io/chrisflav/agora:0.1.0 -c '
+    set -e; umask 027; cd /var/lib/agora
+    kept=agora.sqlite.before-restore-$(date -u +%Y%m%dT%H%M%SZ)
+    for s in "" -wal -shm; do if [ -e "agora.sqlite$s" ]; then mv "agora.sqlite$s" "$kept$s"; fi; done
+    cat > agora.sqlite' < /var/backup/agora/agora-20270104T120000Z.sqlite
   docker start agora
   ```
 
