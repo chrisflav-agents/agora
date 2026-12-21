@@ -4,7 +4,7 @@
 {
   lib,
   stdenv,
-  autoPatchelfHook,
+  patchelf,
   linuxHeaders,
   buildNpmPackage,
   importNpmLock,
@@ -64,8 +64,9 @@
     # c/agora_native.c) it compiles with the `cc` on PATH: here, as in the Dockerfile, the same clang
     # with its builtin headers and the C library headers, rather than stdenv's compiler, whose newer
     # language default can bind symbols (`__isoc23_*`) that the toolchain's older glibc stubs lack.
-    # autoPatchelfHook then points the linked binary at Nix's dynamic linker and glibc.
-    nativeBuildInputs = [lean autoPatchelfHook];
+    # The linked binary needs only glibc; it gets Nix's dynamic linker, as the toolchain does.
+    nativeBuildInputs = [lean patchelf];
+    dontPatchELF = true;
     configurePhase = ''
       runHook preConfigure
       export HOME=$TMPDIR
@@ -92,6 +93,7 @@
     installPhase = ''
       runHook preInstall
       install -Dm755 .lake/build/bin/agora $out/bin/agora
+      patchelf --set-interpreter "$(cat $NIX_CC/nix-support/dynamic-linker)" $out/bin/agora
       runHook postInstall
     '';
     doInstallCheck = true;
