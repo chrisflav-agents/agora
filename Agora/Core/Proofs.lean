@@ -28,9 +28,12 @@ And, for valuation, bonds, dividends and liquidation (§3.4, §3.6.1, §3.7, §3
 - `tax_le_gross`: the dividend withholding tax never exceeds the dividend;
 - `distribution_le`: the pro-rata shares of a liquidation never exceed what the AG has, so the
   bank's remainder is never negative;
-- `valuationPrice_le_bvps`, `valuationPrice_le_mark`, `valuationPrice_ge_floor`: holdings are
-  valued at most at the issuer's previous book value, at most at the mark when there is no
-  markdown floor, and at least `maxMarkdownBps` below the previous book value.
+- `valuationPrice_ge_floor`, `valuationPrice_uncapped`, `valuationPrice_ge_mark`,
+  `valuationPrice_le_max`: holdings are valued at least `maxMarkdownBps` below the issuer's
+  previous book value; by default exactly at the mark or that floor, whichever is higher (so a mark
+  above book counts), and never above both the mark and the previous book value;
+  `valuationPrice_capped_le_bvps`, `valuationPrice_capped_le_mark`: with `valuationCapAtBook` they
+  are valued at most at the previous book value, and without a floor at most at the mark.
 -/
 
 namespace Agora.Proofs
@@ -847,27 +850,56 @@ theorem distribution_le (c O : Nat) (ps : List Nat) (h : ps.sum ≤ O) :
 
 /-! ## Valuation (§3.4.2) -/
 
-/-- Holdings are never valued above the issuer's previous book value. -/
-theorem valuationPrice_le_bvps (d mark : Nat) (bvps : Int) :
-    Valuation.valuationPrice d mark bvps ≤ bvps.toNat := Nat.min_le_right _ _
+/-- The floor is at most the previous book value, and with `maxMarkdownBps = 0` it is the book
+value: a mark below book then never lowers a valuation. -/
+theorem markdownFloor_le (d b : Nat) : Valuation.markdownFloor d b ≤ b := by
+  unfold Valuation.markdownFloor
+  apply Nat.div_le_of_le_mul
+  rw [Nat.mul_comm 10000]
+  exact Nat.mul_le_mul_left _ (Nat.sub_le _ _)
 
-/-- Without a markdown floor (`maxMarkdownBps = 10 000`), holdings are never valued above the
-mark either. -/
-theorem valuationPrice_le_mark (mark : Nat) (bvps : Int) :
-    Valuation.valuationPrice 10000 mark bvps ≤ mark := by
-  simp only [Valuation.valuationPrice, Nat.min_self, Nat.sub_self, Nat.mul_zero, Nat.zero_div,
-    Nat.max_zero]
-  exact Nat.min_le_left _ _
+theorem markdownFloor_zero (b : Nat) : Valuation.markdownFloor 0 b = b := by
+  simp [Valuation.markdownFloor]
 
-/-- Holdings are valued at least `maxMarkdownBps` below the previous book value. -/
-theorem valuationPrice_ge_floor (d mark : Nat) (bvps : Int) :
-    bvps.toNat * (10000 - min 10000 d) / 10000 ≤ Valuation.valuationPrice d mark bvps := by
+/-- Holdings are valued at least `maxMarkdownBps` below the previous book value, with or without
+the cap at book value. -/
+theorem valuationPrice_ge_floor (cap : Bool) (d mark : Nat) (bvps : Int) :
+    Valuation.markdownFloor d bvps.toNat ≤ Valuation.valuationPrice cap d mark bvps := by
   unfold Valuation.valuationPrice
-  apply Nat.le_min.mpr
-  constructor
+  cases cap
   · exact Nat.le_max_right _ _
-  · apply Nat.div_le_of_le_mul
-    rw [Nat.mul_comm 10000]
-    exact Nat.mul_le_mul_left _ (Nat.sub_le _ _)
+  · exact Nat.le_min.mpr ⟨Nat.le_max_right _ _, markdownFloor_le d _⟩
+
+/-- **Partial mark-to-market.** Without the cap, holdings are valued exactly at the mark, or at the
+floor where the mark is below it: a mark above the previous book value counts in full. -/
+theorem valuationPrice_uncapped (d mark : Nat) (bvps : Int) :
+    Valuation.valuationPrice false d mark bvps = max mark (Valuation.markdownFloor d bvps.toNat) := rfl
+
+theorem valuationPrice_ge_mark (d mark : Nat) (bvps : Int) :
+    mark ≤ Valuation.valuationPrice false d mark bvps := Nat.le_max_left _ _
+
+/-- Holdings are never valued above both the mark and the previous book value. -/
+theorem valuationPrice_le_max (cap : Bool) (d mark : Nat) (bvps : Int) :
+    Valuation.valuationPrice cap d mark bvps ≤ max mark bvps.toNat := by
+  have h : max mark (Valuation.markdownFloor d bvps.toNat) ≤ max mark bvps.toNat :=
+    Nat.max_le.mpr ⟨Nat.le_max_left _ _,
+      Nat.le_trans (markdownFloor_le d _) (Nat.le_max_right _ _)⟩
+  unfold Valuation.valuationPrice
+  cases cap
+  · exact h
+  · exact Nat.le_trans (Nat.min_le_left _ _) h
+
+/-- With the cap at book value (`valuationCapAtBook`), holdings are never valued above the
+issuer's previous book value. -/
+theorem valuationPrice_capped_le_bvps (d mark : Nat) (bvps : Int) :
+    Valuation.valuationPrice true d mark bvps ≤ bvps.toNat := Nat.min_le_right _ _
+
+/-- With the cap and without a markdown floor (`maxMarkdownBps = 10 000`), holdings are never
+valued above the mark either: `v = min(mark, BVPS_prev)`, the rule of the first version. -/
+theorem valuationPrice_capped_le_mark (mark : Nat) (bvps : Int) :
+    Valuation.valuationPrice true 10000 mark bvps ≤ mark := by
+  simp only [Valuation.valuationPrice, Valuation.markdownFloor, Nat.min_self, Nat.sub_self,
+    Nat.mul_zero, Nat.zero_div, Nat.max_zero, ↓reduceIte]
+  exact Nat.min_le_left _ _
 
 end Agora.Proofs

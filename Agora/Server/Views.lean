@@ -250,7 +250,7 @@ def positionJson (s : WorldState) (h : Holder) (sym : Symbol) (qty : Nat) : Json
   let c? := s.company? sym
   let mark := (c?.map (·.mark)).getD 1
   let vp := match c? with
-    | some c => Valuation.valuationPrice s.config.rules.maxMarkdownBps c.mark c.bvpsPrev
+    | some c => s.config.rules.valuationPrice c.mark c.bvpsPrev
     | none => 0
   Json.mkObj [("symbol", Json.str sym), ("quantity", jNat qty), ("reservedQuantity", jNat (h.reserved sym)),
     ("markPrice", jNat (max 1 mark)), ("valuationPrice", jNat vp), ("valueCents", jNat (qty * vp))]

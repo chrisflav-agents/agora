@@ -5,7 +5,8 @@ import Agora.Core.Bonds
 # Valuation, score and leaderboard (docs/design.md §3.4, §3.5)
 
 `Valuation.compute` is one pass over the holders, as §3.4.2 describes: new marks from the
-executions of the trailing window (§3.4.1), the valuation price `v X = min(mark X, BVPS_prev X)`,
+executions of the trailing window (§3.4.1), the valuation price `v X = max(mark X, floor X)` with
+the floor `maxMarkdownBps` below `BVPS_prev X`,
 every holder's NAV, every AG's BVPS and score, then the leaderboard, the owner table and the house
 table. It reads the state only; the engine records the result in a `ValuationComputed` event.
 
@@ -34,12 +35,19 @@ def markOf (s : WorldState) (c : Company) (t : Time) : Nat :=
     let need := ceilDiv (s.outstanding c.symbol * s.config.rules.markMinVolumeBps) 10000
     if q > 0 && q ≥ need then pq / q else c.mark
 
-/-- The valuation price (§3.4.2): the mark, capped at the previous book value and floored at
-`maxMarkdownBps` below it, `v X = min(BVPS_prev X, max(mark X, ⌊BVPS_prev X · (10 000 −
-maxMarkdownBps) / 10 000⌋))`. With `maxMarkdownBps = 10 000` it is `min(mark X, BVPS_prev X)`. -/
-def valuationPrice (maxMarkdownBps : Nat) (mark : Nat) (bvpsPrev : Int) : Nat :=
+/-- The markdown floor (§3.4.2): `⌊BVPS_prev · (10 000 − maxMarkdownBps) / 10 000⌋`, the lowest
+valuation price of a share whose issuer had the book value `b` at the previous valuation point. -/
+def markdownFloor (maxMarkdownBps : Nat) (b : Nat) : Nat :=
+  b * (10000 - min 10000 maxMarkdownBps) / 10000
+
+/-- The valuation price (§3.4.2): the mark, floored `maxMarkdownBps` below the previous book value,
+`v X = max(mark X, ⌊BVPS_prev X · (10 000 − maxMarkdownBps) / 10 000⌋)`. A mark above book counts.
+With `capAtBook` (`rules.valuationCapAtBook`, the rule of rules version 2 and before) it is also
+capped at the previous book value, `min(BVPS_prev X, max(mark X, floor))`. -/
+def valuationPrice (capAtBook : Bool) (maxMarkdownBps : Nat) (mark : Nat) (bvpsPrev : Int) : Nat :=
   let b := bvpsPrev.toNat
-  min (max mark (b * (10000 - min 10000 maxMarkdownBps) / 10000)) b
+  let v := max mark (markdownFloor maxMarkdownBps b)
+  if capAtBook then min v b else v
 
 /-- `⌊(BVPS + cumulativeDividendsPerShare) · 10 000 / P₀⌋` in bps (§3.5). -/
 def score (bvps : Int) (cumDividendsPerShare : Nat) (initialPrice : Nat) : Int :=
@@ -100,6 +108,10 @@ def holdingsNotices (s : WorldState) : TreeMap Symbol (Array HoldingsNotice) := 
 
 end Valuation
 
+/-- The valuation price under the world's rules (§3.4.2). -/
+def RulesConfig.valuationPrice (r : RulesConfig) (mark : Nat) (bvpsPrev : Int) : Nat :=
+  Valuation.valuationPrice r.valuationCapAtBook r.maxMarkdownBps mark bvpsPrev
+
 namespace Holder
 
 /-- The value of a holder's shares of other AGs, each at its valuation price; treasury shares
@@ -116,11 +128,11 @@ end Holder
 
 namespace Valuation
 
-/-- The valuation prices of the listed AGs at `t`: `min(new mark, BVPS_prev)`. -/
+/-- The valuation prices of the listed AGs at `t`, from the new marks (§3.4.2). -/
 def prices (s : WorldState) (t : Time) : TreeMap Symbol Nat :=
   s.companies.foldl (init := {}) fun m sym c =>
     if c.status == .active then
-      m.insert sym (valuationPrice s.config.rules.maxMarkdownBps (markOf s c t) c.bvpsPrev)
+      m.insert sym (s.config.rules.valuationPrice (markOf s c t) c.bvpsPrev)
     else m
 
 /-- A valuation point at world time `t` (§3.4): one pass over the holders with the previous

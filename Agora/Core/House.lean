@@ -19,12 +19,12 @@ namespace Agora
 
 namespace WorldState
 
-/-- The valuation price of a listed AG from the last valuation point, `min(mark, BVPS_prev)`;
-0 for liquidated AGs (§3.4.2). -/
+/-- The valuation price of a listed AG from the last valuation point (§3.4.2); 0 for liquidated
+AGs. -/
 def lastValuationPrice (s : WorldState) (sym : Symbol) : Nat :=
   match s.company? sym with
   | some c =>
-    if c.status == .active then Valuation.valuationPrice s.config.rules.maxMarkdownBps c.mark c.bvpsPrev
+    if c.status == .active then s.config.rules.valuationPrice c.mark c.bvpsPrev
     else 0
   | none => 0
 

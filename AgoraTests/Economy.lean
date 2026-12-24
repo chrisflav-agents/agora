@@ -45,6 +45,9 @@ def endingAt (cfg : WorldConfig) (e : Time) : WorldConfig :=
 def openFund : WorldConfig :=
   { callConfig with economics := { callConfig.economics with ipoReleaseBpsPerDay := 10000 } }
 
+/-- `callConfig` with the default valuation rules (§3.4.2: the mark, floored 20 % below book). -/
+def markToMarket : WorldConfig := { callConfig with rules := {} }
+
 /-! ## §3.4 Valuation -/
 
 def valuationTests : List Test := [
@@ -120,6 +123,54 @@ def valuationTests : List Test := [
     expectEq (comp sim "BBB").mark 950 "only the sale is in the window"
     expectEq (comp sim "AAA").nav (sim.cash "AAA" + 1400 * 950) "v = min(950, 1 000)"
     expectEq (comp sim "CCC").nav (sim.cash "CCC" + 600 * 950) "the buyer's holding too",
+  test "§3.4.2 by default a mark above book counts in full" do
+    let mut sim ← callWorld ["AAA", "BBB", "CCC"] markToMarket
+    sim ← sim.place (opensAt + minute) 1 "AAA" "BBB" .buy 2000 (some 1000)
+    sim ← sim.round 1
+    sim ← sim.ok (roundAt 1 + minute) admin (.freeze "ipo" "test")
+    -- more than an hour later, AAA sells 600 at 1 100 (above BBB's book value of 1 000)
+    sim ← sim.place (roundAt 8) 1 "AAA" "BBB" .sell 600 (some 1100)
+    sim ← sim.place (roundAt 8) 3 "CCC" "BBB" .buy 600 (some 1100)
+    sim ← sim.round 9
+    expectEq (comp sim "BBB").mark 1100 "only the sale is in the window"
+    expectEq (comp sim "BBB").bvpsPrev 1000 "BBB's book value"
+    expectEq (comp sim "AAA").nav (sim.cash "AAA" + 1400 * 1100) "v = max(1 100, 800): at the mark"
+    expectEq (comp sim "CCC").nav (sim.cash "CCC" + 600 * 1100) "the buyer's holding too"
+    -- the position view shows the same valuation price
+    expectEq ((sim.s.config.rules.valuationPrice (comp sim "BBB").mark (comp sim "BBB").bvpsPrev)) 1100
+      "valuation price",
+  test "§3.4.2 by default a mark more than 20 % below book is floored" do
+    let mut sim ← callWorld ["AAA", "BBB", "CCC"] markToMarket
+    sim ← sim.place (opensAt + minute) 1 "AAA" "BBB" .buy 2000 (some 1000)
+    sim ← sim.round 1
+    sim ← sim.ok (roundAt 1 + minute) admin (.freeze "ipo" "test")
+    -- a sale 10 % below book is within the floor: valued at the mark
+    sim ← sim.place (roundAt 8) 1 "AAA" "BBB" .sell 600 (some 900)
+    sim ← sim.place (roundAt 8) 3 "CCC" "BBB" .buy 600 (some 900)
+    sim ← sim.round 9
+    expectEq (comp sim "BBB").mark 900 "the mark"
+    expectEq (comp sim "AAA").nav (sim.cash "AAA" + 1400 * 900) "v = max(900, 800) = 900"
+    -- the call band (±10 % of the reference price) lets a dump go lower only step by step: 810,
+    -- then 750, 25 % below book, each more than an hour after the last
+    for (r, p) in [(17, 810), (26, 750)] do
+      sim ← sim.place (roundAt r) 1 "AAA" "BBB" .sell 600 (some p)
+      sim ← sim.place (roundAt r) 3 "CCC" "BBB" .buy 600 (some p)
+      sim ← sim.round (r + 1)
+    expectEq (comp sim "BBB").mark 750 "the mark is the market's"
+    expectEq (comp sim "BBB").bvpsPrev 1000 "BBB's book value"
+    expectEq (comp sim "AAA").nav (sim.cash "AAA" + 200 * 800) "v = max(750, ⌊1 000 · 8 000 / 10 000⌋)"
+    expectEq (comp sim "CCC").nav (sim.cash "CCC" + 1800 * 800) "the buyers' holding too",
+  test "§3.4.2 with valuationCapAtBook and no floor, holdings are valued at the book value" do
+    let cfg := { markToMarket with rules := { maxMarkdownBps := 0, valuationCapAtBook := true } }
+    let mut sim ← callWorld ["AAA", "BBB", "CCC"] cfg
+    sim ← sim.place (opensAt + minute) 1 "AAA" "BBB" .buy 2000 (some 1000)
+    sim ← sim.round 1
+    sim ← sim.ok (roundAt 1 + minute) admin (.freeze "ipo" "test")
+    sim ← sim.place (roundAt 8) 1 "AAA" "BBB" .sell 600 (some 1100)
+    sim ← sim.place (roundAt 8) 3 "CCC" "BBB" .buy 600 (some 1100)
+    sim ← sim.round 9
+    expectEq (comp sim "BBB").mark 1100 "the mark"
+    expectEq (comp sim "AAA").nav (sim.cash "AAA" + 1400 * 1000) "v = BVPS_prev, the mark does not count",
   test "§3.4.2 treasury shares count 0 in the issuer's NAV" do
     let mut sim ← callWorld ["AAA"]
     sim ← sim.ok (opensAt + minute) (agent 1) (.issueShares "AAA" 5000)

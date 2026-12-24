@@ -86,10 +86,12 @@ structure RulesConfig where
   maxBonds : Nat := 50
   markWindowSeconds : Nat := 3600
   markMinVolumeBps : Nat := 50
-  /-- How far below the previous book value holdings may be valued (§3.4.2): 0 (the default, fixed
-  by the simulation of §3.14) values them at book value, 10 000 at the mark whenever it is below
-  book. -/
-  maxMarkdownBps : Nat := 0
+  /-- How far below the previous book value holdings may be valued (§3.4.2): they are valued at the
+  mark, but at least `maxMarkdownBps` below the previous book value. 10 000 is no floor. -/
+  maxMarkdownBps : Nat := 2000
+  /-- Whether holdings are also valued at most at the previous book value (§3.4.2), the rule of
+  rules version 2 and before; off by default. -/
+  valuationCapAtBook : Bool := false
   liquidationNavBps : Nat := 100
   liquidationDays : Nat := 3
   agentsPerOwner : Nat := 3

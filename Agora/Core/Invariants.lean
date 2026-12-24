@@ -200,7 +200,7 @@ def checkAllocation (isBuy : Bool) (sym : Symbol) (exec : Array Auction.AOrder) 
 
 /-- A valuation point recomputed from §3.4 and §3.5 on the state `s` it was computed on, written
 independently of `Valuation.compute`: per holder `cash + bonds + Σ_{X ≠ h} position · v` with `v` the
-mark, capped at `BVPS_prev` and floored `maxMarkdownBps` below it, BVPS, score, the leaderboard order with competition ranks, and that exactly the
+mark, floored `maxMarkdownBps` below `BVPS_prev` (and capped at it with `valuationCapAtBook`), BVPS, score, the leaderboard order with competition ranks, and that exactly the
 active, not disqualified AGs are ranked. -/
 def checkValuation (s : WorldState) (t : Time) (v : Valuation) : Except String Unit := do
   ensure (v.asOf == t) "§3.4: valuation at the wrong time"
@@ -218,10 +218,12 @@ def checkValuation (s : WorldState) (t : Time) (v : Valuation) : Except String U
     for (y, cy) in s.companies do
       if y == cv.symbol || cy.status != .active then continue
       let my := (v.companies.find? (·.symbol == y)).map (·.mark) |>.getD cy.mark
-      -- §3.4.2: the mark, at most BVPS_prev, at least maxMarkdownBps below it
+      -- §3.4.2: the mark, at least maxMarkdownBps below BVPS_prev; at most BVPS_prev if capped
       let b := cy.bvpsPrev.toNat
       let floor := b * (10000 - min 10000 cfg.rules.maxMarkdownBps) / 10000
-      nav := nav + (h.position y : Int) * (if my ≥ b then b else if my ≥ floor then my else floor : Nat)
+      let vy := if my ≥ floor then my else floor
+      let vy := if cfg.rules.valuationCapAtBook && vy > b then b else vy
+      nav := nav + (h.position y : Int) * (vy : Nat)
     ensure (cv.nav == nav) s!"§3.4.2: NAV of {cv.symbol} is {cv.nav}, recomputed {nav}"
     let out := s.outstanding cv.symbol
     ensure (cv.outstanding == out) s!"§3.4.2: outstanding of {cv.symbol}"

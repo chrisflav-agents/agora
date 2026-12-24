@@ -460,7 +460,7 @@ def liquidate (sym : Symbol) (forced : Bool) : M Unit := do
           (r.kind == .company && (st.sameOwnerRestricted hid y || stakeBreach))
         if blocked then
           let v := match st.company? y with
-            | some cy => Valuation.valuationPrice st.config.rules.maxMarkdownBps cy.mark cy.bvpsPrev
+            | some cy => st.config.rules.valuationPrice cy.mark cy.bvpsPrev
             | none => 0
           emit (.sharesTransferred sym HolderId.bank y n)
           if n * v > 0 then emit (.cashTransferred HolderId.bank hid (n * v) .cashInLieu)
