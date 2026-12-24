@@ -119,7 +119,7 @@ def tests : List Test := [
   test "§5.5 events are JSON objects with type, v, seq and time" do
     let e : Event := { seq := 7, time := 42, body := .orderActivated 3 }
     let j := Event.toJson e
-    expectEq j.compress "{\"orderId\":3,\"seq\":7,\"time\":42,\"type\":\"OrderActivated\",\"v\":2}" "encoding"
+    expectEq j.compress "{\"orderId\":3,\"seq\":7,\"time\":42,\"type\":\"OrderActivated\",\"v\":3}" "encoding"
     expect ((Event.fromJson? j).toOption == some e) "decoding"
     let e2 : Event := { seq := 1, time := 0, body := .tradingResumed none }
     expect ((Event.fromJson? (Event.toJson e2)).toOption == some e2) "an event with a null field"

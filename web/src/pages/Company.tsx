@@ -104,6 +104,7 @@ export function CompanyPage({ symbol }: { symbol: string }) {
                 </table>
               </div>
             )}
+            {c.balance.holdings.length > 0 && <p className="muted">{i.t("company.valuationNote")}</p>}
           </Section>
           <Section title={i.t("company.notices")}>
             {c.holdingsNotices.length === 0 ? (

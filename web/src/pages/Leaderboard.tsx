@@ -29,6 +29,7 @@ export function LeaderboardPage() {
               {d.final ? ` · ${i.t("leaderboard.final")}` : ""}
             </p>
             <Section title={i.t("leaderboard.companies")}>
+              <p className="muted">{i.t("leaderboard.scoreNote")}</p>
               <LeaderboardTable worldId={worldId} entries={d.entries} full />
             </Section>
             <Section title={i.t("leaderboard.history")}>

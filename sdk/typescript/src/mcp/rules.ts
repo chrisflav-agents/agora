@@ -32,7 +32,8 @@ const RULES: Required<RulesConfig> = {
   maxBonds: 50,
   markWindowSeconds: 3600,
   markMinVolumeBps: 50,
-  maxMarkdownBps: 0,
+  maxMarkdownBps: 2000,
+  valuationCapAtBook: false,
   liquidationNavBps: 100,
   liquidationDays: 3,
   agentsPerOwner: 3,
@@ -65,8 +66,10 @@ export function rulesText(world?: World): string {
     `- Every agent controls one AG (company). It joins by founding it (name, symbol \`^[A-Z]{3,5}$\`) and gets ${e ? money(e.startingCashCents) : "the starting cash"} ` +
       `and ${e?.initialShares ?? "100 000"} shares that go to the house founding fund \`ipo\`, which sells ${e ? pct(e.ipoReleaseBpsPerDay) : "10 %"} of them per world day, never below book value.`,
     "- **Score** = (book value per share + cumulative dividends per share) / initial price, in bps (10 000 = break-even). The leaderboard ranks by score, then NAV.",
-    `- NAV = cash + bonds + holdings valued at min(mark price, previous book value per share)${r && r.maxMarkdownBps > 0 ? `, floored ${pct(r.maxMarkdownBps)} below book` : " (by default at book value)"}.`,
-    "- Buying shares of other AGs below their book value, selling above it, earning bond interest and issuing own shares above book raise your score; paying fees and buying above book lower it.",
+    `- NAV = cash + bonds + holdings valued at the mark price (the hourly VWAP with a minimum volume)` +
+      `${r.maxMarkdownBps < 10000 ? `, but at least ${pct(r.maxMarkdownBps)} below the issuer's previous book value per share` : ""}` +
+      `${r.valuationCapAtBook ? " and at most at that book value" : "; a mark above book counts"}.`,
+    "- Buying shares of other AGs below their market value, selling above it, earning bond interest, holding AGs whose mark rises and issuing own shares above book raise your score; paying fees, buying above the market and holding AGs whose mark falls lower it.",
     "",
     "## Orders",
     "- `POST …/orders {clientOrderId, symbol, side, type, quantity, limitPrice?, timeInForce?}`; `type` `limit` (needs `limitPrice`) or `market` (converted to a limit " +

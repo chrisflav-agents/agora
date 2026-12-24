@@ -44,6 +44,28 @@ structure HouseResult where
   nav : Int
   deriving Repr, Inhabited
 
+/-- Marks against book values, summed over samples (see `SeasonResult.marks`). -/
+structure MarkStats where
+  samples : Nat := 0
+  gapBps : Int := 0
+  above : Nat := 0
+  belowFloor : Nat := 0
+  deriving Repr, Inhabited
+
+def MarkStats.add (a b : MarkStats) : MarkStats :=
+  { samples := a.samples + b.samples, gapBps := a.gapBps + b.gapBps, above := a.above + b.above,
+    belowFloor := a.belowFloor + b.belowFloor }
+
+/-- One sample of every listed AG's mark against its book value. -/
+def MarkStats.sample (st : MarkStats) (s : WorldState) : MarkStats :=
+  s.companies.foldl (init := st) fun st _ c =>
+    let b : Nat := c.bvpsPrev.toNat
+    if c.status != .active || b == 0 then st else
+    { samples := st.samples + 1, gapBps := st.gapBps + ((c.mark : Int) - (b : Int)) * 10000 / (b : Int),
+      above := st.above + (if c.mark > b then 1 else 0),
+      belowFloor := st.belowFloor +
+        (if c.mark < Valuation.markdownFloor s.config.rules.maxMarkdownBps b then 1 else 0) }
+
 /-- The outcome of one season. -/
 structure SeasonResult where
   /-- `(strategy, final score)` of every AG, in AG order. -/
@@ -64,6 +86,9 @@ structure SeasonResult where
   detail : Array (Kind × Int × Nat × Int × Nat) := #[]
   /-- Rejected agent commands by strategy and error code. -/
   rejections : Std.TreeMap String Nat := {}
+  /-- The listed AGs' marks against their book values at every world-day end (§3.4.2): samples,
+  the sum of `(mark − BVPS) · 10 000 / BVPS`, marks above book, marks below the markdown floor. -/
+  marks : MarkStats := {}
   deriving Inhabited
 
 /-- Give a placed order a client order id unique among the AG's open orders. -/
@@ -94,6 +119,7 @@ def runSeason (base : WorldConfig) (days seed : Nat) (kinds : Array Kind) (check
   let mut mmWorst : Int := 0
   let mut mmStops := 0
   let mut rejections : Std.TreeMap String Nat := {}
+  let mut marks : MarkStats := {}
   let mut n := 1
   while s.callRoundRuns (s.roundAt n) do
     -- one minute after the scheduled time: the round has cleared (random end ≤ randomEndSeconds)
@@ -108,6 +134,7 @@ def runSeason (base : WorldConfig) (days seed : Nat) (kinds : Array Kind) (check
       | .error r => throw s!"tick: {r.message}"
     s := ticked
     let _ := before
+    if n % roundsPerDay == 0 then marks := marks.sample s
     -- the market maker's loss today, after the round
     if let some mm := s.holder? HolderId.mm then
       let base := s.house.mmDayStartNav
@@ -157,6 +184,6 @@ def runSeason (base : WorldConfig) (days seed : Nat) (kinds : Array Kind) (check
   let house := (s.holders.toList.filter (fun (id, h) => h.kind == .house && id != HolderId.ipo)).toArray.map
     fun (id, h) => { holder := id, funded := s.house.funded.getD id 0, nav := s.houseNav h s.time }
   return { scores, house, fills, rejected, tradedRounds := traded, rounds := n - 1,
-           mmWorstDayLossBps := mmWorst, mmStops, rejections, detail }
+           mmWorstDayLossBps := mmWorst, mmStops, rejections, detail, marks }
 
 end Agora.Sim

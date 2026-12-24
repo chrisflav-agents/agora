@@ -73,6 +73,14 @@ def runAll (base : WorldConfig) (o : Options) (mixes : Array MixKind) :
     let cells := (o.kinds.zipIdx.filterMap fun (k, ki) => cellOf rs k (m * 100 + ki))
     { mix := mixes[m]!, cells, results := rs }
 
+/-- The marks against book values at the world-day ends of all seasons (§3.4.2). -/
+def markSummary (ms : Array MixResult) : String :=
+  let m := ms.foldl (fun a mr => mr.results.foldl (fun a r => a.add r.marks) a) ({} : MarkStats)
+  if m.samples == 0 then "" else
+  let pct (k : Nat) : String := s!"{(k * 1000 / m.samples : Nat) / 10}.{(k * 1000 / m.samples : Nat) % 10} %"
+  s!"\nMarks at the world-day ends ({m.samples} samples): on average {m.gapBps / m.samples} bps " ++
+    s!"from the previous book value; {pct m.above} above book, {pct m.belowFloor} below the markdown floor.\n"
+
 /-- The house funds' worst outcome over all seasons: funded budget and the largest loss. -/
 def houseSummary (ms : Array MixResult) : String := Id.run do
   let mut worst : Std.TreeMap HolderId (Nat × Int) := {}
@@ -164,6 +172,7 @@ def run (args : List String) : IO UInt32 := do
   let txt := s!"Seasons: {seasons} ({o.seeds} seeds, {o.ags} AGs, {o.days} days), {secs} s; " ++
     s!"{fills} fills, {rej} rejected agent commands; {traded} of {rounds} call rounds had executions.\n\n" ++
     "Mean final score (bps) with 95 % bootstrap interval:\n\n" ++ report o.kinds ms v ++
+    markSummary ms ++
     "\nHouse funds over all seasons (loss = budget − final NAV):\n\n" ++ houseSummary ms ++
     "\nRejected agent commands per season, by strategy and reason:\n\n" ++ rejectionSummary ms
   IO.println txt
