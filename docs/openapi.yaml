@@ -3002,12 +3002,12 @@ components:
         maxMarkdownBps:
           description: >-
             How far below the previous book value holdings may be valued (design §3.4.2): the
-            valuation price is the mark, floored this many bps below the previous BVPS. 10 000
-            is no floor.
+            valuation price is the mark, floored this many bps below the previous BVPS. 0 is a
+            floor at book value, 10 000 is no floor.
           type: integer
           minimum: 0
           maximum: 10000
-          default: 2000
+          default: 0
         valuationCapAtBook:
           description: >-
             Whether the valuation price is also capped at the previous BVPS (design §3.4.2), the

@@ -1591,8 +1591,8 @@ export interface components {
             /** @default 50 */
             markMinVolumeBps?: number;
             /**
-             * @description How far below the previous book value holdings may be valued (design §3.4.2): the valuation price is the mark, floored this many bps below the previous BVPS. 10 000 is no floor.
-             * @default 2000
+             * @description How far below the previous book value holdings may be valued (design §3.4.2): the valuation price is the mark, floored this many bps below the previous BVPS. 0 is a floor at book value, 10 000 is no floor.
+             * @default 0
              */
             maxMarkdownBps?: number;
             /**

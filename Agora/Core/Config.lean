@@ -87,8 +87,9 @@ structure RulesConfig where
   markWindowSeconds : Nat := 3600
   markMinVolumeBps : Nat := 50
   /-- How far below the previous book value holdings may be valued (§3.4.2): they are valued at the
-  mark, but at least `maxMarkdownBps` below the previous book value. 10 000 is no floor. -/
-  maxMarkdownBps : Nat := 2000
+  mark, but at least `maxMarkdownBps` below the previous book value. 0, the default, is a floor at
+  book value; 10 000 is no floor. -/
+  maxMarkdownBps : Nat := 0
   /-- Whether holdings are also valued at most at the previous book value (§3.4.2), the rule of
   rules version 2 and before; off by default. -/
   valuationCapAtBook : Bool := false

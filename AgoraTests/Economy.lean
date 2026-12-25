@@ -45,8 +45,11 @@ def endingAt (cfg : WorldConfig) (e : Time) : WorldConfig :=
 def openFund : WorldConfig :=
   { callConfig with economics := { callConfig.economics with ipoReleaseBpsPerDay := 10000 } }
 
-/-- `callConfig` with the default valuation rules (§3.4.2: the mark, floored 20 % below book). -/
+/-- `callConfig` with the default valuation rules (§3.4.2: the mark, floored at book). -/
 def markToMarket : WorldConfig := { callConfig with rules := {} }
+
+/-- `callConfig` with holdings at the mark, floored 20 % below book. -/
+def floor20 : WorldConfig := { callConfig with rules := { maxMarkdownBps := 2000 } }
 
 /-! ## §3.4 Valuation -/
 
@@ -134,13 +137,25 @@ def valuationTests : List Test := [
     sim ← sim.round 9
     expectEq (comp sim "BBB").mark 1100 "only the sale is in the window"
     expectEq (comp sim "BBB").bvpsPrev 1000 "BBB's book value"
-    expectEq (comp sim "AAA").nav (sim.cash "AAA" + 1400 * 1100) "v = max(1 100, 800): at the mark"
+    expectEq (comp sim "AAA").nav (sim.cash "AAA" + 1400 * 1100) "v = max(1 100, 1 000): at the mark"
     expectEq (comp sim "CCC").nav (sim.cash "CCC" + 600 * 1100) "the buyer's holding too"
     -- the position view shows the same valuation price
     expectEq ((sim.s.config.rules.valuationPrice (comp sim "BBB").mark (comp sim "BBB").bvpsPrev)) 1100
       "valuation price",
-  test "§3.4.2 by default a mark more than 20 % below book is floored" do
+  test "§3.4.2 by default a mark below book is valued at book" do
     let mut sim ← callWorld ["AAA", "BBB", "CCC"] markToMarket
+    sim ← sim.place (opensAt + minute) 1 "AAA" "BBB" .buy 2000 (some 1000)
+    sim ← sim.round 1
+    sim ← sim.ok (roundAt 1 + minute) admin (.freeze "ipo" "test")
+    sim ← sim.place (roundAt 8) 1 "AAA" "BBB" .sell 600 (some 900)
+    sim ← sim.place (roundAt 8) 3 "CCC" "BBB" .buy 600 (some 900)
+    sim ← sim.round 9
+    expectEq (comp sim "BBB").mark 900 "the mark"
+    expectEq (comp sim "BBB").bvpsPrev 1000 "BBB's book value"
+    expectEq (comp sim "AAA").nav (sim.cash "AAA" + 1400 * 1000) "v = max(900, 1 000) = 1 000"
+    expectEq (comp sim "CCC").nav (sim.cash "CCC" + 600 * 1000) "the buyer's holding too",
+  test "§3.4.2 with a 20 % floor a mark more than 20 % below book is floored" do
+    let mut sim ← callWorld ["AAA", "BBB", "CCC"] floor20
     sim ← sim.place (opensAt + minute) 1 "AAA" "BBB" .buy 2000 (some 1000)
     sim ← sim.round 1
     sim ← sim.ok (roundAt 1 + minute) admin (.freeze "ipo" "test")
