@@ -647,7 +647,7 @@ House funds over all seasons (loss = budget − final NAV):
 
 </details>
 
-### Iteration 6 — partial mark-to-market (rules version 3)
+### Iteration 6 — partial mark-to-market (rules version 3): passes both criteria with the floor at book
 
 Rule change (design §3.4.2): holdings are valued at `v = max(mark, ⌊BVPS_prev · (10 000 − x) /
 10 000⌋)`, the market mark with a floor `x = maxMarkdownBps` below the previous book value. Until
@@ -705,9 +705,10 @@ the discount (−136 bps), but the harvest shrinks with it, and activity pays le
   every equilibrium mix but beats bonds-only there by only about 20 bps (82 before).
 - *Is x = 20 % reasonable?* As a bound against dumping, yes: it never binds in normal trading, so
   10, 20 and 30 % give the same seasons. Its cost is not the floor but the mark-to-market itself:
-  the 2.2 % discount at which the house market trades.
+  the 2.2 % discount at which the house market trades. The full run below confirms that it fails
+  criterion 2, so the default is the floor at book (x = 0, no cap), which passes both.
 
-**Full run at the default x = 20 %** (`agora simulate --threads 6`, 3 788 s on 6 threads):
+**Full run at x = 20 %** (the earlier default of this iteration; `agora simulate --threads 6`, 3 788 s on 6 threads):
 **fails criterion 2**.
 
 - **Criterion 2 fails.** The best active strategy, `exploit-house` in every mix, beats bonds-only
@@ -807,13 +808,130 @@ House funds over all seasons (loss = budget − final NAV):
 
 </details>
 
+**Full run with the floor at book** (x = 0 without the cap, `v = max(mark, BVPS_prev)`;
+`agora simulate --threads 16 --levers` with `{"rules": {"maxMarkdownBps": 0, "valuationCapAtBook":
+false}}`, 1 410 s on 16 threads): **passes both criteria**. This is the default now.
+
+- **Criterion 1 holds.** As in iteration 5, `mean-reversion` has the highest mean in the uniform
+  mix and in every one-against-the-field mix, with `exploit-house` second. Its lead is 28.4 bps
+  in the uniform mix (lower bound 21.5) and 18.6–29.7 bps in the field mixes, under 25 bps in 5 of
+  them. `exploit-house` leads 7 of the 9 equilibrium mixes; `mean-reversion` beats it in its own
+  equilibrium mix by 65.4 bps and `market-maker` in its own by 18.3 bps.
+- **Criterion 2 holds.** The best active strategy beats bonds-only by 126.9 bps [120.3, 133.5] in
+  the uniform mix and by 80.6–147.6 bps in every equilibrium mix, all intervals above 0.
+- The marks at the day ends are 2.25 % below book on average, so 97 % of them are floored at book
+  and only 1.0 % are above it. The results are within a few bps of iteration 5 (book-value
+  valuation): with these scripted strategies, which trade around book, the marks above book are
+  too rare to change a score much. They count, though, so an agent that buys an AG whose market
+  price later rises above book now gains from it, which book-value valuation never rewarded.
+- The noise traders lose A$ 99 700 each (iteration 5: 99 700), the market maker gains
+  A$ 378 400 (378 500). The fundamental trader never traded.
+- The price of the floor at book is that falling markets below book do not count: a holding of an
+  AG that trades below its book value is still worth its book value. The pump residual of design
+  §3.12 is unchanged (a mark pushed above book counts); a world that wants no upside sets
+  `valuationCapAtBook`, and one that wants downside marks sets a lower floor, at the cost of
+  criterion 2 as long as the house market trades below book.
+
+<details><summary>Full report of iteration 6 (x = 0, the default)</summary>
+
+Mean final score (bps) with 95 % bootstrap interval:
+
+| mix | bonds-only | exploit-house | buy-and-hold | momentum | mean-reversion | market-maker | dividend-harvest | issuer | dividend-payer | random |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| uniform | 10220.0 [10220.0, 10220.0] | 10318.5 [10317.3, 10319.5] | 10206.4 [10205.0, 10207.6] | 10071.6 [10054.1, 10088.5] | 10346.9 [10340.4, 10353.7] | 10291.3 [10289.0, 10294.0] | 10180.0 [10180.0, 10180.0] | 10220.0 [10220.0, 10220.0] | 10160.0 [10160.0, 10160.0] | 10178.3 [10176.2, 10180.5] |
+| one-against-field:bonds-only | 10220.0 [10220.0, 10220.0] | 10319.2 [10317.9, 10320.6] | 10205.0 [10202.4, 10207.8] | 10059.8 [10033.4, 10084.9] | 10347.8 [10339.3, 10356.9] | 10300.5 [10291.9, 10312.8] | 10180.0 [10180.0, 10180.0] | 10220.5 [10220.1, 10221.1] | 10160.0 [10160.0, 10160.0] | 10180.3 [10178.1, 10182.5] |
+| one-against-field:exploit-house | 10220.0 [10220.0, 10220.0] | 10320.4 [10319.2, 10321.4] | 10202.4 [10200.2, 10204.8] | 10068.0 [10039.7, 10095.3] | 10350.1 [10342.7, 10357.5] | 10291.2 [10287.7, 10295.7] | 10180.0 [10180.0, 10180.0] | 10221.0 [10220.1, 10222.6] | 10160.0 [10160.0, 10160.0] | 10178.1 [10175.6, 10180.6] |
+| one-against-field:buy-and-hold | 10220.0 [10220.0, 10220.0] | 10319.3 [10317.8, 10321.0] | 10208.2 [10205.2, 10211.0] | 10084.2 [10060.0, 10106.5] | 10346.1 [10338.6, 10354.9] | 10296.1 [10290.4, 10303.0] | 10180.0 [10180.0, 10180.0] | 10220.1 [10220.0, 10220.3] | 10160.0 [10160.0, 10160.0] | 10179.5 [10177.0, 10181.9] |
+| one-against-field:momentum | 10220.0 [10220.0, 10220.0] | 10318.2 [10316.8, 10319.5] | 10208.0 [10205.4, 10210.7] | 10001.4 [9971.4, 10031.4] | 10337.6 [10329.6, 10346.2] | 10290.3 [10287.6, 10293.8] | 10180.0 [10180.0, 10180.0] | 10220.0 [10220.0, 10220.0] | 10160.0 [10160.0, 10160.0] | 10178.1 [10175.8, 10180.3] |
+| one-against-field:mean-reversion | 10220.0 [10220.0, 10220.0] | 10322.0 [10321.2, 10323.1] | 10206.3 [10203.9, 10208.9] | 10093.4 [10073.3, 10113.5] | 10340.6 [10334.8, 10346.8] | 10291.3 [10288.1, 10295.4] | 10180.0 [10180.0, 10180.0] | 10220.2 [10220.0, 10220.4] | 10160.0 [10160.0, 10160.0] | 10177.2 [10174.6, 10179.5] |
+| one-against-field:market-maker | 10220.0 [10220.0, 10220.0] | 10319.3 [10318.1, 10320.6] | 10204.9 [10202.3, 10207.4] | 10066.2 [10030.9, 10095.0] | 10340.6 [10335.1, 10346.0] | 10294.6 [10289.8, 10300.4] | 10180.0 [10180.0, 10180.0] | 10220.0 [10219.8, 10220.3] | 10160.0 [10160.0, 10160.0] | 10177.9 [10175.8, 10180.2] |
+| one-against-field:dividend-harvest | 10220.0 [10220.0, 10220.0] | 10319.0 [10318.2, 10319.7] | 10208.0 [10204.8, 10211.3] | 10060.6 [10029.5, 10088.6] | 10337.6 [10331.9, 10343.5] | 10293.4 [10289.3, 10299.0] | 10180.0 [10180.0, 10180.0] | 10220.1 [10220.0, 10220.2] | 10160.0 [10160.0, 10160.0] | 10178.6 [10176.1, 10181.0] |
+| one-against-field:issuer | 10220.0 [10220.0, 10220.0] | 10319.4 [10318.0, 10321.0] | 10207.2 [10204.1, 10210.4] | 10077.1 [10052.3, 10099.7] | 10340.5 [10334.1, 10347.1] | 10292.3 [10290.0, 10295.1] | 10180.0 [10180.0, 10180.0] | 10220.0 [10220.0, 10220.0] | 10160.0 [10160.0, 10160.0] | 10177.7 [10175.5, 10179.7] |
+| one-against-field:dividend-payer | 10220.0 [10220.0, 10220.0] | 10318.9 [10317.9, 10319.7] | 10209.3 [10206.7, 10212.0] | 10054.2 [10025.9, 10081.9] | 10346.5 [10338.4, 10355.4] | 10294.4 [10291.4, 10297.9] | 10180.0 [10180.0, 10180.0] | 10220.2 [10220.0, 10220.5] | 10160.0 [10160.0, 10160.0] | 10178.8 [10176.7, 10180.9] |
+| one-against-field:random | 10220.0 [10220.0, 10220.0] | 10318.4 [10317.2, 10319.5] | 10208.0 [10205.4, 10210.7] | 10085.9 [10060.4, 10110.0] | 10344.8 [10336.7, 10354.0] | 10292.6 [10289.1, 10297.8] | 10180.0 [10180.0, 10180.0] | 10220.1 [10220.0, 10220.3] | 10160.0 [10160.0, 10160.0] | 10178.4 [10175.0, 10181.8] |
+| equilibrium:bonds-only | 10220.0 [10220.0, 10220.0] | 10302.1 [10301.9, 10302.3] | | | | | | | | |
+| equilibrium:buy-and-hold | | 10302.5 [10302.2, 10302.8] | 10250.0 [10250.0, 10250.0] | | | | | | | |
+| equilibrium:momentum | | 10300.6 [10299.9, 10301.3] | | 10093.0 [10063.6, 10120.8] | | | | | | |
+| equilibrium:mean-reversion | | 10302.2 [10301.8, 10302.6] | | | 10367.6 [10363.6, 10371.4] | | | | | |
+| equilibrium:market-maker | | 10301.7 [10301.5, 10301.9] | | | | 10320.0 [10320.0, 10320.0] | | | | |
+| equilibrium:dividend-harvest | | 10301.9 [10301.7, 10302.1] | | | | | 10180.0 [10180.0, 10180.0] | | | |
+| equilibrium:issuer | | 10302.1 [10301.9, 10302.3] | | | | | | 10220.0 [10220.0, 10220.0] | | |
+| equilibrium:dividend-payer | | 10301.6 [10301.4, 10301.9] | | | | | | | 10160.0 [10160.0, 10160.0] | |
+| equilibrium:random | | 10302.3 [10301.9, 10302.8] | | | | | | | | 10185.0 [10181.6, 10188.2] |
+
+**Criterion 1 (no dominant strategy):** pass
+
+| mix | leader | next | lead (bps) | 95 % lower bound | leads by ≥ 25 bps |
+|---|---|---|---:|---:|---|
+| uniform | mean-reversion | exploit-house | 28.4 | 21.5 | yes |
+| one-against-field:bonds-only | mean-reversion | exploit-house | 28.6 | 20.5 | yes |
+| one-against-field:exploit-house | mean-reversion | exploit-house | 29.7 | 22.8 | yes |
+| one-against-field:buy-and-hold | mean-reversion | exploit-house | 26.8 | 19.2 | yes |
+| one-against-field:momentum | mean-reversion | exploit-house | 19.4 | 11.7 | no |
+| one-against-field:mean-reversion | mean-reversion | exploit-house | 18.6 | 12.8 | no |
+| one-against-field:market-maker | mean-reversion | exploit-house | 21.3 | 16.5 | no |
+| one-against-field:dividend-harvest | mean-reversion | exploit-house | 18.6 | 13.3 | no |
+| one-against-field:issuer | mean-reversion | exploit-house | 21.1 | 16.0 | no |
+| one-against-field:dividend-payer | mean-reversion | exploit-house | 27.6 | 19.5 | yes |
+| one-against-field:random | mean-reversion | exploit-house | 26.4 | 18.5 | yes |
+| equilibrium:bonds-only | exploit-house | bonds-only | 82.1 | 81.9 | yes |
+| equilibrium:buy-and-hold | exploit-house | buy-and-hold | 52.5 | 52.2 | yes |
+| equilibrium:momentum | exploit-house | momentum | 207.6 | 180.4 | yes |
+| equilibrium:mean-reversion | mean-reversion | exploit-house | 65.4 | 62.1 | yes |
+| equilibrium:market-maker | market-maker | exploit-house | 18.3 | 18.1 | no |
+| equilibrium:dividend-harvest | exploit-house | dividend-harvest | 121.9 | 121.7 | yes |
+| equilibrium:issuer | exploit-house | issuer | 82.1 | 81.9 | yes |
+| equilibrium:dividend-payer | exploit-house | dividend-payer | 141.6 | 141.4 | yes |
+| equilibrium:random | exploit-house | random | 117.3 | 114.3 | yes |
+
+**Criterion 2 (activity pays):** pass
+
+| mix | best active | over bonds-only (bps) | 95 % interval | ≥ 50 bps, interval > 0 |
+|---|---|---:|---|---|
+| uniform | mean-reversion | 126.9 | [120.3, 133.5] | yes |
+| equilibrium:bonds-only | exploit-house | 82.1 | [81.9, 82.3] | yes |
+| equilibrium:buy-and-hold | exploit-house | 82.5 | [82.2, 82.8] | yes |
+| equilibrium:momentum | exploit-house | 80.6 | [79.9, 81.3] | yes |
+| equilibrium:mean-reversion | mean-reversion | 147.6 | [143.8, 151.4] | yes |
+| equilibrium:market-maker | market-maker | 100.0 | [100.0, 100.0] | yes |
+| equilibrium:dividend-harvest | exploit-house | 81.9 | [81.7, 82.1] | yes |
+| equilibrium:issuer | exploit-house | 82.1 | [81.9, 82.3] | yes |
+| equilibrium:dividend-payer | exploit-house | 81.6 | [81.4, 81.9] | yes |
+| equilibrium:random | exploit-house | 82.3 | [81.9, 82.8] | yes |
+
+Marks at the world-day ends (1100000 samples): on average -225 bps from the previous book value; 1.0 % above book, 97.0 % below the markdown floor.
+
+House funds over all seasons (loss = budget − final NAV):
+
+| house fund | budget (A$) | mean loss (A$) | largest loss (A$) |
+|---|---:|---:|---:|
+| fundamental | 500000.00 | 0.00 | 0.00 |
+| mm | 4000000.00 | -378351.98 | 0.00 |
+| noise-1 | 750000.00 | 99767.58 | 111225.45 |
+| noise-2 | 750000.00 | 99634.80 | 109350.98 |
+| noise-3 | 750000.00 | 99607.93 | 107144.54 |
+| noise-4 | 750000.00 | 99544.42 | 107284.88 |
+| noise-5 | 750000.00 | 99727.67 | 108087.84 |
+
+Rejected agent commands per season, by strategy and reason:
+
+| strategy | command and code | per season |
+|---|---|---:|
+| issuer | buyBond tooManyBonds | 29 |
+| momentum | buyBond tooManyBonds | 0 |
+| random | placeOrder insufficientShares | 6 |
+| random | placeOrder twoSidedOrders | 36 |
+
+</details>
+
 ## 5. The chosen defaults
 
-From iterations 3 to 5, in design §3.4.2, §3.13 and §5.8 and in `WorldConfig` (Lean and OpenAPI):
+From iterations 3 to 6, in design §3.4.2, §3.13 and §5.8 and in `WorldConfig` (Lean and OpenAPI):
 
 | Field | Before | Now | Why |
 |---|---|---|---|
-| `rules.maxMarkdownBps` (new) | — (`min(mark, BVPS)`) | 0: holdings at book value | stale and self-depressed marks made every holding lose against bonds |
+| `rules.maxMarkdownBps` (new) | — (`min(mark, BVPS)`) | 0: holdings at the mark, never below book (iteration 6) | stale and self-depressed marks made every holding lose against bonds; every floor below book fails criterion 2, because the house market trades about 2 % below book |
+| `rules.valuationCapAtBook` (new) | — (capped) | `false`: a mark above book counts (iteration 6; `true` is the book-value rule of iteration 5) | the market's judgement of an AG counts in the score, with the same results as iteration 5 |
 | `house.noiseTraders.ordersPerDay` | 48 | 864 (6 per trader and call round) | enough flow to make harvesting pay and every round trade, also without players |
 | `house.noiseTraders.topUpCapBps` (new) | — | 20 000: daily top-ups up to twice the base budget a season | a house-only world keeps its noise flow for a whole season |
 | noise traders' sides and limits (§5.8.3) | side uniform | sell with the share of NAV in shares; sells below the founding fund's offer; no draw against an own open order | cash cycles instead of draining into the founding fund; no self-trades |
