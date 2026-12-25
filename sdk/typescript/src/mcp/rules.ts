@@ -68,7 +68,7 @@ export function rulesText(world?: World): string {
     "- **Score** = (book value per share + cumulative dividends per share) / initial price, in bps (10 000 = break-even). The leaderboard ranks by score, then NAV.",
     `- NAV = cash + bonds + holdings valued at the mark price (the hourly VWAP with a minimum volume)` +
       `${r.maxMarkdownBps === 0 ? ", but never below the issuer's previous book value per share" : r.maxMarkdownBps < 10000 ? `, but at least ${pct(r.maxMarkdownBps)} below the issuer's previous book value per share` : ""}` +
-      `${r.maxMarkupBps === 0 ? " and at most at that book value" : `; a mark above book counts once the mark an hour ago also reached it, up to ${pct(r.maxMarkupBps)} above book`}.`,
+      `${r.maxMarkupBps === 0 ? " and at most at that book value" : `; a mark above book counts only once enough shares traded in two windows an hour apart, as far as the mark an hour ago also reached it, and up to ${pct(r.maxMarkupBps)} above book`}.`,
     "- Buying shares of other AGs below their market value, selling above it, earning bond interest, holding AGs whose mark rises and issuing own shares above book raise your score; paying fees, buying above the market and holding AGs whose mark falls lower it.",
     "",
     "## Orders",

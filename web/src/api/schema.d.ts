@@ -1595,7 +1595,7 @@ export interface components {
              */
             maxMarkdownBps?: number;
             /**
-             * @description How far above the previous book value holdings may be valued (design §3.4.2): above the previous BVPS the valuation price is the lower of the mark and the mark an hour ago, capped this many bps above the previous BVPS. 0 caps holdings at book value (the rule of rules version 2).
+             * @description How far above the previous book value holdings may be valued (design §3.4.2): above the previous BVPS the valuation price is the lower of the mark and the mark an hour ago, capped this many bps above the previous BVPS. The mark an hour ago counts only if enough shares traded both in its window and in the current mark's window; otherwise holdings count at most at book. 0 caps holdings at book value (the rule of rules version 2).
              * @default 1000
              */
             maxMarkupBps?: number;

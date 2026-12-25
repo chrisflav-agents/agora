@@ -937,9 +937,11 @@ Rejected agent commands per season, by strategy and reason:
 
 Rule change (design §3.4.2): `v = max(floor, min(mark, max(markPrev, BVPS_prev), cap))`, with
 `cap = ⌊BVPS_prev · (10 000 + maxMarkupBps) / 10 000⌋` and `markPrev` the mark of the last
-valuation point at least `markWindowSeconds` (an hour) earlier. Above book, a holding therefore
+valuation point more than `markWindowSeconds` (an hour) earlier. Above book, a holding therefore
 counts at most at the lower of the mark and the mark an hour ago, and never more than
-`maxMarkupBps` above book. Defaults: `maxMarkdownBps` 0 (iteration 6) and `maxMarkupBps` 1 000
+`maxMarkupBps` above book. (The runs below used a `markPrev` that also counted when its mark was
+stale; since then it counts only if volume set both marks, see "Rule refinement" at the end of
+this iteration.) Defaults: `maxMarkdownBps` 0 (iteration 6) and `maxMarkupBps` 1 000
 (10 %). `maxMarkupBps` 0 is the book-value rule of iteration 5 and replaces `valuationCapAtBook`.
 Iteration 6's default had no upper bound, so a colluding pair could pump a mark at about fee cost
 and raise every holder's score by thousands of bps (design §3.12). The report now also counts the
