@@ -101,10 +101,16 @@ def position (v : View) (sym : Symbol) : Nat := v.holder.position sym
 def available (v : View) : Int := v.holder.availableCash
 def issued (v : View) (sym : Symbol) : Nat := v.s.issued sym
 
-/-- Shares of `sym` this AG may still buy under the stake limit, counting open buys (§3.9 rule 2). -/
+/-- Shares of `sym` that AGs may still buy together under the cross-holding limit, counting open
+buys (§3.9 rule 2a). -/
+def crossRoom (v : View) (sym : Symbol) : Nat :=
+  v.issued sym * v.cfg.rules.maxCrossHoldingBps / 10000 - v.s.crossHeld sym
+
+/-- Shares of `sym` this AG may still buy under the stake and cross-holding limits, counting open
+buys (§3.9 rules 2 and 2a). -/
 def stakeRoom (v : View) (sym : Symbol) : Nat :=
   let cap := v.issued sym * v.cfg.rules.maxStakeBps / 10000
-  cap - (v.position sym + v.s.openQty v.me sym .buy)
+  min (cap - (v.position sym + v.s.openQty v.me sym .buy)) (crossRoom v sym)
 
 /-- Whether this AG's turn falls in this round, every `every` rounds (staggered by symbol). -/
 def every (v : View) (n : Nat) : Bool := (v.round + v.me.length + v.me.foldl (fun a c => a + c.toNat) 0) % n == 0
@@ -123,13 +129,14 @@ def order (me sym : Symbol) (side : Side) (qty price : Nat) (tif : TimeInForce :
   .placeOrder { holder := me, clientOrderId := "", symbol := sym, side, quantity := qty,
                 limitPrice := some price, tif }
 
-/-- Buy up to `budget` cents worth of `sym` at `price` with `cash` cents, within the stake limit
-(open buys counted unless they are being cancelled). -/
+/-- Buy up to `budget` cents worth of `sym` at `price` with `cash` cents, within the stake and
+cross-holding limits (open buys counted unless they are being cancelled). -/
 def buyQtyWith (v : View) (sym : Symbol) (price budget cash : Nat) (cancelling : Bool := false) : Nat :=
   if price = 0 then 0 else
   let per := reservePerShare v.cfg.economics.tradeFeeBps price
   let cap := v.issued sym * v.cfg.rules.maxStakeBps / 10000
-  let room := cap - (v.position sym + (if cancelling then 0 else v.s.openQty v.me sym .buy))
+  let mine := if cancelling then 0 else v.s.openQty v.me sym .buy
+  let room := min (cap - (v.position sym + mine)) (v.crossRoom sym + (v.s.openQty v.me sym .buy - mine))
   min (min budget cash / per) room
 
 /-- Buy up to `budget` cents worth of `sym` at `price`, within the stake limit and the cash

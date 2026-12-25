@@ -785,6 +785,7 @@ def snapshot (c : Ctx) (id agentId : String) : H Out := do
           let cap := co.issued * cfg.rules.maxStakeBps / 10000
           (restricted, cap - hd.position sym - s.openQty h sym .buy)
         | none => (false, co.issued * cfg.rules.maxStakeBps / 10000)
+      let crossRoom := co.issued * cfg.rules.maxCrossHoldingBps / 10000 - s.crossHeld sym
       let quote (ls : Array Level) := match ls[0]? with
         | some l => Json.mkObj [("price", jNat l.price), ("quantity", jNat l.quantity)]
         | none => Json.null
@@ -794,7 +795,7 @@ def snapshot (c : Ctx) (id agentId : String) : H Out := do
         ("outstanding", jNat i.outstanding), ("bestBid", quote b.bids), ("bestAsk", quote b.asks),
         ("indicative", indicativeJson s sym), ("change24hBps", jOpt jInt st.change), ("volume24h", jNat st.volume),
         ("recentExecutions", Json.arr (execs.map executionJson)), ("restricted", toJson restricted),
-        ("stakeRoom", jNat room)])
+        ("stakeRoom", jNat room), ("crossHoldingRoom", jNat crossRoom)])
     let e := cfg.economics
     return Json.mkObj [("seq", jNat s.seq), ("world", world), ("company", company), ("account", account),
       ("positions", Json.arr positions), ("bonds", Json.arr bonds), ("openOrders", Json.arr openOrders),

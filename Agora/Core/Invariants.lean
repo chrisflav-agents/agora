@@ -122,6 +122,12 @@ def check (s : WorldState) : Except String Unit := do
           s!"I8: {hid}: treasury {pos} (+{buys} bid) above the treasury limit"
         ensure (s.outstanding sym ≥ buys + WorldState.minFloat)
           s!"I8: {hid}: outstanding {s.outstanding sym} (−{buys} bid) below the minimum float"
+  -- I8, rule 2a: the AGs holding an AG together stay within the cross-holding limit
+  for (sym, c) in s.companies do
+    if c.status != .active then continue
+    let cross := s.crossHeld sym
+    ensure (cross * 10000 ≤ c.issued * cfg.rules.maxCrossHoldingBps)
+      s!"I8: AGs hold {cross} (bids counted) of {sym}, above the cross-holding limit"
   for (sym, _) in s.companies do
     let os := s.ordersIn sym
     for o in os do

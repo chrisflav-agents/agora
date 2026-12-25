@@ -456,6 +456,8 @@ def liquidate (sym : Symbol) (forced : Bool) : M Unit := do
         let stakeBreach := match st.company? y with
           | some cy => (r.position y + st.openQty hid y .buy + n) * 10000 > cy.issued * st.config.rules.maxStakeBps
           | none => false
+        -- no cross-holding check (§3.9 rule 2a): shares the liquidated AG passes to another AG
+        -- leave the total that AGs hold of `y` unchanged
         let blocked := hid == y ||
           (r.kind == .company && (st.sameOwnerRestricted hid y || stakeBreach))
         if blocked then

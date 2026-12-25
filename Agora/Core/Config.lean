@@ -77,6 +77,12 @@ structure EconomicsConfig where
 
 structure RulesConfig where
   maxStakeBps : Nat := 2500
+  /-- How much of an AG's issued shares other AGs may hold together, counting their open buy
+  orders (§3.9 rule 2a). 5 000, the default, is half. It bounds how far circular cross-holdings
+  can raise book values (§3.4.2): `validate` requires
+  `maxCrossHoldingBps · (10 000 + maxMarkupBps) < (10 000 − maxTreasuryBps) · 10 000`, so one
+  valuation point passes on at most that fraction of the AGs' total NAV. -/
+  maxCrossHoldingBps : Nat := 5000
   maxTreasuryBps : Nat := 1000
   maxIssueBpsPer7Days : Nat := 1000
   orderCollarBps : Nat := 5000
@@ -179,6 +185,11 @@ def initialPrice (c : WorldConfig) : Nat :=
 def sameOwnerTrading (c : WorldConfig) : Bool :=
   c.kind == .sandbox && (c.sandbox.map (·.sameOwnerTrading)).getD false
 
+/-- The largest `maxCrossHoldingBps` that `validate` accepts with these limits:
+`⌊((10 000 − maxTreasuryBps) · 10 000 − 1) / (10 000 + maxMarkupBps)⌋` (8 181 with the defaults). -/
+def crossHoldingBound (maxMarkupBps maxTreasuryBps : Nat) : Nat :=
+  ((10000 - maxTreasuryBps) * 10000 - 1) / (10000 + maxMarkupBps)
+
 private def inRange (name : String) (v lo hi : Nat) : Except String Unit :=
   if lo ≤ v && v ≤ hi then pure ()
   else throw s!"{name} must be between {lo} and {hi}, got {v}"
@@ -252,6 +263,7 @@ def validate (c : WorldConfig) : Except String Unit := do
   let r := c.rules
   inRange "rules.maxStakeBps" r.maxStakeBps 1 10000
   inRange "rules.maxTreasuryBps" r.maxTreasuryBps 0 5000
+  inRange "rules.maxCrossHoldingBps" r.maxCrossHoldingBps 0 10000
   inRange "rules.maxIssueBpsPer7Days" r.maxIssueBpsPer7Days 0 10000
   inRange "rules.orderCollarBps" r.orderCollarBps 100 100000
   inRange "rules.marketProtectionBps" r.marketProtectionBps 0 5000
@@ -265,6 +277,8 @@ def validate (c : WorldConfig) : Except String Unit := do
   inRange "rules.liquidationNavBps" r.liquidationNavBps 0 10000
   inRange "rules.liquidationDays" r.liquidationDays 1 365
   inRange "rules.agentsPerOwner" r.agentsPerOwner 1 100
+  require (r.maxCrossHoldingBps * (10000 + r.maxMarkupBps) < (10000 - r.maxTreasuryBps) * 10000)
+    s!"rules.maxCrossHoldingBps · (10 000 + maxMarkupBps) must be below (10 000 − maxTreasuryBps) · 10 000, so that circular cross-holdings cannot raise book values without bound (at most {crossHoldingBound r.maxMarkupBps r.maxTreasuryBps} bps with these limits)"
   -- house
   let h := c.house
   inRange "house.turnSeconds" h.turnSeconds 1 3600
