@@ -651,8 +651,8 @@ House funds over all seasons (loss = budget − final NAV):
 
 Rule change (design §3.4.2): holdings are valued at `v = max(mark, ⌊BVPS_prev · (10 000 − x) /
 10 000⌋)`, the market mark with a floor `x = maxMarkdownBps` below the previous book value. Until
-now they were valued at `BVPS_prev`, the old rule, which is still available as `valuationCapAtBook`
-with `maxMarkdownBps` 0. The mark is that of §3.4.1, unchanged. Everything else is as in
+now they were valued at `BVPS_prev`, the old rule, which this iteration ran as `valuationCapAtBook`
+with `maxMarkdownBps` 0 (iteration 7 replaces that option by `maxMarkupBps` 0). The mark is that of §3.4.1, unchanged. Everything else is as in
 iteration 5. The report now also shows where the marks stand against book value at every world-day
 end.
 
@@ -677,7 +677,8 @@ reached the floor, so the floor changed nothing.
 mix and leads both, by 33.1 bps in the uniform one. The full run below, with the field mixes,
 decides criterion 1.
 
-**Why every floor below book fails.** The house market trades below book value. The founding fund
+**Why every floor below book fails, with the current house pricing.** This result depends on how
+the house agents price, not on mark-to-market as such. The house market trades below book value. The founding fund
 offers each AG's float at book. The noise traders' sells and the market maker's ask stay a tick
 below that offer (§5.8.1, §5.8.3), so noise buys above book only meet the fund. The harvesting
 players and the market maker bid 5–6 % below book. So the hourly VWAP sits on average 2.2 % below
@@ -690,10 +691,15 @@ every share bought at book loses 2.2 %. That cost falls on everyone who holds sh
 never moves a mark that far. At 3 % it binds for a quarter of the marks, which helps the harvester
 most (its fills are the deepest discounts) and makes it dominant. A narrower noise range shrinks
 the discount (−136 bps), but the harvest shrinks with it, and activity pays less still.
+House quotes that centre on book, instead of sitting just under the founding fund's offer at
+book, would move the hourly VWAP towards book and might let a floor of 20 % pass criterion 2,
+which would bring back downside marks; that was not tried here. So "every floor below book fails"
+holds for the house pricing of §5.8 as it is, where the VWAP sits about 2.2 % below book.
 
 **Answers to the questions of this iteration.**
 
-- *Does active trading beat holding and bonds?* Not with a floor below book. With x ≥ 5 % the best
+- *Does active trading beat holding and bonds?* Not with a floor below book and the current
+  house pricing. With x ≥ 5 % the best
   active strategy beats bonds-only by only 17–35 bps (criterion 2 needs 50), and holding loses
   against bonds. Only `exploit-house`, the strategy that holds least and buys deepest, stays above
   bonds-only. The strategies are the scripted ones of §2, built for a market priced around book;
@@ -810,7 +816,7 @@ House funds over all seasons (loss = budget − final NAV):
 
 **Full run with the floor at book** (x = 0 without the cap, `v = max(mark, BVPS_prev)`;
 `agora simulate --threads 16 --levers` with `{"rules": {"maxMarkdownBps": 0, "valuationCapAtBook":
-false}}`, 1 410 s on 16 threads): **passes both criteria**. This is the default now.
+false}}`, 1 410 s on 16 threads): **passes both criteria**. Iteration 7 adds the markup cap to it.
 
 - **Criterion 1 holds.** As in iteration 5, `mean-reversion` has the highest mean in the uniform
   mix and in every one-against-the-field mix, with `exploit-house` second. Its lead is 28.4 bps
@@ -822,15 +828,18 @@ false}}`, 1 410 s on 16 threads): **passes both criteria**. This is the default 
 - The marks at the day ends are 2.25 % below book on average, so 97 % of them are floored at book
   and only 1.0 % are above it. The results are within a few bps of iteration 5 (book-value
   valuation): with these scripted strategies, which trade around book, the marks above book are
-  too rare to change a score much. They count, though, so an agent that buys an AG whose market
-  price later rises above book now gains from it, which book-value valuation never rewarded.
+  too rare to change a score much. Passing both criteria here therefore mostly re-confirms the
+  book-value rule: the one behaviour the rule adds, upside above book, is never exercised by a
+  strategy that pumps a mark or buys below the mark. The marks above book do count, though, so
+  an agent that buys an AG whose market price later rises above book now gains from it, which
+  book-value valuation never rewarded.
 - The noise traders lose A$ 99 700 each (iteration 5: 99 700), the market maker gains
   A$ 378 400 (378 500). The fundamental trader never traded.
 - The price of the floor at book is that falling markets below book do not count: a holding of an
-  AG that trades below its book value is still worth its book value. The pump residual of design
-  §3.12 is unchanged (a mark pushed above book counts); a world that wants no upside sets
-  `valuationCapAtBook`, and one that wants downside marks sets a lower floor, at the cost of
-  criterion 2 as long as the house market trades below book.
+  AG that trades below its book value is still worth its book value. A mark pushed above book
+  counts in full under this rule, which lets a colluding pair raise every holder's score by
+  thousands of bps (design §3.12); iteration 7 bounds that. A world that wants downside marks sets
+  a lower floor, at the cost of criterion 2 as long as the house market trades below book.
 
 <details><summary>Full report of iteration 6 (x = 0, the default)</summary>
 
@@ -926,12 +935,12 @@ Rejected agent commands per season, by strategy and reason:
 
 ## 5. The chosen defaults
 
-From iterations 3 to 6, in design §3.4.2, §3.13 and §5.8 and in `WorldConfig` (Lean and OpenAPI):
+From iterations 3 to 7, in design §3.4.2, §3.13 and §5.8 and in `WorldConfig` (Lean and OpenAPI):
 
 | Field | Before | Now | Why |
 |---|---|---|---|
-| `rules.maxMarkdownBps` (new) | — (`min(mark, BVPS)`) | 0: holdings at the mark, never below book (iteration 6) | stale and self-depressed marks made every holding lose against bonds; every floor below book fails criterion 2, because the house market trades about 2 % below book |
-| `rules.valuationCapAtBook` (new) | — (capped) | `false`: a mark above book counts (iteration 6; `true` is the book-value rule of iteration 5) | the market's judgement of an AG counts in the score, with the same results as iteration 5 |
+| `rules.maxMarkdownBps` (new) | — (`min(mark, BVPS)`) | 0: holdings at the mark, never below book (iteration 6) | stale and self-depressed marks made every holding lose against bonds; with the current house pricing every floor below book fails criterion 2, because the house market trades about 2 % below book |
+| `rules.maxMarkupBps` (new) | — (capped at book) | 1 000: above book at most the mark an hour ago and at most 10 % above book (iteration 7; 0 is the book-value rule of iteration 5) | the market's judgement of an AG counts in the score, while a colluding pair's pump adds at most 250 bps to a holder at the stake limit |
 | `house.noiseTraders.ordersPerDay` | 48 | 864 (6 per trader and call round) | enough flow to make harvesting pay and every round trade, also without players |
 | `house.noiseTraders.topUpCapBps` (new) | — | 20 000: daily top-ups up to twice the base budget a season | a house-only world keeps its noise flow for a whole season |
 | noise traders' sides and limits (§5.8.3) | side uniform | sell with the share of NAV in shares; sells below the founding fund's offer; no draw against an own open order | cash cycles instead of draining into the founding fund; no self-trades |
