@@ -66,7 +66,8 @@ def validateIssue (s : WorldState) (now : Time) (sym : Symbol) (qty : Nat) : Exc
     reject .treasuryLimit "treasury shares would exceed the treasury limit" "quantity"
 
 /-- `RetireShares` (§3.6.3): only treasury shares not reserved for sell orders; rejected if the
-smaller `issued` would put a non-house holder above the stake limit, counting open buy orders.
+smaller `issued` would put a non-house holder above the stake limit or the AGs holding it above the
+cross-holding limit, counting open buy orders.
 `outstanding` does not change, so neither the minimum float nor BVPS does. -/
 def validateRetire (s : WorldState) (sym : Symbol) (qty : Nat) : Except Rejection Unit := do
   let c ← s.checkCompany sym
@@ -80,6 +81,10 @@ def validateRetire (s : WorldState) (sym : Symbol) (qty : Nat) : Except Rejectio
     let held := h.position sym + s.openQty hid sym .buy
     if held > 0 && held * 10000 > (c.issued - qty) * s.config.rules.maxStakeBps then
       reject .stakeLimit s!"the retirement would put {hid} above the stake limit" "quantity"
+  let cross := s.crossHeld sym
+  if cross * 10000 > (c.issued - qty) * s.config.rules.maxCrossHoldingBps then
+    reject .crossHoldingLimit
+      s!"the retirement would leave {cross} shares with other AGs, above the cross-holding limit" "quantity"
 
 /-- `Liquidate` (§3.10): `confirm` must repeat the symbol. -/
 def validateLiquidation (s : WorldState) (sym : Symbol) (confirm : String) : Except Rejection Unit := do

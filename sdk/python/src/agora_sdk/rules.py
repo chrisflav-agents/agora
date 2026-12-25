@@ -154,6 +154,9 @@ def check_order(snapshot: Mapping[str, Any], order: Mapping[str, Any],
             no("insufficient_cash", f"the order reserves {need} cents but {have} are available")
         if not own and qty > inst.get("stakeRoom", qty):
             no("stake_limit", f"at most {inst.get('stakeRoom')} more shares of {symbol} (stake limit)")
+        if not own and qty > inst.get("crossHoldingRoom", qty):
+            no("cross_holding_limit", f"at most {inst.get('crossHoldingRoom')} more shares of {symbol} "
+                                      "for all AGs together (cross-holding limit)")
     else:
         if own:
             reserved = sum(o["quantity"] - o["filledQuantity"] for o in opens

@@ -82,6 +82,7 @@ inductive ErrorCode where
   | quantityOutOfRange
   | sameOwnerDealing
   | stakeLimit
+  | crossHoldingLimit
   | twoSidedOrders
   | treasuryLimit
   | issueLimit
@@ -123,6 +124,7 @@ def ErrorCode.toString : ErrorCode → String
   | .quantityOutOfRange => "quantity_out_of_range"
   | .sameOwnerDealing => "same_owner_dealing"
   | .stakeLimit => "stake_limit"
+  | .crossHoldingLimit => "cross_holding_limit"
   | .twoSidedOrders => "two_sided_orders"
   | .treasuryLimit => "treasury_limit"
   | .issueLimit => "issue_limit"

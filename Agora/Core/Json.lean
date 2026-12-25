@@ -54,10 +54,10 @@ deriving instance ToJson, FromJson for CancelReason, TransferReason, RedemptionR
 
 /-- The current version of events. It changes with the format of an event and also whenever the
 engine would decide the same commands differently (2: the house agents of §5.8 and their budgets; 3: holdings valued at
-the mark within a floor and a cap around book value, §3.4.2),
+the mark within a floor and a cap around book value, §3.4.2; 4: the cross-holding limit, §3.9 rule 2a),
 so that a world recorded by an older engine is refused instead of being re-decided differently
 (`Store.checkEventVersion`). -/
-def eventVersion : Nat := 3
+def eventVersion : Nat := 4
 
 private def capitalize (s : String) : String :=
   match s.toList with

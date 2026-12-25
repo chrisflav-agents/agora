@@ -545,6 +545,7 @@ class RegisterRequest(TypedDict):
 
 class RulesConfig(TypedDict):
     maxStakeBps: NotRequired[int]
+    maxCrossHoldingBps: NotRequired[int]
     maxTreasuryBps: NotRequired[int]
     maxIssueBpsPer7Days: NotRequired[int]
     orderCollarBps: NotRequired[int]
@@ -622,6 +623,7 @@ class SnapshotInstrument(TypedDict):
     recentExecutions: list[Execution]
     restricted: bool
     stakeRoom: Quantity
+    crossHoldingRoom: Quantity
 
 
 class StreamAuctionCleared(AuctionSummary):

@@ -40,7 +40,12 @@ And, for valuation, bonds, dividends and liquidation (§3.4, §3.6.1, §3.7, §3
   `valuationPrice_ge_bvps`: by default a mark below book never lowers a valuation;
   `valuationPrice_markup_zero`, `valuationPrice_book_le_mark`: with `maxMarkupBps = 0` they are
   valued at most at the previous book value (the rule of rules version 2), and without a floor
-  at most at the mark.
+  at most at the mark;
+- `crossIssuer_value_le`, `crossIssuer_total_le`, `bounded_of_step`, `crossHoldings_bounded`: under
+  the cross-holding limit (§3.9 rule 2a), the treasury limit and the markup cap, one valuation
+  point passes on at most `maxCrossHoldingBps · (10 000 + maxMarkupBps) / ((10 000 −
+  maxTreasuryBps) · 10 000)` of the AGs' total NAV through their holdings of each other, so the
+  total NAV, and every book value, stays bounded however the AGs hold each other.
 -/
 
 namespace Agora.Proofs
@@ -972,5 +977,123 @@ theorem valuationPrice_book_le_mark (mark markPrev : Nat) (bvps : Int) :
   simp only [Valuation.markdownFloor, Nat.min_self, Nat.sub_self, Nat.mul_zero, Nat.zero_div,
     Nat.max_zero]
   exact Nat.min_le_right _ _
+
+/-! ## Circular cross-holdings (§3.4.2, §3.9 rule 2a)
+
+A valuation point values every AG's holdings of other AGs at the valuation price, which depends
+on the issuer's book value of the previous point. Seen as a map from the AGs' NAVs at one point to
+those at the next, cross-holdings pass on `Σ_Y held Y · v Y`. The theorems below show that this is
+less than the AGs' total NAV, by the factor `K / D` with `K = maxCrossHoldingBps · (10 000 +
+maxMarkupBps)` and `D = (10 000 − maxTreasuryBps) · 10 000` (`K < D` is what
+`WorldConfig.validate` requires), however the holdings are arranged and however far the marks are
+pumped, so the total NAV, and with it every book value, stays bounded when no new money comes in.
+-/
+
+/-- An issuer `Y` at a valuation point: `held` of its shares are held by other AGs, it has `issued`
+shares of which `out` are outstanding, `nav` is its NAV and `b` its BVPS at the previous point, and
+`mark`, `markPrev` are its mark and mark an hour ago. -/
+structure CrossIssuer where
+  held : Nat
+  issued : Nat
+  out : Nat
+  nav : Nat
+  b : Nat
+  mark : Nat
+  markPrev : Nat
+
+/-- What the engine guarantees of an issuer: rule 2a, `held · 10 000 ≤ issued · maxCrossHoldingBps`
+(I8; `crossHeld` also counts open buy orders, so it bounds `held`); the treasury limit,
+`treasury · 10 000 ≤ issued · maxTreasuryBps`, so `(10 000 − τ) · issued ≤ 10 000 · out`; and
+`b = ⌊nav / out⌋`, so `b · out ≤ nav`. -/
+def CrossIssuer.Ok (α τ : Nat) (y : CrossIssuer) : Prop :=
+  y.held * 10000 ≤ y.issued * α ∧ (10000 - τ) * y.issued ≤ 10000 * y.out ∧ y.b * y.out ≤ y.nav
+
+/-- The value that the AGs' holdings of `Y` add to their NAVs, at the valuation price of §3.4.2. -/
+def CrossIssuer.value (d u : Nat) (y : CrossIssuer) : Nat :=
+  y.held * Valuation.valuationPrice d u y.mark y.markPrev (y.b : Int)
+
+/-- **One issuer.** The AGs holding `Y` count at most `K / D` of `Y`'s NAV: `D · value ≤ K · nav`. -/
+theorem crossIssuer_value_le (d u α τ : Nat) (y : CrossIssuer) (h : y.Ok α τ) :
+    (10000 - τ) * 10000 * y.value d u ≤ α * (10000 + u) * y.nav := by
+  obtain ⟨hh, ht, hb⟩ := h
+  let v := Valuation.valuationPrice d u y.mark y.markPrev (y.b : Int)
+  have hv : v * 10000 ≤ y.b * (10000 + u) := by
+    have := valuationPrice_le_markup d u y.mark y.markPrev (y.b : Int)
+    simp only [Int.toNat_natCast, Valuation.markupCap] at this
+    exact (Nat.le_div_iff_mul_le (by decide)).mp this
+  have hheld : (10000 - τ) * (y.held * 10000) ≤ 10000 * y.out * α :=
+    calc (10000 - τ) * (y.held * 10000) ≤ (10000 - τ) * (y.issued * α) := Nat.mul_le_mul_left _ hh
+      _ = ((10000 - τ) * y.issued) * α := by rw [Nat.mul_assoc]
+      _ ≤ 10000 * y.out * α := Nat.mul_le_mul_right _ ht
+  apply Nat.le_of_mul_le_mul_left (c := 10000) _ (by decide)
+  calc 10000 * ((10000 - τ) * 10000 * y.value d u)
+      = ((10000 - τ) * (y.held * 10000)) * (v * 10000) := by
+        simp only [CrossIssuer.value, v]; ac_rfl
+    _ ≤ (10000 * y.out * α) * (y.b * (10000 + u)) := Nat.mul_le_mul hheld hv
+    _ = 10000 * (α * (10000 + u)) * (y.b * y.out) := by ac_rfl
+    _ ≤ 10000 * (α * (10000 + u)) * y.nav := Nat.mul_le_mul_left _ hb
+    _ = 10000 * (α * (10000 + u) * y.nav) := by rw [Nat.mul_assoc]
+
+/-- **All issuers.** Summed over the AGs, cross-holdings pass on at most `K / D` of the AGs' total
+NAV, however the holdings are arranged (several AGs holding each other, cycles of any length). -/
+theorem crossIssuer_total_le (d u α τ : Nat) :
+    ∀ ys : List CrossIssuer, (∀ y ∈ ys, y.Ok α τ) →
+      (10000 - τ) * 10000 * (ys.map (·.value d u)).sum ≤ α * (10000 + u) * (ys.map (·.nav)).sum
+  | [], _ => by simp
+  | y :: ys, h => by
+    simp only [List.map_cons, List.sum_cons]
+    rw [Nat.mul_add ((10000 - τ) * 10000), Nat.mul_add (α * (10000 + u))]
+    exact Nat.add_le_add (crossIssuer_value_le d u α τ y (h y (List.mem_cons_self ..)))
+      (crossIssuer_total_le d u α τ ys fun z hz => h z (List.mem_cons_of_mem _ hz))
+
+/-- A sequence with `D · x (n + 1) ≤ D · c + K · x n` and `K ≤ D` stays bounded:
+`(D − K) · x n ≤ max ((D − K) · x 0, D · c)`, so with `K < D`, `x n ≤ max (x 0, D · c / (D − K))`. -/
+theorem bounded_of_step (D K c : Nat) (x : Nat → Nat) (hK : K ≤ D)
+    (hstep : ∀ n, D * x (n + 1) ≤ D * c + K * x n) :
+    ∀ n, (D - K) * x n ≤ max ((D - K) * x 0) (D * c)
+  | 0 => Nat.le_max_left _ _
+  | n + 1 => by
+    have ih := bounded_of_step D K c x hK hstep n
+    generalize hB : max ((D - K) * x 0) (D * c) = B at ih ⊢
+    have hc : D * c ≤ B := hB ▸ Nat.le_max_right _ _
+    rcases Nat.eq_zero_or_pos D with hD | hD
+    · subst hD; simp
+    apply Nat.le_of_mul_le_mul_left (c := D) _ hD
+    calc D * ((D - K) * x (n + 1)) = (D - K) * (D * x (n + 1)) := Nat.mul_left_comm _ _ _
+      _ ≤ (D - K) * (D * c + K * x n) := Nat.mul_le_mul_left _ (hstep n)
+      _ = (D - K) * (D * c) + K * ((D - K) * x n) := by rw [Nat.mul_add, Nat.mul_left_comm K]
+      _ ≤ (D - K) * B + K * B := Nat.add_le_add (Nat.mul_le_mul_left _ hc) (Nat.mul_le_mul_left _ ih)
+      _ = D * B := by rw [← Nat.add_mul, Nat.sub_add_cancel hK]
+
+/-- **Book values stay bounded.** Let `total n` be the AGs' total NAV at valuation point `n`, the
+sum of the NAVs of the issuers `issuers n`, and let the next total be at most `c` (the AGs' cash
+and bonds, which valuation does not change) plus what the cross-holdings pass on. If the limits
+hold at every point and `maxCrossHoldingBps · (10 000 + maxMarkupBps) < (10 000 − maxTreasuryBps) ·
+10 000` (`WorldConfig.validate`), the total NAV never exceeds
+`max (total 0, D · c / (D − K))`, at every valuation point and whatever the marks are; each AG's
+NAV is part of it and its BVPS at most its NAV over its outstanding shares. With the stake limit
+alone (rules version 3), `K` could reach `D` and more (design §3.12, the ring of nine AGs). -/
+theorem crossHoldings_bounded (d u α τ c : Nat) (hK : α * (10000 + u) < (10000 - τ) * 10000)
+    (total : Nat → Nat) (issuers : Nat → List CrossIssuer)
+    (hok : ∀ n, ∀ y ∈ issuers n, y.Ok α τ)
+    (hnav : ∀ n, ((issuers n).map (·.nav)).sum = total n)
+    (hstep : ∀ n, total (n + 1) ≤ c + ((issuers n).map (·.value d u)).sum) :
+    ∀ n, ((10000 - τ) * 10000 - α * (10000 + u)) * total n ≤
+      max (((10000 - τ) * 10000 - α * (10000 + u)) * total 0) ((10000 - τ) * 10000 * c) := by
+  apply bounded_of_step _ _ c total (Nat.le_of_lt hK)
+  intro n
+  have h := crossIssuer_total_le d u α τ (issuers n) (hok n)
+  rw [hnav n] at h
+  calc (10000 - τ) * 10000 * total (n + 1)
+      ≤ (10000 - τ) * 10000 * (c + ((issuers n).map (·.value d u)).sum) :=
+        Nat.mul_le_mul_left _ (hstep n)
+    _ = (10000 - τ) * 10000 * c + (10000 - τ) * 10000 * ((issuers n).map (·.value d u)).sum :=
+        Nat.mul_add _ _ _
+    _ ≤ (10000 - τ) * 10000 * c + α * (10000 + u) * total n := Nat.add_le_add_left h _
+
+/-- The defaults satisfy the condition: `5 000 · 11 000 < 9 000 · 10 000`, a factor of 0.61 per
+valuation point. -/
+example : ({} : RulesConfig).maxCrossHoldingBps * (10000 + ({} : RulesConfig).maxMarkupBps) <
+    (10000 - ({} : RulesConfig).maxTreasuryBps) * 10000 := by decide
 
 end Agora.Proofs

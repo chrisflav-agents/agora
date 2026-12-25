@@ -761,8 +761,121 @@ def seasonEndTests : List Test := [
     expect (sim.s.status == .ended) "ended"
 ]
 
+/-! ## §3.4.2, §3.9 rule 2a: circular cross-holdings -/
+
+/-- The nine AGs of the ring: agent `n + 1` founds `ringSyms[n]`, owner `n / 3 + 1`. -/
+def ringSyms : List String := ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF", "GGG", "HHH", "III"]
+
+def ringOwner (n : Nat) : Nat := n / 3 + 1
+
+/-- AG `n` (group `g = n / 3`, index `k = n % 3`) holds the AGs `(g + 1, k)`, `(g + 1, k + 1)`,
+`(g + 2, k)` and `(g + 2, k + 1)` (mod 3): four AGs of the two other owners, and each AG is held by
+four. -/
+def ringHoldings (n : Nat) : List Nat :=
+  let g := n / 3
+  let k := n % 3
+  [((g + 1) % 3) * 3 + k, ((g + 1) % 3) * 3 + (k + 1) % 3,
+   ((g + 2) % 3) * 3 + k, ((g + 2) % 3) * 3 + (k + 1) % 3]
+
+/-- The two holders of AG `m` that pump it: `(g − 1, k)` sells to `(g + 1, k)` in even rounds, and
+back in odd ones. -/
+def ringPumpers (m : Nat) : Nat × Nat :=
+  let g := m / 3
+  let k := m % 3
+  (((g + 2) % 3) * 3 + k, ((g + 1) % 3) * 3 + k)
+
+def ringSym (n : Nat) : String := ringSyms[n]!
+
+/-- A call world with holdings at the mark (the default rules) and the founding fund releasing
+everything at once, in which each of the nine AGs of three owners buys `stake` shares of each of
+four AGs of the other owners in round 1, `4 · stake` shares of each AG in all. -/
+def ringWorld (stake : Nat) : IO Sim := do
+  let mut sim ← Sim.create { openFund with rules := {} }
+  for n in [0:9] do
+    sim ← sim.found (t0 + (n : Int)) (n + 1) (ringSym n) (owner := ringOwner n)
+  sim ← sim.tick (t0 + hour)
+  for n in [0:9] do
+    for m in ringHoldings n do
+      sim ← sim.place (opensAt + minute) (n + 1) (ringSym n) (ringSym m) .buy stake (some 1000)
+        (owner := ringOwner n)
+  sim ← sim.round 1
+  sim.ok (roundAt 1 + minute) admin (.freeze "ipo" "test")
+
+/-- Two holders of each AG trade 500 shares (the minimum volume) between them in every round from
+`roundAt 8`, up the ±10 % band to A$ 16 and then for more than two hours at A$ 16: the mark and the
+mark an hour ago of every AG become 1 600. Returns the state after the last pumped round. -/
+def ringPump (sim : Sim) : IO Sim := do
+  let prices := [1100, 1200, 1300, 1400, 1500] ++ List.replicate 14 1600
+  let mut sim := sim
+  let mut r := 8
+  for p in prices do
+    for m in [0:9] do
+      let (a, b) := ringPumpers m
+      let (seller, buyer) := if r % 2 == 0 then (a, b) else (b, a)
+      sim ← sim.place (roundAt r + 2 * minute) (seller + 1) (ringSym seller) (ringSym m) .sell 500
+        (some p) (tif := .day) (owner := ringOwner seller)
+      sim ← sim.place (roundAt r + 2 * minute) (buyer + 1) (ringSym buyer) (ringSym m) .buy 500
+        (some p) (tif := .day) (owner := ringOwner buyer)
+    sim ← sim.round (r + 1)
+    r := r + 1
+  return sim
+
+def ringBvps (sim : Sim) : List Int := ringSyms.map fun sym => (comp sim sym).bvpsPrev
+
+def crossHoldingTests : List Test := [
+  test "§3.9 rule 2a the ring: other AGs may hold at most maxCrossHoldingBps of an AG together" do
+    let mut sim ← Sim.create { openFund with rules := {} }
+    for n in [0:9] do
+      sim ← sim.found (t0 + (n : Int)) (n + 1) (ringSym n) (owner := ringOwner n)
+    sim ← sim.tick (t0 + hour)
+    -- AAA is held by DDD, FFF (owner 2) and GGG, III (owner 3); two stakes of 24 000 fit under
+    -- the 50 000 of the limit, a third does not
+    let holders := (List.range 9).filter fun n => (ringHoldings n).contains 0
+    expectEq holders.length 4 "AAA has four holders in the ring"
+    for n in holders.take 2 do
+      sim ← sim.place (opensAt + minute) (n + 1) (ringSym n) "AAA" .buy 24000 (some 1000)
+        (owner := ringOwner n)
+    let n := holders[2]!
+    sim.rejects (opensAt + minute) (agent (n + 1) (ringOwner n))
+      (placeCmd (ringSym n) "AAA" .buy 24000 (some 1000) (cid := "third")) .crossHoldingLimit
+    -- up to the limit is accepted: 48 000 + 2 000 = 50 000
+    sim ← sim.place (opensAt + minute) (n + 1) (ringSym n) "AAA" .buy 2000 (some 1000)
+      (owner := ringOwner n)
+    expectEq (sim.s.crossHeld "AAA") 50000 "open buys count"
+    let k := holders[3]!
+    sim.rejects (opensAt + minute) (agent (k + 1) (ringOwner k))
+      (placeCmd (ringSym k) "AAA" .buy 1 (some 1000) (cid := "fourth")) .crossHoldingLimit
+    -- they fill; the limit stays
+    sim ← sim.round 1
+    expectEq (sim.s.crossHeld "AAA") 50000 "positions count"
+    sim.rejects (roundAt 1 + minute) (agent (k + 1) (ringOwner k))
+      (placeCmd (ringSym k) "AAA" .buy 1 (some 1000) (cid := "fourth")) .crossHoldingLimit
+    expectEq (sim.pos "ipo" "AAA") 50000 "the rest stays with the founding fund"
+    -- a retirement that would shrink `issued` below what the limit allows is refused (§3.6.3)
+    sim ← sim.place (roundAt 1 + minute) 1 "AAA" "AAA" .buy 1000 (some 1000) (owner := 1)
+    sim ← sim.round 2
+    expectEq (sim.pos "AAA" "AAA") 1000 "treasury shares"
+    sim.rejects (roundAt 2 + minute) (agent 1 1) (.retireShares "AAA" 1) .crossHoldingLimit,
+  test "§3.4.2 the ring at 48 % per AG: a pump to 60 % above book raises book values at most to the cap" do
+    -- each AG held 12 000 by each of four AGs: 48 % of it, below the 50 % limit
+    let sim ← ringWorld 12000
+    let sim ← ringPump sim
+    let b := comp sim "AAA"
+    expectEq b.mark 1600 "the pumped mark"
+    expectEq b.markPrev 1600 "the mark an hour ago"
+    -- the stale marks stay; the valuation converges
+    let sim ← sim.round 60
+    let bs := ringBvps sim
+    let sim ← sim.round 61
+    expectEq (ringBvps sim) bs "a fixed point"
+    -- NAV = cash + 48 000 · min(1 600, 1.1 · BVPS): about 1 100, within 1.1 · P₀ plus rounding
+    for x in bs do
+      expect (x ≤ 1110) s!"BVPS {x} ≤ 1 110"
+    expect (bs.any (· > 1050)) "the pump counts, up to the cap"
+]
+
 def tests : List Test :=
   valuationTests ++ leaderboardTests ++ dividendTests ++ issueTests ++ bondTests ++
-    liquidationTests ++ seasonEndTests
+    liquidationTests ++ seasonEndTests ++ crossHoldingTests
 
 end AgoraTests.Economy

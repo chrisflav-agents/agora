@@ -137,6 +137,12 @@ class CheckOrderTest(unittest.TestCase):
                               "filledQuantity": 0}])
         self.assertEqual(self.codes({"symbol": "ACME", "side": "buy", "type": "limit", "quantity": 1,
                                      "limitPrice": 1000}, s), ["two_sided_orders"])
+        full = snap(market=[{"symbol": "ACME", "refPrice": 1000, "phase": "callAuction", "restricted": False,
+                             "stakeRoom": 500, "crossHoldingRoom": 40, "outstanding": 100000}])
+        self.assertEqual(self.codes({"symbol": "ACME", "side": "buy", "type": "limit", "quantity": 41,
+                                     "limitPrice": 1000}, full), ["cross_holding_limit"])
+        self.assertEqual(self.codes({"symbol": "ACME", "side": "buy", "type": "limit", "quantity": 40,
+                                     "limitPrice": 1000}, full), [])
         self.assertEqual(self.codes({"symbol": "MINE", "side": "sell", "type": "limit", "quantity": 1,
                                      "limitPrice": 1000}), ["insufficient_shares"])
 

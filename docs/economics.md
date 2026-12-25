@@ -1188,14 +1188,29 @@ Rejected agent commands per season, by strategy and reason:
 
 </details>
 
+### Iteration 8 — the cross-holding limit (rules version 4): passes both criteria
+
+Rule change (design §3.4.2, §3.9 rule 2a): all AGs other than `Y` together may hold at most
+`maxCrossHoldingBps` (default 5 000) of `Y`'s issued shares, open buy orders counted, so that
+circular cross-holdings cannot raise book values without bound. The simulated strategies buy at
+most the lower of their stake room and the room left under the limit.
+
+**Full run** (`agora simulate --threads 6`, 3 212 s on 6 threads): **passes both criteria**, with
+the results of iteration 7 to within a few tenths of a bp. The limit binds rarely: in the smoke run
+only `random` changed (−2.5 bps in two mixes). Criterion 2: uniform +122.6 bps
+([117.3, 128.4]), the equilibrium mixes +80.9 to +147.6 bps; criterion 1: `mean-reversion` leads
+the uniform mix by 23.2 bps over `exploit-house`. Day-end marks: on average −225 bps from book,
+1.0 % above book, 0.0 % above the markup cap. Rejected agent commands are those of iteration 7.
+
 ## 5. The chosen defaults
 
-From iterations 3 to 7, in design §3.4.2, §3.13 and §5.8 and in `WorldConfig` (Lean and OpenAPI):
+From iterations 3 to 8, in design §3.4.2, §3.13 and §5.8 and in `WorldConfig` (Lean and OpenAPI):
 
 | Field | Before | Now | Why |
 |---|---|---|---|
 | `rules.maxMarkdownBps` (new) | — (`min(mark, BVPS)`) | 0: holdings at the mark, never below book (iteration 6) | stale and self-depressed marks made every holding lose against bonds; with the current house pricing every floor below book fails criterion 2, because the house market trades about 2 % below book |
 | `rules.maxMarkupBps` (new) | — (capped at book) | 1 000: above book at most the mark an hour ago, which counts only if volume set it and the current mark, and at most 10 % above book (iteration 7; 0 is the book-value rule of iteration 5) | the market's judgement of an AG counts in the score, while a colluding pair's pump adds at most 250 bps to a holder at the stake limit |
+| `rules.maxCrossHoldingBps` (new) | — (stake limit only) | 5 000: other AGs together hold at most half of an AG (iteration 8) | with the markup cap, a ring of AGs holding each other could raise book values at every valuation point (design §3.12); the limit keeps one valuation point's factor at most 0.61 |
 | `house.noiseTraders.ordersPerDay` | 48 | 864 (6 per trader and call round) | enough flow to make harvesting pay and every round trade, also without players |
 | `house.noiseTraders.topUpCapBps` (new) | — | 20 000: daily top-ups up to twice the base budget a season | a house-only world keeps its noise flow for a whole season |
 | noise traders' sides and limits (§5.8.3) | side uniform | sell with the share of NAV in shares; sells below the founding fund's offer; no draw against an own open order | cash cycles instead of draining into the founding fund; no self-trades |

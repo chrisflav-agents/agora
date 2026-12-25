@@ -23,9 +23,9 @@ function snap(over: Partial<Snapshot> = {}): DecisionSnapshot {
     openOrders: [],
     recentFills: [],
     market: [
-      { symbol: "ACME", refPrice: 1000, phase: "callAuction", restricted: false, stakeRoom: 500, outstanding: 100000 },
-      { symbol: "BETA", refPrice: 1000, phase: "callAuction", restricted: false, stakeRoom: 500, outstanding: 100000 },
-      { symbol: "MINE", refPrice: 1000, phase: "callAuction", restricted: false, stakeRoom: 0, outstanding: 100000 },
+      { symbol: "ACME", refPrice: 1000, phase: "callAuction", restricted: false, stakeRoom: 500, crossHoldingRoom: 50000, outstanding: 100000 },
+      { symbol: "BETA", refPrice: 1000, phase: "callAuction", restricted: false, stakeRoom: 500, crossHoldingRoom: 50000, outstanding: 100000 },
+      { symbol: "MINE", refPrice: 1000, phase: "callAuction", restricted: false, stakeRoom: 0, crossHoldingRoom: 50000, outstanding: 100000 },
     ],
     bondRates: [
       { maturityDays: 1, rateBpsPerDay: 2 },
@@ -65,6 +65,17 @@ describe("validate", () => {
     ]));
     assert.equal(r.ok.length, 2);
     assert.deepEqual(codes(r.rejected), ["stake_limit"]);
+  });
+
+  test("two buys of the same symbol share the cross-holding room", () => {
+    const s = snap();
+    const data = { ...s.data, market: s.data.market.map((m) => (m.symbol === "BETA" ? { ...m, crossHoldingRoom: 450 } : m)) };
+    const r = validate(new DecisionSnapshot(data, s.rules), decide([
+      { symbol: "BETA", side: "buy", quantity: 400, limitPrice: 1000 },
+      { symbol: "BETA", side: "buy", quantity: 100, limitPrice: 1000 },
+    ]));
+    assert.equal(r.ok.length, 1);
+    assert.deepEqual(codes(r.rejected), ["cross_holding_limit"]);
   });
 
   test("the reserved cash includes the trade fee", () => {

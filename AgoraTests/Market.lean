@@ -130,15 +130,18 @@ def orderTests : List Test := [
     let _ ← sim.place (t0 + hour) 1 "AAA" "BBB" .buy 1 (some 1500)
     pure (),
   test "§4.2 reservation: insufficient cash by one cent, insufficient shares" do
+    -- the limits let AAA bid for 999 of the 1 000 shares of CCC (rule 2a: 9 999 bps, possible
+    -- without a treasury and a markup)
     let cfg := { callConfig with economics := { startingCashCents := 1000000, initialShares := 1000 },
-                                 rules := { maxStakeBps := 10000 } }
-    let sim ← callWorld ["AAA", "BBB"] cfg
+                                 rules := { maxStakeBps := 10000, maxTreasuryBps := 0, maxCrossHoldingBps := 9999,
+                                            maxMarkupBps := 0 } }
+    let sim ← callWorld ["AAA", "BBB", "CCC"] cfg
     -- 1 share at 1 000 reserves 1 000 + ⌈1⌉ = 1 001
     let sim ← sim.place (t0 + hour) 1 "AAA" "BBB" .buy 1 (some 1000)
     expectR (sim.s.holder "AAA").reservedCash 1001 "reserved for one share"
     -- 999 shares at 999 need 999 · (999 + 1) = 999 000; available is 998 999
-    sim.rejects (t0 + hour) (agent 1) (placeCmd "AAA" "BBB" .buy 999 (some 999)) .insufficientCash
-    let sim ← sim.place (t0 + hour) 1 "AAA" "BBB" .buy 998 (some 999)
+    sim.rejects (t0 + hour) (agent 1) (placeCmd "AAA" "CCC" .buy 999 (some 999)) .insufficientCash
+    let sim ← sim.place (t0 + hour) 1 "AAA" "CCC" .buy 998 (some 999)
     expectR (sim.s.holder "AAA").availableCash 999 "available after the reservations"
     sim.rejects (t0 + hour) (agent 2) (placeCmd "BBB" "AAA" .sell 1 (some 1000)) .insufficientShares,
   test "§4.2 validation reports the first failure" do

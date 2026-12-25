@@ -19,6 +19,15 @@ def openQty (s : WorldState) (h : HolderId) (sym : Symbol) (side : Side) : Nat :
   ((s.ordersOf h).filter (fun o => o.symbol == sym && o.side == side)).foldl
     (fun acc o => acc + o.remaining) 0
 
+/-- Shares of `sym` that AGs other than `sym` hold or bid for: their positions plus the remaining
+quantity of their open and pending buy orders (§3.9 rule 2a). -/
+def crossHeld (s : WorldState) (sym : Symbol) : Nat :=
+  let held := s.holders.foldl (init := 0) fun acc hid h =>
+    if h.kind == .company && hid != sym then acc + h.position sym else acc
+  (s.ordersIn sym).foldl (init := held) fun acc o =>
+    if o.side == .buy && o.holder != sym && (s.holder o.holder).kind == .company then acc + o.remaining
+    else acc
+
 /-- Whether any holder of `party` has an open or pending order on `side` of `sym` (§3.9 rule 3). -/
 def partyHasSide (s : WorldState) (party : BumpKey) (sym : Symbol) (side : Side) : Bool :=
   (s.ordersIn sym).any fun o => o.side == side && s.partyOf o.holder == party
@@ -92,6 +101,10 @@ def validateOrder (s : WorldState) (now : Time) (p : PlaceOrder) : Except Reject
     let held := h.position p.symbol + s.openQty p.holder p.symbol .buy + p.quantity
     if held * 10000 > c.issued * cfg.rules.maxStakeBps then
       reject .stakeLimit "the order could take the holding above the stake limit" "quantity"
+    if (s.crossHeld p.symbol + p.quantity) * 10000 > c.issued * cfg.rules.maxCrossHoldingBps then
+      reject .crossHoldingLimit
+        s!"AGs may hold at most {cfg.rules.maxCrossHoldingBps} bps of the issued shares of {p.symbol} together, open buy orders counted"
+        "quantity"
   if h.kind == .company then
     if s.partyHasSide (s.partyOf p.holder) p.symbol p.side.opposite then
       reject .twoSidedOrders "an order on the other side of this symbol is open" "side"

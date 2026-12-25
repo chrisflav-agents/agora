@@ -157,7 +157,8 @@ class DecisionSnapshot(Mapping[str, Any]):
             "market": [{
                 "symbol": m["symbol"], "ref": m["refPrice"], "mark": m.get("markPrice"), "last": m.get("lastPrice"),
                 "bvps": m.get("bvpsCents"), "bid": quote(m.get("bestBid")), "ask": quote(m.get("bestAsk")),
-                "phase": m["phase"], "stakeRoom": m["stakeRoom"], "restricted": m["restricted"],
+                "phase": m["phase"], "stakeRoom": m["stakeRoom"],
+                "crossHoldingRoom": m.get("crossHoldingRoom"), "restricted": m["restricted"],
             } for m in d["market"][:max_instruments]],
             "bondRates": d["bondRates"],
             "fees": d["fees"],
