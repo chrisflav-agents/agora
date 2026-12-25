@@ -90,9 +90,11 @@ structure RulesConfig where
   mark, but at least `maxMarkdownBps` below the previous book value. 0, the default, is a floor at
   book value; 10 000 is no floor. -/
   maxMarkdownBps : Nat := 0
-  /-- Whether holdings are also valued at most at the previous book value (§3.4.2), the rule of
-  rules version 2 and before; off by default. -/
-  valuationCapAtBook : Bool := false
+  /-- How far above the previous book value holdings may be valued (§3.4.2): a mark above book
+  counts only as far as the mark an hour ago also reached it, and at most `maxMarkupBps` above book.
+  1 000 (10 %), the default, bounds what a colluding pair can add to every holder's score by
+  pumping a mark (§3.12); 0 values holdings at most at book value, the rule of rules version 2. -/
+  maxMarkupBps : Nat := 1000
   liquidationNavBps : Nat := 100
   liquidationDays : Nat := 3
   agentsPerOwner : Nat := 3
@@ -259,6 +261,7 @@ def validate (c : WorldConfig) : Except String Unit := do
   inRange "rules.markWindowSeconds" r.markWindowSeconds 0 604800
   inRange "rules.markMinVolumeBps" r.markMinVolumeBps 0 10000
   inRange "rules.maxMarkdownBps" r.maxMarkdownBps 0 10000
+  inRange "rules.maxMarkupBps" r.maxMarkupBps 0 10000
   inRange "rules.liquidationNavBps" r.liquidationNavBps 0 10000
   inRange "rules.liquidationDays" r.liquidationDays 1 365
   inRange "rules.agentsPerOwner" r.agentsPerOwner 1 100

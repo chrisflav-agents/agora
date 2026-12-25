@@ -79,7 +79,8 @@ def markSummary (ms : Array MixResult) : String :=
   if m.samples == 0 then "" else
   let pct (k : Nat) : String := s!"{(k * 1000 / m.samples : Nat) / 10}.{(k * 1000 / m.samples : Nat) % 10} %"
   s!"\nMarks at the world-day ends ({m.samples} samples): on average {m.gapBps / m.samples} bps " ++
-    s!"from the previous book value; {pct m.above} above book, {pct m.belowFloor} below the markdown floor.\n"
+    s!"from the previous book value; {pct m.above} above book, {pct m.belowFloor} below the markdown floor, " ++
+    s!"{pct m.aboveCap} above the markup cap.\n"
 
 /-- The house funds' worst outcome over all seasons: funded budget and the largest loss. -/
 def houseSummary (ms : Array MixResult) : String := Id.run do

@@ -50,11 +50,12 @@ structure MarkStats where
   gapBps : Int := 0
   above : Nat := 0
   belowFloor : Nat := 0
+  aboveCap : Nat := 0
   deriving Repr, Inhabited
 
 def MarkStats.add (a b : MarkStats) : MarkStats :=
   { samples := a.samples + b.samples, gapBps := a.gapBps + b.gapBps, above := a.above + b.above,
-    belowFloor := a.belowFloor + b.belowFloor }
+    belowFloor := a.belowFloor + b.belowFloor, aboveCap := a.aboveCap + b.aboveCap }
 
 /-- One sample of every listed AG's mark against its book value. -/
 def MarkStats.sample (st : MarkStats) (s : WorldState) : MarkStats :=
@@ -64,7 +65,9 @@ def MarkStats.sample (st : MarkStats) (s : WorldState) : MarkStats :=
     { samples := st.samples + 1, gapBps := st.gapBps + ((c.mark : Int) - (b : Int)) * 10000 / (b : Int),
       above := st.above + (if c.mark > b then 1 else 0),
       belowFloor := st.belowFloor +
-        (if c.mark < Valuation.markdownFloor s.config.rules.maxMarkdownBps b then 1 else 0) }
+        (if c.mark < Valuation.markdownFloor s.config.rules.maxMarkdownBps b then 1 else 0),
+      aboveCap := st.aboveCap +
+        (if c.mark > Valuation.markupCap s.config.rules.maxMarkupBps b then 1 else 0) }
 
 /-- The outcome of one season. -/
 structure SeasonResult where
@@ -87,7 +90,7 @@ structure SeasonResult where
   /-- Rejected agent commands by strategy and error code. -/
   rejections : Std.TreeMap String Nat := {}
   /-- The listed AGs' marks against their book values at every world-day end (§3.4.2): samples,
-  the sum of `(mark − BVPS) · 10 000 / BVPS`, marks above book, marks below the markdown floor. -/
+  the sum of `(mark − BVPS) · 10 000 / BVPS`, marks above book, marks below the markdown floor, marks above the markup cap. -/
   marks : MarkStats := {}
   deriving Inhabited
 

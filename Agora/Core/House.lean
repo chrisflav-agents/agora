@@ -24,7 +24,7 @@ AGs. -/
 def lastValuationPrice (s : WorldState) (sym : Symbol) : Nat :=
   match s.company? sym with
   | some c =>
-    if c.status == .active then s.config.rules.valuationPrice c.mark c.bvpsPrev
+    if c.status == .active then s.config.rules.valuationPrice c.mark c.markPrev c.bvpsPrev
     else 0
   | none => 0
 

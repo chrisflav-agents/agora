@@ -200,7 +200,8 @@ def checkAllocation (isBuy : Bool) (sym : Symbol) (exec : Array Auction.AOrder) 
 
 /-- A valuation point recomputed from §3.4 and §3.5 on the state `s` it was computed on, written
 independently of `Valuation.compute`: per holder `cash + bonds + Σ_{X ≠ h} position · v` with `v` the
-mark, floored `maxMarkdownBps` below `BVPS_prev` (and capped at it with `valuationCapAtBook`), BVPS, score, the leaderboard order with competition ranks, and that exactly the
+mark (above `BVPS_prev` at most the mark an hour ago), clamped between `maxMarkdownBps` below and
+`maxMarkupBps` above `BVPS_prev`, BVPS, score, the leaderboard order with competition ranks, and that exactly the
 active, not disqualified AGs are ranked. -/
 def checkValuation (s : WorldState) (t : Time) (v : Valuation) : Except String Unit := do
   ensure (v.asOf == t) "§3.4: valuation at the wrong time"
@@ -218,11 +219,20 @@ def checkValuation (s : WorldState) (t : Time) (v : Valuation) : Except String U
     for (y, cy) in s.companies do
       if y == cv.symbol || cy.status != .active then continue
       let my := (v.companies.find? (·.symbol == y)).map (·.mark) |>.getD cy.mark
-      -- §3.4.2: the mark, at least maxMarkdownBps below BVPS_prev; at most BVPS_prev if capped
+      -- §3.4.2: the mark; above BVPS_prev at most the mark an hour ago and maxMarkupBps above
+      -- BVPS_prev; at least maxMarkdownBps below BVPS_prev
       let b := cy.bvpsPrev.toNat
       let floor := b * (10000 - min 10000 cfg.rules.maxMarkdownBps) / 10000
-      let vy := if my ≥ floor then my else floor
-      let vy := if cfg.rules.valuationCapAtBook && vy > b then b else vy
+      let cap := b * (10000 + cfg.rules.maxMarkupBps) / 10000
+      let hourAgo := t - cfg.rules.markWindowSeconds * 1000
+      let older := cy.markHistory.filter (·.1 ≤ hourAgo)
+      let mp := match older.back?, cy.markHistory[0]? with
+        | some (_, x), _ => x
+        | none, some (_, x) => x
+        | none, none => cy.initialPrice
+      let vy := if my > b && my > mp then (if mp > b then mp else b) else my
+      let vy := if vy > cap then cap else vy
+      let vy := if vy < floor then floor else vy
       nav := nav + (h.position y : Int) * (vy : Nat)
     ensure (cv.nav == nav) s!"§3.4.2: NAV of {cv.symbol} is {cv.nav}, recomputed {nav}"
     let out := s.outstanding cv.symbol

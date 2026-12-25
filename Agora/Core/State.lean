@@ -90,6 +90,12 @@ structure Company where
   status : CompanyStatus := .active
   disqualified : Bool := false
   mark : Nat
+  /-- The mark an hour ago that the last valuation point used (§3.4.2): above book value,
+  holdings are valued at most at the lower of `mark` and `markPrev`. -/
+  markPrev : Nat
+  /-- `(time, mark)` of the valuation points of the trailing `markWindowSeconds` and of the last
+  one before them, oldest first (§3.4.2), from which the next `markPrev` is taken. -/
+  markHistory : Array (Time × Nat) := #[]
   bvpsPrev : Int
   /-- NAV at the last valuation point (§3.4.2). -/
   nav : Int
