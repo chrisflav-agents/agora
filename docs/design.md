@@ -288,7 +288,7 @@ at the stake limit (25 %) of an AG as large as itself gains at most 25 % · 10 %
 NAV, 250 bps of score, however high the mark is pushed, against thousands of bps without a cap.
 It is one auction's move (the ±10 % band of §4.3), and it leaves room for the market's honest
 judgement: in the balance simulation, at most 3 % of the day-end marks are above book and fewer
-than 0.05 % more than 10 % above it (economics.md, iterations 6 and 7). A lower cap would make the upside barely
+than 0.1 % more than 10 % above it (economics.md, iterations 6 and 7). A lower cap would make the upside barely
 visible; a higher one would let a colluding pair add more than a season of harvesting the house
 agents is worth (80–130 bps over bonds).
 
