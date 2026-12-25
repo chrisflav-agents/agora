@@ -128,7 +128,8 @@ def applyBody (s : WorldState) (time : Time) : EventBody → WorldState
     let s := s.modifyCompany sym fun c =>
       { c with cumDividendsPerShare := c.cumDividendsPerShare + d, pendingDividend := none,
                bvpsPrev := max 1 (c.bvpsPrev - d), mark := cut c.mark,
-               markPrev := cut c.markPrev, markHistory := c.markHistory.map fun (u, m) => (u, cut m) }
+               markPrev := if c.markPrev = 0 then 0 else cut c.markPrev,
+               markHistory := c.markHistory.map fun (u, m, set) => (u, cut m, set) }
     s.modifyInstrument sym fun i =>
       { i with refPrice := roundDown (cut i.refPrice), staticRef := roundDown (cut i.staticRef),
                closePrice := i.closePrice.map fun p => roundDown (cut p),
@@ -144,8 +145,8 @@ def applyBody (s : WorldState) (time : Time) : EventBody → WorldState
     let s := { s with valuation := v }
     v.companies.foldl (init := s) fun s cv =>
       s.modifyCompany cv.symbol fun c =>
-        { c with mark := cv.mark, markPrev := Valuation.markPrevOf s c v.asOf,
-                 markHistory := Valuation.pushMark c.markHistory v.asOf cv.mark
+        { c with mark := cv.mark, markPrev := cv.markPrev,
+                 markHistory := Valuation.pushMark c.markHistory v.asOf cv.mark cv.markSet
                    (s.config.rules.markWindowSeconds * 1000),
                  bvpsPrev := cv.bvps, nav := cv.nav, score := cv.score }
   | .seasonClosing sch =>

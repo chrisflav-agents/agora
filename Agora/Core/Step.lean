@@ -751,7 +751,7 @@ def foundCompany (env : Envelope) (agentId ownerId name sym : String) : ExceptT 
     lift (reject .amountLimit "the central bank's balance would exceed the amount limit")
   let p0 := cfg.initialPrice
   let c : Company := { symbol := sym, name, agentId, ownerId, foundedAt := t, initialPrice := p0,
-                       issued := 0, mark := p0, markPrev := p0, markHistory := #[(t, p0)],
+                       issued := 0, mark := p0, markPrev := 0, markHistory := #[(t, p0, false)],
                        bvpsPrev := p0, nav := grant }
   emit (.companyFounded c)
   emit (.cashTransferred HolderId.bank sym grant .grant)
