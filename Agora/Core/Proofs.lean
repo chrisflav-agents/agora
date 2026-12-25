@@ -40,7 +40,12 @@ And, for valuation, bonds, dividends and liquidation (§3.4, §3.6.1, §3.7, §3
   `valuationPrice_ge_bvps`: by default a mark below book never lowers a valuation;
   `valuationPrice_markup_zero`, `valuationPrice_book_le_mark`: with `maxMarkupBps = 0` they are
   valued at most at the previous book value (the rule of rules version 2), and without a floor
-  at most at the mark.
+  at most at the mark;
+- `crossIssuer_value_le`, `crossIssuer_total_le`, `bounded_of_step`, `crossHoldings_bounded`: under
+  the cross-holding limit (§3.9 rule 2a), the treasury limit and the markup cap, one valuation
+  point passes on at most `maxCrossHoldingBps · (10 000 + maxMarkupBps) / ((10 000 −
+  maxTreasuryBps) · 10 000)` of the AGs' total NAV through their holdings of each other, so the
+  total NAV, and every book value, stays bounded however the AGs hold each other.
 -/
 
 namespace Agora.Proofs

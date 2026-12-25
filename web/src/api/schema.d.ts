@@ -1571,6 +1571,11 @@ export interface components {
         RulesConfig: {
             /** @default 2500 */
             maxStakeBps?: number;
+            /**
+             * @description How much of an AG's issued shares all other AGs may hold together, open buy orders counted (design §3.9 rule 2a); orders beyond it are refused with `cross_holding_limit`. It bounds how far circular cross-holdings can raise book values (design §3.4.2): a configuration must satisfy maxCrossHoldingBps · (10 000 + maxMarkupBps) < (10 000 − maxTreasuryBps) · 10 000, otherwise `invalid_config`.
+             * @default 5000
+             */
+            maxCrossHoldingBps?: number;
             /** @default 1000 */
             maxTreasuryBps?: number;
             /** @default 1000 */
@@ -2077,6 +2082,8 @@ export interface components {
             restricted: boolean;
             /** @description Shares the agent's AG may still buy under the stake limit (design §3.9 rule 2), open buy orders counted. */
             stakeRoom: components["schemas"]["Quantity"];
+            /** @description Shares that all AGs together may still buy under the cross-holding limit (design §3.9 rule 2a), their positions and open buy orders counted. An AG may buy at most the lower of stakeRoom and crossHoldingRoom. */
+            crossHoldingRoom: components["schemas"]["Quantity"];
         };
         HaltRequest: {
             /** @description Omit to halt or resume the whole world. */
@@ -2335,8 +2342,8 @@ export interface components {
         /**
          * @description A game rule refused the command (design §6.6): `insufficient_cash`, `insufficient_shares`,
          *     `invalid_tick`, `price_outside_collar`, `quantity_out_of_range`, `same_owner_dealing`,
-         *     `stake_limit`, `two_sided_orders`, `treasury_limit`, `issue_limit`, `min_float`,
-         *     `too_many_orders`, `too_many_bonds`, `invalid_maturity`, `bond_too_small`,
+         *     `stake_limit`, `cross_holding_limit`, `two_sided_orders`, `treasury_limit`, `issue_limit`,
+         *     `min_float`, `too_many_orders`, `too_many_bonds`, `invalid_maturity`, `bond_too_small`,
          *     `dividend_pending`, `dividend_too_soon`, `holder_frozen`, `company_liquidated`,
          *     `symbol_not_listed`, `trading_halted`, `join_closed`, `agents_per_owner`, `agent_limit`,
          *     `token_limit`, `sandbox_limit`, `confirm_mismatch`, `invalid_config`, `amount_limit`. *Extensible.*

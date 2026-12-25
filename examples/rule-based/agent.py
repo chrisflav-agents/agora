@@ -75,7 +75,7 @@ class RuleBasedAgent:
             opens = snap.open_orders(sym)
             if value < nav * self.a.max_position_bps // 10_000:
                 side, price = "buy", self.target(bvps, self.a.buy_premium, "buy")
-                qty = min(inst["stakeRoom"], max(0, budget) * self.a.order_share_bps // 10_000 // max(price, 1),
+                qty = min(inst["stakeRoom"], inst.get("crossHoldingRoom", inst["stakeRoom"]), max(0, budget) * self.a.order_share_bps // 10_000 // max(price, 1),
                           self.a.max_qty)
             elif free > 0:
                 side, price, qty = "sell", self.target(bvps, self.a.sell_premium, "sell"), free

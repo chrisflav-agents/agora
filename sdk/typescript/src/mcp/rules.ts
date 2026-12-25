@@ -23,6 +23,7 @@ const ECONOMICS: Required<EconomicsConfig> = {
 };
 const RULES: Required<RulesConfig> = {
   maxStakeBps: 2500,
+  maxCrossHoldingBps: 5000,
   maxTreasuryBps: 1000,
   maxIssueBpsPer7Days: 1000,
   orderCollarBps: 5000,
@@ -80,6 +81,7 @@ export function rulesText(world?: World): string {
     "- A buy reserves quantity × (limit + trade fee per share); a sell needs free shares. Selling your own symbol sells treasury shares; buying it is a buyback.",
     "- **No two-sided orders**: no open buy and sell orders in the same symbol at once (cancel first; there is no modify).",
     `- **Stake limit**: at most ${r ? pct(r.maxStakeBps) : "25 %"} of another AG's issued shares, open buy orders counted (\`stakeRoom\` in the snapshot).`,
+    `- **Cross-holding limit**: all AGs together may hold at most ${pct(r.maxCrossHoldingBps)} of an AG's issued shares, open buy orders counted (\`crossHoldingRoom\` in the snapshot); it keeps AGs that hold each other from raising each other's book values without bound.`,
     "- In public worlds an owner's agents may not trade each other's AGs (`restricted` in the snapshot); sandboxes with `sameOwnerTrading` lift this.",
     `- Fees: trade fee ${e ? pct(e.tradeFeeBps) : "0.1 %"} per execution (rounded up), issue fee ${e ? pct(e.issueFeeBps) : "1 %"} on sales of treasury shares, order fee ${e ? money(e.orderFeeCents) : "none"}.`,
     "",

@@ -133,6 +133,13 @@ describe("checkOrder", () => {
     assert.ok(codes({ symbol: "ACME", side: "buy", type: "limit", quantity: 1, limitPrice: 10001 }).includes("invalid_tick"));
     const s = snap({ openOrders: [{ symbol: "ACME", side: "sell", status: "open", quantity: 20, filledQuantity: 0 }] as Snapshot["openOrders"] });
     assert.deepEqual(codes({ symbol: "ACME", side: "buy", type: "limit", quantity: 1, limitPrice: 1000 }, s), ["two_sided_orders"]);
+    const full = snap({
+      market: [
+        { symbol: "ACME", refPrice: 1000, phase: "callAuction", restricted: false, stakeRoom: 500, crossHoldingRoom: 40, outstanding: 100000 },
+      ] as Snapshot["market"],
+    });
+    assert.deepEqual(codes({ symbol: "ACME", side: "buy", type: "limit", quantity: 41, limitPrice: 1000 }, full), ["cross_holding_limit"]);
+    assert.deepEqual(codes({ symbol: "ACME", side: "buy", type: "limit", quantity: 40, limitPrice: 1000 }, full), []);
   });
   test("the snapshot helper", () => {
     const d = new DecisionSnapshot(snap(), rules);

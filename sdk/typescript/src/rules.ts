@@ -145,6 +145,11 @@ export function checkOrder(snapshot: Snapshot, order: OrderIntent, rules?: Rules
     if (need > have) no("insufficient_cash", `the order reserves ${need} cents but ${have} are available`);
     if (!own && qty > inst.stakeRoom)
       no("stake_limit", `at most ${inst.stakeRoom} more shares of ${symbol} (stake limit)`);
+    if (!own && inst.crossHoldingRoom !== undefined && qty > inst.crossHoldingRoom)
+      no(
+        "cross_holding_limit",
+        `at most ${inst.crossHoldingRoom} more shares of ${symbol} for all AGs together (cross-holding limit)`,
+      );
   } else {
     let free: number;
     let what: string;

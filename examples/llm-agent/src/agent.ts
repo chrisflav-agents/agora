@@ -94,7 +94,7 @@ Your goal is a high score: book value per share plus dividends, relative to the 
 Each turn you get the rules and a snapshot of the market and your account; all amounts are integer cents.
 Decide what to do this turn: orders to cancel (by id), limit orders to place (at most ${MAX_ORDERS}), and optionally one bond.
 Only trade symbols that are not restricted. Respect the tick grid, the price collar, your available cash, your free shares,
-the stake room, and never have buy and sell orders in the same symbol at once (cancel first). Doing nothing is a valid decision.`;
+the stake room and the cross-holding room, and never have buy and sell orders in the same symbol at once (cancel first). Doing nothing is a valid decision.`;
 
 /** Claude through the Anthropic API, with the decision as structured output. */
 export class AnthropicModel implements DecisionModel {
@@ -154,7 +154,7 @@ export class DryRunModel implements DecisionModel {
         orders.push({ symbol: m.symbol, side, quantity: Math.floor(free / 2), limitPrice: roundUp(Math.ceil((m.refPrice * 99) / 100)) });
       } else {
         const limitPrice = roundDown(Math.floor((m.refPrice * 103) / 100));
-        const quantity = Math.min(300, m.stakeRoom, Math.floor(Math.max(0, cash) / 10 / limitPrice));
+        const quantity = Math.min(300, m.stakeRoom, m.crossHoldingRoom, Math.floor(Math.max(0, cash) / 10 / limitPrice));
         if (quantity > 0) {
           orders.push({ symbol: m.symbol, side, quantity, limitPrice });
           cash -= quantity * limitPrice;
@@ -174,7 +174,7 @@ export interface ValidateOptions {
 /**
  * Keeps the orders that pass the rules, in order, each checked against the snapshot as it would be
  * after the cancels and the earlier kept orders: their cash reservation (fees included), the shares
- * they reserve, the stake room they use and the open-order count. Then checks the bond against the
+ * they reserve, the stake and cross-holding room they use and the open-order count. Then checks the bond against the
  * offered maturities (`bondRates`), `minBondCents`, `maxBonds` and the cash the kept orders leave.
  */
 export function validate(
@@ -206,7 +206,7 @@ export function validate(
     // account for what the order reserves before checking the next one
     if (o.side === "buy") {
       data = withCash(data, -buyReservation(o.quantity, o.limitPrice, data.fees.tradeFeeBps, data.fees.orderFeeCents));
-      data = { ...data, market: data.market.map((m) => (m.symbol === o.symbol ? { ...m, stakeRoom: m.stakeRoom - o.quantity } : m)) };
+      data = { ...data, market: data.market.map((m) => (m.symbol === o.symbol ? { ...m, stakeRoom: m.stakeRoom - o.quantity, crossHoldingRoom: m.crossHoldingRoom - o.quantity } : m)) };
     } else {
       data = withReserved(data, o.symbol, o.quantity);
     }

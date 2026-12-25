@@ -140,6 +140,7 @@ export class DecisionSnapshot {
         ask: quote(m.bestAsk),
         phase: m.phase,
         stakeRoom: m.stakeRoom,
+        crossHoldingRoom: m.crossHoldingRoom,
         restricted: m.restricted,
       })),
       bondRates: d.bondRates,

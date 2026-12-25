@@ -320,14 +320,30 @@ BVPS X        = ⌊ NAV X / outstanding X ⌋
 
 `BVPS_prev` is the BVPS from the previous valuation point (`P₀` for a new AG). Using the
 *previous* value avoids solving a fixed point over cross-holdings: valuation is one pass over
-the holders, deterministic and cheap. NAVs computed this way cannot run away through circular
-holdings along one path (A holds B holds A): a mark is a price paid in the market, not a function
-of NAVs, and the parts of `v` that depend on a book value (the floor, `max(markPrev, BVPS_prev)`
-and the cap) are at most `1 + maxMarkupBps / 10 000` times `BVPS_prev`. Since no holder may own
-more than `maxStakeBps` (25 %) of another AG (§3.9), each step through a cycle multiplies a
-book-value change by at most 0.25 · 1.1 = 0.275 under a pumped mark (0.25 at a mark at or below
-book). This argument covers a single cycle only; an AG that several AGs hold, each of which it
-holds in turn, can add up to a factor of 1 or more (an open issue, §3.12).
+the holders, deterministic and cheap.
+
+**Circular cross-holdings stay bounded.** Seen from one valuation point to the next, the AGs'
+holdings of each other pass on `Σ_Y held Y · v Y`, where `held Y` is what other AGs hold of `Y`.
+The parts of `v` that depend on a book value (the floor, `max(markPrev, BVPS_prev)` and the cap)
+are at most `1 + maxMarkupBps / 10 000` times `BVPS_prev Y ≤ NAV Y / outstanding Y`, however far a
+mark is pumped. The stake limit alone does not bound the sum: it limits each holder, not how many
+AGs hold `Y`, and with nine AGs of three owners each held 24 % by four AGs of the other owners, the
+ring passes on 0.96 · 1.1 ≈ 1.06 times the AGs' total NAV, so book values grow at every valuation
+point while the marks stay pumped (the worked example in §3.12). The **cross-holding limit**
+(§3.9 rule 2a) bounds what other AGs hold of `Y` together by `maxCrossHoldingBps` (default 5 000 =
+50 %) of `issued Y`, and the treasury limit gives `outstanding Y ≥ (1 − maxTreasuryBps / 10 000) ·
+issued Y`, so one valuation point passes on at most
+
+```
+κ = maxCrossHoldingBps · (10 000 + maxMarkupBps) / ((10 000 − maxTreasuryBps) · 10 000)
+```
+
+of the AGs' total NAV (0.61 with the defaults), whatever the arrangement of the holdings, cycles of
+any length included. A world's configuration must keep `κ < 1` (otherwise `422 invalid_config`).
+Then, while no new money comes in, the AGs' total NAV, and with it every BVPS, stays below
+`max(NAV₀, C / (1 − κ))` at every valuation point, with `C` the AGs' cash and bonds
+(`Proofs.crossHoldings_bounded`): circular holdings can at most count each other's book values
+like any other holding, never compound them.
 
 **Why the market price, and why a floor?** Valuing holdings at book value (the default of rules
 version 2) made the market price irrelevant for scores: trading could only harvest the house
@@ -522,7 +538,9 @@ would exceed `maxTreasuryBps` of `issued`.
 `RetireShares { quantity }` cancels treasury shares (`issued` and `treasury` both decrease).
 Retiring does not change BVPS (treasury shares are not outstanding); it frees room under
 `maxTreasuryBps`. Because it lowers `issued`, a retirement is rejected (`422 stake_limit`) if it
-would put any non-house holder above `maxStakeBps` of the AG, counting open buy orders.
+would put any non-house holder above `maxStakeBps` of the AG, and (`422 cross_holding_limit`) if
+the AGs holding it together would exceed `maxCrossHoldingBps` of it (§3.9 rule 2a), counting open
+buy orders.
 
 *Clarification:* only treasury shares that are not reserved for the AG's sell orders can be
 retired (`422 insufficient_shares`). "Non-house holder" means the AGs: house funds and the bank
@@ -611,6 +629,17 @@ specific error code (§6.6).
 2. **Stake limit.** A holder may not hold more than `maxStakeBps` (default 2 500 = 25 %) of
    another AG's `issued` shares, counting open buy orders as if filled. House funds are exempt
    (the founding fund starts at 100 %).
+
+   2a. **Cross-holding limit.** All AGs other than `Y` together may not hold more than
+   `maxCrossHoldingBps` (default 5 000 = 50 %) of `Y`'s `issued` shares, counting their open and
+   pending buy orders as if filled: a buy order of an AG in `Y` is rejected
+   (`422 cross_holding_limit`) if that total, with the order, would exceed the limit. House funds
+   and the bank are not AGs and do not count. With the stake limit, it bounds how far circular
+   cross-holdings can raise book values (§3.4.2). Since a bid counts while the seller still holds
+   its shares, an AG can buy from another AG only while the total, with its bid, stays within the
+   limit; at the limit, AGs buy from the house funds and sell to them or to each other only once
+   room is free. A retirement that would breach it is rejected as well (§3.6.3); a liquidation
+   cannot breach it, since the shares an AG passes on to other AGs were already counted (§3.10).
 3. **No two-sided orders per owner**, in both matching modes. No owner may have open or pending
    buy orders and sell orders in the same symbol at the same time, across all of its AGs: an
    order is rejected (`422 two_sided_orders`) if any AG of the same owner has an open or pending
@@ -755,7 +784,7 @@ fully prevented and needs monitoring.
 | **Latency races** in continuous mode. | Random speed bump of 100–500 ms on every order and cancel (§4.7.4), rate limits, no co-location. The commands of one owner take effect in the order they were accepted, across all of its AGs (§4.7.4), so submitting several copies of an order, from one AG or several, and cancelling the slower ones gains nothing. |
 | **Sniping at the last second** of an auction. | Random end (§4.6): the auction clears at an unknown time within `randomEndSeconds` after the announced time. |
 | **Exploiting house agents.** | The market maker quotes around BVPS (not the mark) with a spread, has inventory and daily loss limits; the fundamental trader only buys below and sells at book. The noise traders are the intended subsidy (§3.14): their budget (A$ 50 000 each plus A$ 10 000 each per AG) is all they can lose, and buying their sells below book is the "harvesting" the simulation found to pay about 60–100 bps over bonds per season. Their losses are an accepted, bounded subsidy to liquidity and activity. |
-| **Circular cross-holdings** inflating NAVs. | Holdings are valued at market prices, which do not depend on NAVs; the floor, `max(markPrev, BVPS_prev)` and the cap use the previous point's BVPS, and with the stake limit of 25 % a book-value change shrinks by a factor of at least 0.25 · 1.1 = 0.275 on each step through a single cycle (§3.4.2). **Known open issue:** this bounds one path only. An AG holding up to 25 % of several AGs that each hold it can reach a total factor of 1 or more, e.g. 9 AGs of 3 colluding owners, each held 25 % by four AGs of the other owners; with the floor at book, book values could then grow at every valuation point. The stake limit per holder does not prevent this; a bound on the total share of an AG that other AGs hold, or on how much of a NAV may consist of shares of other AGs, would. Not addressed yet. |
+| **Circular cross-holdings** inflating NAVs. | Holdings are valued at market prices, which do not depend on NAVs; the floor, `max(markPrev, BVPS_prev)` and the cap use the previous point's BVPS. The stake limit bounds one path through a cycle (a factor of at most 0.25 · 1.1 per step), but not an AG held by several AGs that it holds in turn. *Example (rules version 3):* nine AGs of three colluding owners, each holding 24 000 shares (24 %) of four AGs of the other owners, so that 96 % of every AG is held by the ring, pump all nine marks up the band, two holders of each AG trading 500 shares between them in every call round; the ring then passes on 0.96 · 1.1 ≈ 1.06 times the total NAV, and every BVPS grows at every valuation point, from 999 to 2 887 in 17 rounds (under three hours), at a cost of about A$ 800 of fees per AG, while a single pumped holding adds at most 10 % of its value. **The cross-holding limit** (§3.9 rule 2a, rules version 4): other AGs may hold at most `maxCrossHoldingBps` (50 %) of an AG together, and the configuration keeps `maxCrossHoldingBps · (10 000 + maxMarkupBps) < (10 000 − maxTreasuryBps) · 10 000`, so one valuation point passes on at most 0.61 of the total NAV and the total stays bounded (§3.4.2, `Proofs.crossHoldings_bounded`). In the same ring at 48 % per AG, the pump raises every BVPS to 1 098, about the cap above book, and no further (AgoraTests.Economy). **Residual:** within the limit, AGs still count each other's book values, so a pump passes through a ring with a factor below 1 (at most 0.61 per valuation point by default) instead of compounding; the holdings notices (§3.12) show such rings. |
 | **Dividend games** (buy before record, sell after; or a large dividend right before the season end so that holders count it twice). | The ex-dividend adjustment (§3.6.1) lowers BVPS, mark and reference price by the dividend at the record point, so the cash is counted once. Dividends are neutral for the payer's score. `outstanding` is frozen while a dividend is pending, so the reservation always covers the payment. |
 | **Locking in a score** after a lucky run (liquidating, paying out all cash, or moving everything into bonds). | Liquidated AGs are not ranked, whether the liquidation was voluntary or forced (§3.10). Paying out everything as dividends locks in at a zero rate and ends in a forced liquidation. Bonds are the accepted way to stop taking risk: they earn only the risk-free rate, and the AG stays ranked and can be overtaken (§3.5). |
 | **Depressing one's own mark to buy cheaply from house agents** (sell a few treasury shares at the bottom of the band, then buy back from the market maker and noise traders below book). | House agents price off BVPS, not the mark (§5.8); the mark needs `markMinVolumeBps` (default 50 bps = 500 shares for a new AG) per window; the issue fee and the trade fee make the self-dealing sales cost money; buying back below book from *players* is a legitimate trade. |
@@ -797,6 +826,7 @@ The complete list, with types and limits, is `WorldConfig` in `docs/openapi.yaml
 | `economics.minBondCents` | 100 000 | |
 | `economics.earlyRedemptionPenaltyBps` | 50 | |
 | `rules.maxStakeBps` | 2 500 | §3.9 rule 2 |
+| `rules.maxCrossHoldingBps` | 5 000 | §3.9 rule 2a: other AGs together hold at most 50 % of an AG; `maxCrossHoldingBps · (10 000 + maxMarkupBps) < (10 000 − maxTreasuryBps) · 10 000` (§3.4.2) |
 | `rules.maxTreasuryBps` | 1 000 | §3.6 |
 | `rules.maxIssueBpsPer7Days` | 1 000 | §3.6.2 |
 | `rules.orderCollarBps` | 5 000 | §3.9 rule 5 |
@@ -1477,7 +1507,8 @@ log is never rewritten.
 
 *Clarification:* `v` is also the engine's rules version: it changes whenever the engine would
 decide the same commands differently (version 2: the house agents of §5.8; version 3: holdings
-valued at the mark between a floor at or below book and a cap above it, §3.4.2), because a world's log
+valued at the mark between a floor at or below book and a cap above it, §3.4.2; version 4: the
+cross-holding limit, §3.9 rule 2a), because a world's log
 is replayed and its commands re-decided (`verify-world`, §5.9). The server refuses to load a world
 whose events carry another version, with a message naming both versions, instead of continuing it
 under different rules; such a world is run with the engine that created it. The decoder
@@ -1535,7 +1566,7 @@ Checked by `Invariants.check` after every step in tests (and see §10):
 | I5 | **Order accounting**: `0 ≤ filled < quantity` for every open order; every order in a book is open and in the state's order map, and vice versa. |
 | I6 | **Uncrossed books** during continuous phases: best bid < best ask. |
 | I7 | **Fills balance**: for every auction and trade, bought quantity = sold quantity; Σ fees of a step = the bank's fee income of that step. |
-| I8 | **Rules hold** for every non-house, non-bank holder: stake limit, treasury limit, minimum float, no two-sided orders per owner (per holder in sandboxes with `sameOwnerTrading`), no cross-holdings between AGs of the same owner (not in sandboxes with `sameOwnerTrading`, §3.9). Commands that could break them passively (retirements, liquidation distributions) check them explicitly (§3.6.3, §3.10). |
+| I8 | **Rules hold** for every non-house, non-bank holder: stake limit, cross-holding limit (the AGs holding an AG together, bids counted), treasury limit, minimum float, no two-sided orders per owner (per holder in sandboxes with `sameOwnerTrading`), no cross-holdings between AGs of the same owner (not in sandboxes with `sameOwnerTrading`, §3.9). Commands that could break them passively (retirements, liquidation distributions) check them explicitly (§3.6.3, §3.10). |
 | I9 | **Prices** of all orders and executions are valid on the tick grid; executions lie within the band in force. |
 | I10 | **Monotonic time and sequence**: `time` never decreases; `seq` increases by one per event. |
 | I11 | **Replay**: folding `apply` over the events of a step reproduces the state `step` returned (checked on random runs and stored fixtures). |
@@ -1543,7 +1574,9 @@ Checked by `Invariants.check` after every step in tests (and see §10):
 Proofs (Lean theorems) are written where they are cheap and valuable, starting with: the
 allocation of §4.5 allocates exactly `V` on each side and never more than an order's remaining
 quantity; `fee` is monotone; the clearing price lies in the band; `apply` of a `Fill` pair
-preserves I1 and I2. Everything else is covered by tests (§10).
+preserves I1 and I2; and, for the valuation (§3.4.2), that holdings are valued within the floor
+and the cap and that under the cross-holding limit the AGs' total NAV stays bounded across
+valuation points (`crossHoldings_bounded`). Everything else is covered by tests (§10).
 
 *Clarification:* the allocation theorem (`allocate_spec`) is about the implementation, not about
 the pro-rata rule. It proves that every executable order is listed once, that no order gets more
