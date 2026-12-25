@@ -46,7 +46,9 @@ def smallConfig (mode : MatchingMode) (sandbox : Bool) (seed : Nat) : WorldConfi
     -- below book, or at `min(mark, BVPS_prev)` (§3.4.2), independently of the fees
     rules := { maxOrderQty := 5000, liquidationNavBps := 3000, liquidationDays := 3,
                maxMarkdownBps := #[0, 2000, 10000][seed / 3 % 3]!,
-               maxMarkupBps := if seed / 3 % 3 == 2 then 0 else 1000 },
+               maxMarkupBps := if seed / 3 % 3 == 2 then 0 else 1000,
+               -- a lower cross-holding limit for even seeds, so that rule 2a binds more often
+               maxCrossHoldingBps := if seed % 2 == 0 then 3000 else 5000 },
     -- all house agents, with a market maker small enough for the random orders to move it to
     -- its daily loss limit and a noise flow light enough to leave the random orders' paths
     house := { turnSeconds := 300,
@@ -205,6 +207,8 @@ structure Coverage where
   crossedExtensions : Nat := 0
   selfTradeCancels : Nat := 0
   twoSidedRejections : Nat := 0
+  /-- Orders and retirements refused under the cross-holding limit (§3.9 rule 2a). -/
+  crossHoldingRejections : Nat := 0
   bondsBought : Nat := 0
   bondsMatured : Nat := 0
   bondsRedeemedEarly : Nat := 0
@@ -286,6 +290,8 @@ def runWorld (cfg : WorldConfig) (seed steps : Nat) : IO Coverage := do
       sim := s
     | .error r =>
       if r.code == .twoSidedOrders then cov := { cov with twoSidedRejections := cov.twoSidedRejections + 1 }
+      if r.code == .crossHoldingLimit then
+        cov := { cov with crossHoldingRejections := cov.crossHoldingRejections + 1 }
     if i % 97 == 0 then
       let enc := sim.s.encode
       match WorldState.decode enc with
@@ -319,6 +325,7 @@ def Coverage.add (a b : Coverage) : Coverage :=
     crossedExtensions := a.crossedExtensions + b.crossedExtensions,
     selfTradeCancels := a.selfTradeCancels + b.selfTradeCancels,
     twoSidedRejections := a.twoSidedRejections + b.twoSidedRejections,
+    crossHoldingRejections := a.crossHoldingRejections + b.crossHoldingRejections,
     bondsBought := a.bondsBought + b.bondsBought, bondsMatured := a.bondsMatured + b.bondsMatured,
     bondsRedeemedEarly := a.bondsRedeemedEarly + b.bondsRedeemedEarly,
     dividendsPaid := a.dividendsPaid + b.dividendsPaid, bankDividends := a.bankDividends + b.bankDividends,
@@ -375,6 +382,7 @@ def tests : List Test :=
       atLeast c.cashInLieu 5 "cash paid in lieu of shares"
       atLeast c.bankDividends 5 "dividends to the bank"
       atLeast c.fundamentalFills 5 "fills of the fundamental trader"
-      atLeast c.mmStops 1 "market-maker stops at the daily loss limit"]
+      atLeast c.mmStops 1 "market-maker stops at the daily loss limit"
+      atLeast c.crossHoldingRejections 20 "cross-holding rejections"]
 
 end AgoraTests.Property

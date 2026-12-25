@@ -239,7 +239,7 @@ def tests : List Test := [
     let sim ← sim.place (opensAt + 1) 1 "AAA" "AAA" .buy 6000 (some 1000) (owner := 1)
     sim.rejects (opensAt + 2) (agent 1 1) (placeCmd "AAA" "AAA" .buy 4001 (some 1000) (cid := "y")) .treasuryLimit
     let small : WorldConfig := { callConfig with economics := { startingCashCents := 1000000, initialShares := 1000 },
-                                                 rules := { maxTreasuryBps := 5000 } }
+                                                 rules := { maxTreasuryBps := 5000, maxCrossHoldingBps := 4000 } }
     let sim ← fourAGs small
     let sim ← sim.tick opensAt
     sim.rejects (opensAt + 1) (agent 1 1) (placeCmd "AAA" "AAA" .buy 1 (some 1000)) .minFloat,
