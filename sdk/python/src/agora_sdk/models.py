@@ -555,6 +555,7 @@ class RulesConfig(TypedDict):
     markWindowSeconds: NotRequired[int]
     markMinVolumeBps: NotRequired[int]
     maxMarkdownBps: NotRequired[int]
+    maxMarkupBps: NotRequired[int]
     liquidationNavBps: NotRequired[int]
     liquidationDays: NotRequired[int]
     agentsPerOwner: NotRequired[int]

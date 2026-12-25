@@ -45,6 +45,12 @@ def endingAt (cfg : WorldConfig) (e : Time) : WorldConfig :=
 def openFund : WorldConfig :=
   { callConfig with economics := { callConfig.economics with ipoReleaseBpsPerDay := 10000 } }
 
+/-- `callConfig` with the default valuation rules (§3.4.2: the mark, floored at book). -/
+def markToMarket : WorldConfig := { callConfig with rules := {} }
+
+/-- `callConfig` with holdings at the mark, floored 20 % below book. -/
+def floor20 : WorldConfig := { callConfig with rules := { maxMarkdownBps := 2000 } }
+
 /-! ## §3.4 Valuation -/
 
 def valuationTests : List Test := [
@@ -120,6 +126,160 @@ def valuationTests : List Test := [
     expectEq (comp sim "BBB").mark 950 "only the sale is in the window"
     expectEq (comp sim "AAA").nav (sim.cash "AAA" + 1400 * 950) "v = min(950, 1 000)"
     expectEq (comp sim "CCC").nav (sim.cash "CCC" + 600 * 950) "the buyer's holding too",
+  test "§3.4.2 by default a mark above book counts once the mark an hour ago reached it" do
+    let mut sim ← callWorld ["AAA", "BBB", "CCC"] markToMarket
+    sim ← sim.place (opensAt + minute) 1 "AAA" "BBB" .buy 2000 (some 1000)
+    sim ← sim.round 1
+    sim ← sim.ok (roundAt 1 + minute) admin (.freeze "ipo" "test")
+    -- more than an hour later, AAA sells 600 at 1 100 (above BBB's book value of 1 000)
+    sim ← sim.place (roundAt 8) 1 "AAA" "BBB" .sell 600 (some 1100)
+    sim ← sim.place (roundAt 8) 3 "CCC" "BBB" .buy 600 (some 1100)
+    sim ← sim.round 9
+    expectEq (comp sim "BBB").mark 1100 "only the sale is in the window"
+    expectEq (comp sim "BBB").bvpsPrev 1000 "BBB's book value"
+    expectEq (comp sim "AAA").nav (sim.cash "AAA" + 1400 * 1000)
+      "v = min(1 100, max(1 000, 1 000)): the mark an hour ago was at book"
+    -- an hour later the market still pays 1 100: now the mark counts
+    sim ← sim.place (roundAt 14) 1 "AAA" "BBB" .sell 600 (some 1100)
+    sim ← sim.place (roundAt 14) 3 "CCC" "BBB" .buy 600 (some 1100)
+    sim ← sim.round 16
+    expectEq (comp sim "BBB").mark 1100 "the mark"
+    expectEq (comp sim "BBB").markPrev 1100 "the mark an hour ago"
+    expectEq (comp sim "AAA").nav (sim.cash "AAA" + 800 * 1100) "v = min(1 100, 1 100, 1 100): at the mark"
+    expectEq (comp sim "CCC").nav (sim.cash "CCC" + 1200 * 1100) "the buyer's holding too"
+    -- the position view shows the same valuation price
+    let b := comp sim "BBB"
+    expectEq (sim.s.config.rules.valuationPrice b.mark b.markPrev b.bvpsPrev) 1100 "valuation price",
+  test "§3.12 a pump counts at most maxMarkupBps above book" do
+    let mut sim ← callWorld ["AAA", "BBB", "CCC"] markToMarket
+    sim ← sim.place (opensAt + minute) 1 "AAA" "BBB" .buy 2000 (some 1000)
+    sim ← sim.round 1
+    sim ← sim.ok (roundAt 1 + minute) admin (.freeze "ipo" "test")
+    -- AAA and CCC trade the minimum volume between them up the ±10 % band within an hour
+    for (r, p) in [(8, 1100), (9, 1200), (10, 1300)] do
+      sim ← sim.place (roundAt r + 2 * minute) 1 "AAA" "BBB" .sell 500 (some p)
+      sim ← sim.place (roundAt r + 2 * minute) 3 "CCC" "BBB" .buy 500 (some p)
+      sim ← sim.round (r + 1)
+    expectEq (comp sim "BBB").mark 1200 "the VWAP of the pumped hour"
+    expectEq (comp sim "CCC").nav (sim.cash "CCC" + 1500 * 1000)
+      "a single pumped hour does not count: the mark an hour ago was at book"
+    -- they keep the price at 1 300 for another hour
+    sim ← sim.place (roundAt 16) 1 "AAA" "BBB" .sell 500 (some 1300)
+    sim ← sim.place (roundAt 16) 3 "CCC" "BBB" .buy 500 (some 1300)
+    sim ← sim.round 18
+    expectEq (comp sim "BBB").mark 1300 "the mark"
+    expectEq (comp sim "BBB").markPrev 1200 "the mark an hour ago"
+    expectEq (comp sim "BBB").bvpsPrev 1000 "BBB's book value"
+    expectEq (comp sim "CCC").nav (sim.cash "CCC" + 2000 * 1100)
+      "v = min(1 300, max(1 200, 1 000), ⌊1 000 · 11 000 / 10 000⌋): the cap"
+    -- the mark stays without volume, and so does the capped valuation
+    sim ← sim.round 30
+    expectEq (comp sim "BBB").mark 1300 "a stale mark"
+    expectEq (comp sim "CCC").nav (sim.cash "CCC" + 2000 * 1100) "still capped",
+  test "§3.12 a single pumped auction in a thin market never counts above book" do
+    let mut sim ← callWorld ["AAA", "BBB", "CCC"] markToMarket
+    sim ← sim.place (opensAt + minute) 1 "AAA" "BBB" .buy 2000 (some 1000)
+    sim ← sim.round 1
+    sim ← sim.ok (roundAt 1 + minute) admin (.freeze "ipo" "test")
+    -- AAA sells CCC the minimum volume at 1 100 in one auction, and nothing trades afterwards
+    sim ← sim.place (roundAt 8) 1 "AAA" "BBB" .sell 500 (some 1100)
+    sim ← sim.place (roundAt 8) 3 "CCC" "BBB" .buy 500 (some 1100)
+    sim ← sim.round 9
+    expectEq (comp sim "BBB").mark 1100 "the pumped mark"
+    expectEq (comp sim "BBB").bvpsPrev 1000 "BBB's book value"
+    expectEq (comp sim "CCC").nav (sim.cash "CCC" + 500 * 1000) "the mark an hour ago was stale: at book"
+    -- for an hour the auction stays in the window, but the mark an hour ago before it was stale
+    for r in [15, 16] do
+      sim ← sim.round r
+      expectEq (comp sim "BBB").mark 1100 s!"round {r}: the mark"
+      expect ((comp sim "BBB").markPrev ≤ 1000) s!"round {r}: the mark an hour ago is at most book"
+      expectEq (comp sim "CCC").nav (sim.cash "CCC" + 500 * 1000) s!"round {r}: at book"
+    -- afterwards the mark is stale and keeps the mark an hour ago of the last time volume set it
+    sim ← sim.round 30
+    expectEq (comp sim "BBB").mark 1100 "a stale mark"
+    expect ((comp sim "BBB").markPrev ≤ 1000) "still at most book"
+    expectEq (comp sim "CCC").nav (sim.cash "CCC" + 500 * 1000) "still at book"
+    -- a second pumped auction more than an hour after the first: two windows with volume
+    sim ← sim.place (roundAt 30 + minute) 1 "AAA" "BBB" .sell 500 (some 1100)
+    sim ← sim.place (roundAt 30 + minute) 3 "CCC" "BBB" .buy 500 (some 1100)
+    sim ← sim.round 31
+    expectEq (comp sim "CCC").nav (sim.cash "CCC" + 1000 * 1000)
+      "the window an hour ago was stale: still at book"
+    sim ← sim.place (roundAt 37 + minute) 1 "AAA" "BBB" .sell 500 (some 1100)
+    sim ← sim.place (roundAt 37 + minute) 3 "CCC" "BBB" .buy 500 (some 1100)
+    sim ← sim.round 38
+    expectEq (comp sim "BBB").markPrev 1100 "the window an hour ago had volume"
+    expectEq (comp sim "CCC").nav (sim.cash "CCC" + 1500 * 1100) "now the mark counts, at the cap",
+  test "§3.12 continuous mode: a pump in the closing auction does not count at the day boundary" do
+    let mut sim ← Sim.create { continuousConfig with rules := {} }
+    sim ← sim.found (t0 - hour) 1 "AAA"
+    sim ← sim.found (t0 - hour) 2 "BBB"
+    sim ← sim.found (t0 - hour) 3 "CCC"
+    let m := continuousConfig.matching.continuous
+    let opensAt := t0 + m.openSecondOfDay * 1000
+    let closesAt := t0 + m.closeSecondOfDay * 1000
+    -- AAA buys 2 000 BBB from the founding fund in the opening auction
+    sim ← sim.place (opensAt - 2 * minute) 1 "AAA" "BBB" .buy 2000 (some 1000)
+    sim ← sim.tick (opensAt + hour)
+    expectEq (sim.pos "AAA" "BBB") 2000 "bought"
+    sim ← sim.ok (opensAt + hour) admin (.freeze "ipo" "test")
+    -- AAA and CCC trade 500 at 1 100 in the closing auction only
+    sim ← sim.place (closesAt - 2 * minute) 1 "AAA" "BBB" .sell 500 (some 1100)
+    sim ← sim.place (closesAt - 2 * minute) 3 "CCC" "BBB" .buy 500 (some 1100)
+    sim ← sim.tick (closesAt + hour)
+    expectEq (sim.pos "CCC" "BBB") 500 "traded in the closing auction"
+    expectEq (comp sim "BBB").mark 1100 "the pumped mark"
+    expectEq (comp sim "CCC").nav (sim.cash "CCC" + 500 * 1000) "the closing auction: at book"
+    -- the day boundary: the mark is stale and keeps the mark an hour ago of the closing auction
+    sim ← sim.tick (t0 + day + minute)
+    expectEq (sim.s.valuation.asOf) (t0 + day) "the day boundary"
+    expectEq (comp sim "BBB").mark 1100 "a stale mark"
+    expect ((comp sim "BBB").markPrev ≤ 1000) "the mark an hour ago is at most book"
+    expectEq (comp sim "CCC").nav (sim.cash "CCC" + 500 * 1000) "the day boundary: at book",
+  test "§3.4.2 by default a mark below book is valued at book" do
+    let mut sim ← callWorld ["AAA", "BBB", "CCC"] markToMarket
+    sim ← sim.place (opensAt + minute) 1 "AAA" "BBB" .buy 2000 (some 1000)
+    sim ← sim.round 1
+    sim ← sim.ok (roundAt 1 + minute) admin (.freeze "ipo" "test")
+    sim ← sim.place (roundAt 8) 1 "AAA" "BBB" .sell 600 (some 900)
+    sim ← sim.place (roundAt 8) 3 "CCC" "BBB" .buy 600 (some 900)
+    sim ← sim.round 9
+    expectEq (comp sim "BBB").mark 900 "the mark"
+    expectEq (comp sim "BBB").bvpsPrev 1000 "BBB's book value"
+    expectEq (comp sim "AAA").nav (sim.cash "AAA" + 1400 * 1000) "v = max(900, 1 000) = 1 000"
+    expectEq (comp sim "CCC").nav (sim.cash "CCC" + 600 * 1000) "the buyer's holding too",
+  test "§3.4.2 with a 20 % floor a mark more than 20 % below book is floored" do
+    let mut sim ← callWorld ["AAA", "BBB", "CCC"] floor20
+    sim ← sim.place (opensAt + minute) 1 "AAA" "BBB" .buy 2000 (some 1000)
+    sim ← sim.round 1
+    sim ← sim.ok (roundAt 1 + minute) admin (.freeze "ipo" "test")
+    -- a sale 10 % below book is within the floor: valued at the mark
+    sim ← sim.place (roundAt 8) 1 "AAA" "BBB" .sell 600 (some 900)
+    sim ← sim.place (roundAt 8) 3 "CCC" "BBB" .buy 600 (some 900)
+    sim ← sim.round 9
+    expectEq (comp sim "BBB").mark 900 "the mark"
+    expectEq (comp sim "AAA").nav (sim.cash "AAA" + 1400 * 900) "v = max(900, 800) = 900"
+    -- the call band (±10 % of the reference price) lets a dump go lower only step by step: 810,
+    -- then 750, 25 % below book, each more than an hour after the last
+    for (r, p) in [(17, 810), (26, 750)] do
+      sim ← sim.place (roundAt r) 1 "AAA" "BBB" .sell 600 (some p)
+      sim ← sim.place (roundAt r) 3 "CCC" "BBB" .buy 600 (some p)
+      sim ← sim.round (r + 1)
+    expectEq (comp sim "BBB").mark 750 "the mark is the market's"
+    expectEq (comp sim "BBB").bvpsPrev 1000 "BBB's book value"
+    expectEq (comp sim "AAA").nav (sim.cash "AAA" + 200 * 800) "v = max(750, ⌊1 000 · 8 000 / 10 000⌋)"
+    expectEq (comp sim "CCC").nav (sim.cash "CCC" + 1800 * 800) "the buyers' holding too",
+  test "§3.4.2 with maxMarkupBps = 0 and no floor, holdings are valued at the book value" do
+    let cfg := { markToMarket with rules := { maxMarkdownBps := 0, maxMarkupBps := 0 } }
+    let mut sim ← callWorld ["AAA", "BBB", "CCC"] cfg
+    sim ← sim.place (opensAt + minute) 1 "AAA" "BBB" .buy 2000 (some 1000)
+    sim ← sim.round 1
+    sim ← sim.ok (roundAt 1 + minute) admin (.freeze "ipo" "test")
+    sim ← sim.place (roundAt 8) 1 "AAA" "BBB" .sell 600 (some 1100)
+    sim ← sim.place (roundAt 8) 3 "CCC" "BBB" .buy 600 (some 1100)
+    sim ← sim.round 9
+    expectEq (comp sim "BBB").mark 1100 "the mark"
+    expectEq (comp sim "AAA").nav (sim.cash "AAA" + 1400 * 1000) "v = BVPS_prev, the mark does not count",
   test "§3.4.2 treasury shares count 0 in the issuer's NAV" do
     let mut sim ← callWorld ["AAA"]
     sim ← sim.ok (opensAt + minute) (agent 1) (.issueShares "AAA" 5000)

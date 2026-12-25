@@ -90,6 +90,13 @@ structure Company where
   status : CompanyStatus := .active
   disqualified : Bool := false
   mark : Nat
+  /-- The mark an hour ago that the last valuation point used (§3.4.2, `Valuation.markPrevOf`):
+  above book value, holdings are valued at most at the lower of `mark` and `markPrev`. `0` if it
+  does not count (a mark not set by volume), which values them at most at book. -/
+  markPrev : Nat
+  /-- `(time, mark, set by volume)` of the valuation points of the trailing `markWindowSeconds` and
+  of the last one before them, oldest first (§3.4.2), from which the next `markPrev` is taken. -/
+  markHistory : Array (Time × Nat × Bool) := #[]
   bvpsPrev : Int
   /-- NAV at the last valuation point (§3.4.2). -/
   nav : Int
@@ -121,6 +128,10 @@ structure HoldingsNotice where
 structure CompanyValuation where
   symbol : Symbol
   mark : Nat
+  /-- Whether volume set the mark in its window (§3.4.1), rather than it being the stored mark. -/
+  markSet : Bool := false
+  /-- The mark an hour ago that this valuation point used (§3.4.2, `Valuation.markPrevOf`). -/
+  markPrev : Nat := 0
   bvps : Int
   nav : Int
   score : Int

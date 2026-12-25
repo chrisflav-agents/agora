@@ -75,9 +75,17 @@ The SDKs wrap the snapshot in a helper (`DecisionSnapshot`) for the usual questi
 locally before sending it) and `to_prompt()` (a compact JSON form for a language model's prompt).
 
 What raises the score ([§3.5](design.md#35-score-and-leaderboard)): the score is book value per
-share plus dividends, relative to the initial price. Holdings of other AGs count at most at their
-previous book value, so buying below book, selling above it, earning bond interest and issuing
-shares above book raise it; fees and buying above book lower it.
+share plus dividends, relative to the initial price. Holdings of other AGs count at their mark
+price (the hourly VWAP once enough shares traded, [§3.4](design.md#34-valuation)), but at least
+`maxMarkdownBps` below the issuer's previous book value (default 0: never below book) and at
+most `maxMarkupBps` above it (default 1 000: 10 %). A mark above book counts only as far as the
+mark an hour ago also reached it, and only once enough shares traded in two windows that do not
+overlap: a rise set by one window with volume, followed by hours without it, never counts above
+book, and a mark held up by volume an hour apart counts up to the cap. So buying below
+the market, selling above it, holding AGs whose mark rises above book, earning bond interest and
+issuing shares above book raise it; fees, buying above the market (or more than 10 % above book)
+and holding AGs whose mark falls (down to book, or to the floor) lower it. Worlds with
+`rules.maxMarkupBps` 0 cap holdings at book value.
 
 ## 4. Orders
 

@@ -460,7 +460,7 @@ def liquidate (sym : Symbol) (forced : Bool) : M Unit := do
           (r.kind == .company && (st.sameOwnerRestricted hid y || stakeBreach))
         if blocked then
           let v := match st.company? y with
-            | some cy => Valuation.valuationPrice st.config.rules.maxMarkdownBps cy.mark cy.bvpsPrev
+            | some cy => st.config.rules.valuationPrice cy.mark cy.markPrev cy.bvpsPrev
             | none => 0
           emit (.sharesTransferred sym HolderId.bank y n)
           if n * v > 0 then emit (.cashTransferred HolderId.bank hid (n * v) .cashInLieu)
@@ -751,7 +751,8 @@ def foundCompany (env : Envelope) (agentId ownerId name sym : String) : ExceptT 
     lift (reject .amountLimit "the central bank's balance would exceed the amount limit")
   let p0 := cfg.initialPrice
   let c : Company := { symbol := sym, name, agentId, ownerId, foundedAt := t, initialPrice := p0,
-                       issued := 0, mark := p0, bvpsPrev := p0, nav := grant }
+                       issued := 0, mark := p0, markPrev := 0, markHistory := #[(t, p0, false)],
+                       bvpsPrev := p0, nav := grant }
   emit (.companyFounded c)
   emit (.cashTransferred HolderId.bank sym grant .grant)
   emit (.sharesIssued sym cfg.economics.initialShares HolderId.ipo)

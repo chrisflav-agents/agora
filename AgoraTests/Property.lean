@@ -42,9 +42,11 @@ def smallConfig (mode : MatchingMode) (sandbox : Bool) (seed : Nat) : WorldConfi
     economics := { startingCashCents := 10000000, initialShares := 10000, ipoReleaseBpsPerDay := 2000,
                    orderFeeCents := if seed % 3 == 0 then 5 else 0 },
     -- a high liquidation floor, so that AGs that pay out their cash are force-liquidated
-    -- odd seeds value holdings at book (the default), even seeds at the mark below book (§3.4.2)
+    -- holdings valued by the default rule (floor at book, cap 10 % above), with a floor 20 %
+    -- below book, or at `min(mark, BVPS_prev)` (§3.4.2), independently of the fees
     rules := { maxOrderQty := 5000, liquidationNavBps := 3000, liquidationDays := 3,
-               maxMarkdownBps := if seed % 2 == 0 then 10000 else 0 },
+               maxMarkdownBps := #[0, 2000, 10000][seed / 3 % 3]!,
+               maxMarkupBps := if seed / 3 % 3 == 2 then 0 else 1000 },
     -- all house agents, with a market maker small enough for the random orders to move it to
     -- its daily loss limit and a noise flow light enough to leave the random orders' paths
     house := { turnSeconds := 300,

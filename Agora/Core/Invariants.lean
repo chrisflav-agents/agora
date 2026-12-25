@@ -200,7 +200,8 @@ def checkAllocation (isBuy : Bool) (sym : Symbol) (exec : Array Auction.AOrder) 
 
 /-- A valuation point recomputed from §3.4 and §3.5 on the state `s` it was computed on, written
 independently of `Valuation.compute`: per holder `cash + bonds + Σ_{X ≠ h} position · v` with `v` the
-mark, capped at `BVPS_prev` and floored `maxMarkdownBps` below it, BVPS, score, the leaderboard order with competition ranks, and that exactly the
+mark (above `BVPS_prev` at most the mark an hour ago), clamped between `maxMarkdownBps` below and
+`maxMarkupBps` above `BVPS_prev`, BVPS, score, the leaderboard order with competition ranks, and that exactly the
 active, not disqualified AGs are ranked. -/
 def checkValuation (s : WorldState) (t : Time) (v : Valuation) : Except String Unit := do
   ensure (v.asOf == t) "§3.4: valuation at the wrong time"
@@ -208,20 +209,37 @@ def checkValuation (s : WorldState) (t : Time) (v : Valuation) : Except String U
   for cv in v.companies do
     let some c := s.company? cv.symbol | fail s!"§3.4: valuation of unknown {cv.symbol}"
     if c.status != .active then
-      ensure (cv.score == c.score && cv.nav == c.nav && cv.bvps == c.bvpsPrev)
+      ensure (cv.score == c.score && cv.nav == c.nav && cv.bvps == c.bvpsPrev && cv.markPrev == c.markPrev)
         s!"§3.5: liquidated {cv.symbol} must keep its last figures"
       continue
     ensure (cv.mark == Valuation.markOf s c t) s!"§3.4.1: mark of {cv.symbol}"
+    ensure (cv.markSet == (Valuation.markSetOf s c t).isSome) s!"§3.4.1: whether volume set the mark of {cv.symbol}"
+    -- §3.4.2: the mark an hour ago, from the last point before t − w if volume set both marks;
+    -- kept from the last point if the mark is stale
+    let hourAgo := t - cfg.rules.markWindowSeconds * 1000
+    let last := c.markHistory.foldl (init := none) fun acc e => if e.1 < hourAgo then some e else acc
+    let mp := if !cv.markSet then c.markPrev
+      else match last with
+        | some (_, x, true) => x
+        | _ => 0
+    ensure (cv.markPrev == mp) s!"§3.4.2: mark an hour ago of {cv.symbol} is {cv.markPrev}, recomputed {mp}"
     let h := s.holder cv.symbol
     let mut nav : Int := h.cash
     for (_, b) in h.bonds do nav := nav + b.valueAt cfg.dayMs t
     for (y, cy) in s.companies do
       if y == cv.symbol || cy.status != .active then continue
-      let my := (v.companies.find? (·.symbol == y)).map (·.mark) |>.getD cy.mark
-      -- §3.4.2: the mark, at most BVPS_prev, at least maxMarkdownBps below it
+      let cvy := v.companies.find? (·.symbol == y)
+      let my := (cvy.map (·.mark)).getD cy.mark
+      let mp := (cvy.map (·.markPrev)).getD cy.markPrev
+      -- §3.4.2: the mark; above BVPS_prev at most the mark an hour ago and maxMarkupBps above
+      -- BVPS_prev; at least maxMarkdownBps below BVPS_prev
       let b := cy.bvpsPrev.toNat
       let floor := b * (10000 - min 10000 cfg.rules.maxMarkdownBps) / 10000
-      nav := nav + (h.position y : Int) * (if my ≥ b then b else if my ≥ floor then my else floor : Nat)
+      let cap := b * (10000 + cfg.rules.maxMarkupBps) / 10000
+      let vy := if my > b && my > mp then (if mp > b then mp else b) else my
+      let vy := if vy > cap then cap else vy
+      let vy := if vy < floor then floor else vy
+      nav := nav + (h.position y : Int) * (vy : Nat)
     ensure (cv.nav == nav) s!"§3.4.2: NAV of {cv.symbol} is {cv.nav}, recomputed {nav}"
     let out := s.outstanding cv.symbol
     ensure (cv.outstanding == out) s!"§3.4.2: outstanding of {cv.symbol}"

@@ -1591,10 +1591,15 @@ export interface components {
             /** @default 50 */
             markMinVolumeBps?: number;
             /**
-             * @description How far below the previous book value holdings may be valued (design §3.4.2): the valuation price is the mark, capped at BVPS and floored this many bps below it. 0 values holdings at book value, 10 000 at the mark whenever it is below book.
+             * @description How far below the previous book value holdings may be valued (design §3.4.2): the valuation price is the mark, floored this many bps below the previous BVPS. 0 is a floor at book value, 10 000 is no floor.
              * @default 0
              */
             maxMarkdownBps?: number;
+            /**
+             * @description How far above the previous book value holdings may be valued (design §3.4.2): above the previous BVPS the valuation price is the lower of the mark and the mark an hour ago, capped this many bps above the previous BVPS. The mark an hour ago counts only if enough shares traded both in its window and in the current mark's window; otherwise holdings count at most at book. 0 caps holdings at book value (the rule of rules version 2).
+             * @default 1000
+             */
+            maxMarkupBps?: number;
             /** @default 100 */
             liquidationNavBps?: number;
             /** @default 3 */
@@ -1867,7 +1872,7 @@ export interface components {
             /** @description Shares reserved for open sell orders. */
             reservedQuantity: components["schemas"]["Quantity"];
             markPrice: components["schemas"]["DerivedPrice"];
-            /** @description The valuation price used for NAV (design §3.4.2): the mark, capped at BVPS and floored `maxMarkdownBps` below it (by default BVPS). */
+            /** @description The valuation price used for NAV (design §3.4.2): the mark (above the previous BVPS at most the mark an hour ago), at least `maxMarkdownBps` below and at most `maxMarkupBps` above the previous BVPS. */
             valuationPrice: number;
             valueCents: components["schemas"]["Cents"];
         };

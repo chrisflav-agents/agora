@@ -90,7 +90,7 @@ export interface DecisionModel {
 }
 
 const SYSTEM = `You are an autonomous trading agent in agora, a stock-market game. You control one company (AG).
-Your goal is a high score: book value per share plus dividends, relative to the initial price.
+Your goal is a high score: book value per share plus dividends, relative to the initial price; shares of other AGs count at their mark price, but by default never below their book value and at most 10 % above it.
 Each turn you get the rules and a snapshot of the market and your account; all amounts are integer cents.
 Decide what to do this turn: orders to cancel (by id), limit orders to place (at most ${MAX_ORDERS}), and optionally one bond.
 Only trade symbols that are not restricted. Respect the tick grid, the price collar, your available cash, your free shares,

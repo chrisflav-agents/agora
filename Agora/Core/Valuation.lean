@@ -5,7 +5,9 @@ import Agora.Core.Bonds
 # Valuation, score and leaderboard (docs/design.md §3.4, §3.5)
 
 `Valuation.compute` is one pass over the holders, as §3.4.2 describes: new marks from the
-executions of the trailing window (§3.4.1), the valuation price `v X = min(mark X, BVPS_prev X)`,
+executions of the trailing window (§3.4.1), the valuation price
+`v X = max(floor X, min(mark X, max(markPrev X, BVPS_prev X), cap X))` with the floor
+`maxMarkdownBps` below and the cap `maxMarkupBps` above `BVPS_prev X`,
 every holder's NAV, every AG's BVPS and score, then the leaderboard, the owner table and the house
 table. It reads the state only; the engine records the result in a `ValuationComputed` event.
 
@@ -20,26 +22,73 @@ open Std
 
 namespace Valuation
 
-/-- The mark price of AG `c` at world time `t` (§3.4.1): the VWAP of the executions in the
-trailing `markWindowSeconds`, rounded down, if their volume reaches
-`⌈outstanding · markMinVolumeBps / 10 000⌉` (and is not zero); the stored mark otherwise. The
-executions and the stored mark are already ex-dividend adjusted (§3.6.1). -/
-def markOf (s : WorldState) (c : Company) (t : Time) : Nat :=
+/-- The mark price of AG `c` at world time `t` if the trailing window sets it by volume
+(§3.4.1): the VWAP of the executions in the trailing `markWindowSeconds`, rounded down, if their
+volume reaches `⌈outstanding · markMinVolumeBps / 10 000⌉` (and is not zero); `none` otherwise. The
+executions are already ex-dividend adjusted (§3.6.1). -/
+def markSetOf (s : WorldState) (c : Company) (t : Time) : Option Nat :=
   match s.instrument? c.symbol with
-  | none => c.mark
+  | none => none
   | some inst =>
     let w : Int := s.config.rules.markWindowSeconds * 1000
     let (q, pq) := inst.executions.foldl (init := (0, 0)) fun (q, pq) e =>
       if e.time ≥ t - w && e.time ≤ t then (q + e.qty, pq + e.price * e.qty) else (q, pq)
     let need := ceilDiv (s.outstanding c.symbol * s.config.rules.markMinVolumeBps) 10000
-    if q > 0 && q ≥ need then pq / q else c.mark
+    if q > 0 && q ≥ need then some (pq / q) else none
 
-/-- The valuation price (§3.4.2): the mark, capped at the previous book value and floored at
-`maxMarkdownBps` below it, `v X = min(BVPS_prev X, max(mark X, ⌊BVPS_prev X · (10 000 −
-maxMarkdownBps) / 10 000⌋))`. With `maxMarkdownBps = 10 000` it is `min(mark X, BVPS_prev X)`. -/
-def valuationPrice (maxMarkdownBps : Nat) (mark : Nat) (bvpsPrev : Int) : Nat :=
+/-- The mark price of AG `c` at world time `t` (§3.4.1): the mark set by volume (`markSetOf`), the
+stored mark otherwise (a stale mark, also ex-dividend adjusted). -/
+def markOf (s : WorldState) (c : Company) (t : Time) : Nat :=
+  (markSetOf s c t).getD c.mark
+
+/-- The mark an hour ago as it counts above book value (§3.4.2): the mark of the last valuation
+point before `t` (strictly) if volume set it in that point's window, and `0` if the mark of that
+point was stale or there is none. `0` counts as the previous book value, since `v` uses
+`max(markPrev, BVPS_prev)`. -/
+def markBefore (history : Array (Time × Nat × Bool)) (t : Time) : Nat :=
+  match (history.filter (·.1 < t)).back? with
+  | some (_, x, true) => x
+  | _ => 0
+
+/-- The mark history after a valuation point at `t` with mark `m`, set by volume or not: the point
+appended, and the points before `t − w` dropped except for the last of them. -/
+def pushMark (history : Array (Time × Nat × Bool)) (t : Time) (m : Nat) (set : Bool) (w : Int) :
+    Array (Time × Nat × Bool) :=
+  let h := history.push (t, m, set)
+  let old := (h.filter (·.1 < t - w)).size
+  if old ≤ 1 then h else h.extract (old - 1) h.size
+
+/-- The mark an hour ago of AG `c` for a valuation point at `t` (§3.4.2). If volume sets the mark
+at `t`, it is `markBefore` of the history at `t − markWindowSeconds`: the window of that earlier
+point ends before the window of the mark at `t` starts, so both windows must have been traded. If
+the mark at `t` is stale, the one of the last valuation point is kept, which was taken when volume
+last set the mark: a stale mark counts above book only as far as it did when it was set. -/
+def markPrevOf (s : WorldState) (c : Company) (t : Time) : Nat :=
+  match markSetOf s c t with
+  | some _ => markBefore c.markHistory (t - s.config.rules.markWindowSeconds * 1000)
+  | none => c.markPrev
+
+/-- The markdown floor (§3.4.2): `⌊BVPS_prev · (10 000 − maxMarkdownBps) / 10 000⌋`, the lowest
+valuation price of a share whose issuer had the book value `b` at the previous valuation point. -/
+def markdownFloor (maxMarkdownBps : Nat) (b : Nat) : Nat :=
+  b * (10000 - min 10000 maxMarkdownBps) / 10000
+
+/-- The markup cap (§3.4.2): `⌊BVPS_prev · (10 000 + maxMarkupBps) / 10 000⌋`, the highest
+valuation price of a share whose issuer had the book value `b` at the previous valuation point. -/
+def markupCap (maxMarkupBps : Nat) (b : Nat) : Nat :=
+  b * (10000 + maxMarkupBps) / 10000
+
+/-- The valuation price (§3.4.2): the mark, of which the part above the previous book value counts
+only as far as the mark an hour ago (`markPrev`, `markPrevOf`) also reached it, clamped between the
+floor `maxMarkdownBps` below and the cap `maxMarkupBps` above the previous book value,
+`v X = max(floor X, min(mark X, max(markPrev X, BVPS_prev X), cap X))`. `markPrev` counts only if
+volume set the mark both in its window and in the window of the current mark, which do not
+overlap; otherwise it is `0`, and `v X ≤ max(floor X, BVPS_prev X)`. So a mark above book counts
+only after two windows with enough volume, and never more than `maxMarkupBps` above book. With `maxMarkupBps = 0`
+this is the rule of rules version 2 and before, `min(BVPS_prev X, max(mark X, floor X))`. -/
+def valuationPrice (maxMarkdownBps maxMarkupBps : Nat) (mark markPrev : Nat) (bvpsPrev : Int) : Nat :=
   let b := bvpsPrev.toNat
-  min (max mark (b * (10000 - min 10000 maxMarkdownBps) / 10000)) b
+  max (markdownFloor maxMarkdownBps b) (min (min mark (max markPrev b)) (markupCap maxMarkupBps b))
 
 /-- `⌊(BVPS + cumulativeDividendsPerShare) · 10 000 / P₀⌋` in bps (§3.5). -/
 def score (bvps : Int) (cumDividendsPerShare : Nat) (initialPrice : Nat) : Int :=
@@ -100,6 +149,11 @@ def holdingsNotices (s : WorldState) : TreeMap Symbol (Array HoldingsNotice) := 
 
 end Valuation
 
+/-- The valuation price under the world's rules (§3.4.2), from the mark, the mark an hour ago and
+the previous book value. -/
+def RulesConfig.valuationPrice (r : RulesConfig) (mark markPrev : Nat) (bvpsPrev : Int) : Nat :=
+  Valuation.valuationPrice r.maxMarkdownBps r.maxMarkupBps mark markPrev bvpsPrev
+
 namespace Holder
 
 /-- The value of a holder's shares of other AGs, each at its valuation price; treasury shares
@@ -116,11 +170,11 @@ end Holder
 
 namespace Valuation
 
-/-- The valuation prices of the listed AGs at `t`: `min(new mark, BVPS_prev)`. -/
+/-- The valuation prices of the listed AGs at `t`, from the new marks (§3.4.2). -/
 def prices (s : WorldState) (t : Time) : TreeMap Symbol Nat :=
   s.companies.foldl (init := {}) fun m sym c =>
     if c.status == .active then
-      m.insert sym (valuationPrice s.config.rules.maxMarkdownBps (markOf s c t) c.bvpsPrev)
+      m.insert sym (s.config.rules.valuationPrice (markOf s c t) (markPrevOf s c t) c.bvpsPrev)
     else m
 
 /-- A valuation point at world time `t` (§3.4): one pass over the holders with the previous
@@ -138,11 +192,12 @@ def compute (s : WorldState) (t : Time) (final : Bool) : Valuation := Id.run do
         let nav := (s.holder sym).navAt d t price
         let out := s.outstanding sym
         let bvps : Int := if out = 0 then 0 else nav / out
-        pure { symbol := sym, mark := markOf s c t, bvps, nav,
+        pure { symbol := sym, mark := markOf s c t, markSet := (markSetOf s c t).isSome,
+               markPrev := markPrevOf s c t, bvps, nav,
                score := score bvps c.cumDividendsPerShare c.initialPrice, outstanding := out,
                notices := ns.getD sym #[] }
       else
-        pure { symbol := sym, mark := c.mark, bvps := c.bvpsPrev, nav := c.nav, score := c.score,
+        pure { symbol := sym, mark := c.mark, markPrev := c.markPrev, bvps := c.bvpsPrev, nav := c.nav, score := c.score,
                outstanding := 0 }
     companies := companies.push cv
     entries := entries.push
