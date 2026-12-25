@@ -3008,13 +3008,16 @@ components:
           minimum: 0
           maximum: 10000
           default: 0
-        valuationCapAtBook:
+        maxMarkupBps:
           description: >-
-            Whether the valuation price is also capped at the previous BVPS (design §3.4.2), the
-            rule of rules version 2 and before. With the cap and `maxMarkdownBps` 0 holdings are
-            valued at book value.
-          type: boolean
-          default: false
+            How far above the previous book value holdings may be valued (design §3.4.2): above
+            the previous BVPS the valuation price is the lower of the mark and the mark an hour
+            ago, capped this many bps above the previous BVPS. 0 caps holdings at book value (the
+            rule of rules version 2).
+          type: integer
+          minimum: 0
+          maximum: 10000
+          default: 1000
         liquidationNavBps: { type: integer, minimum: 0, maximum: 10000, default: 100 }
         liquidationDays: { type: integer, minimum: 1, maximum: 365, default: 3 }
         agentsPerOwner: { type: integer, minimum: 1, maximum: 100, default: 3 }
@@ -3423,7 +3426,7 @@ components:
           allOf: [{ $ref: "#/components/schemas/Quantity" }]
         markPrice: { $ref: "#/components/schemas/DerivedPrice" }
         valuationPrice:
-          description: "The valuation price used for NAV (design §3.4.2): the mark, floored `maxMarkdownBps` below the previous BVPS (and capped at it if `valuationCapAtBook` is set)."
+          description: "The valuation price used for NAV (design §3.4.2): the mark (above the previous BVPS at most the mark an hour ago), at least `maxMarkdownBps` below and at most `maxMarkupBps` above the previous BVPS."
           type: integer
           minimum: 0
         valueCents: { $ref: "#/components/schemas/Cents" }

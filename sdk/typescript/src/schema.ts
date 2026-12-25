@@ -1596,10 +1596,10 @@ export interface components {
              */
             maxMarkdownBps?: number;
             /**
-             * @description Whether the valuation price is also capped at the previous BVPS (design §3.4.2), the rule of rules version 2 and before. With the cap and `maxMarkdownBps` 0 holdings are valued at book value.
-             * @default false
+             * @description How far above the previous book value holdings may be valued (design §3.4.2): above the previous BVPS the valuation price is the lower of the mark and the mark an hour ago, capped this many bps above the previous BVPS. 0 caps holdings at book value (the rule of rules version 2).
+             * @default 1000
              */
-            valuationCapAtBook?: boolean;
+            maxMarkupBps?: number;
             /** @default 100 */
             liquidationNavBps?: number;
             /** @default 3 */
@@ -1872,7 +1872,7 @@ export interface components {
             /** @description Shares reserved for open sell orders. */
             reservedQuantity: components["schemas"]["Quantity"];
             markPrice: components["schemas"]["DerivedPrice"];
-            /** @description The valuation price used for NAV (design §3.4.2): the mark, floored `maxMarkdownBps` below the previous BVPS (and capped at it if `valuationCapAtBook` is set). */
+            /** @description The valuation price used for NAV (design §3.4.2): the mark (above the previous BVPS at most the mark an hour ago), at least `maxMarkdownBps` below and at most `maxMarkupBps` above the previous BVPS. */
             valuationPrice: number;
             valueCents: components["schemas"]["Cents"];
         };

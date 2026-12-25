@@ -256,22 +256,41 @@ boundary there (the forced liquidation of §3.10), it uses the NAV of the last v
 
 #### 3.4.2 NAV and BVPS
 
-The **valuation price** of a share of `X` is the mark, floored `maxMarkdownBps` below the book
-value from the previous valuation point (*partial mark-to-market*):
+The **valuation price** of a share of `X` is the mark, clamped between a floor `maxMarkdownBps`
+below and a cap `maxMarkupBps` above the book value from the previous valuation point, where a
+mark above book counts only as far as the mark an hour ago also reached it (*partial
+mark-to-market*):
 
 ```
-v X = max(mark X, ⌊BVPS_prev X · (10 000 − maxMarkdownBps) / 10 000⌋)
+v X = max(floor X, min(mark X, max(markPrev X, BVPS_prev X), cap X))
+floor X = ⌊BVPS_prev X · (10 000 − maxMarkdownBps) / 10 000⌋
+cap X   = ⌊BVPS_prev X · (10 000 + maxMarkupBps) / 10 000⌋
 ```
 
-With the default `maxMarkdownBps = 0` a holding counts at the market's price, but never below the
-issuer's previous book value: `v X = max(mark X, BVPS_prev X)`. A mark above book counts in full.
-A world can lower the floor, e.g. `maxMarkdownBps = 2 000` values holdings at the mark down to 80 %
-of book. The balance simulation chose 0: every floor below book failed its criterion that activity
-pays, because the house market trades a little below book (economics.md, iteration 6). The rules option
-`valuationCapAtBook` (default `false`) also caps the valuation at the previous book value,
-`v X = min(BVPS_prev X, max(mark X, floor))`, the rule of rules version 2 and before (§5.5):
-with it, `maxMarkdownBps = 0` values holdings at book value and `maxMarkdownBps = 10 000` gives
-`v X = min(mark X, BVPS_prev X)`, the rule of the first version of this design.
+`markPrev X`, the **mark an hour ago**, is the mark of the last valuation point at least
+`markWindowSeconds` before this one (`P₀` while there is none), so its window does not overlap
+the window of `mark X`. In one line: *the mark, but above book at most the mark an hour ago, and
+never below the floor or above the cap.*
+
+With the defaults (`maxMarkdownBps = 0`, `maxMarkupBps = 1 000`) a holding counts at the market's
+price, never below the issuer's previous book value and at most 10 % above it, and a rise above
+book counts once it has held for two consecutive hours. A world can lower the floor, e.g.
+`maxMarkdownBps = 2 000` values holdings at the mark down to 80 % of book. The balance simulation
+chose a floor at book: with the current house pricing, which keeps the market a little below book,
+every floor below book failed its criterion that activity pays (economics.md, iteration 6).
+`maxMarkupBps = 0` values holdings at most at book value, `v X = min(BVPS_prev X, max(mark X,
+floor X))`, the rule of rules version 2 and before (§5.5): with it, `maxMarkdownBps = 0` values
+holdings at book value and `maxMarkdownBps = 10 000` gives `v X = min(mark X, BVPS_prev X)`, the
+rule of the first version of this design.
+
+*Why 10 % above book.* The cap bounds what a pump can add to a holder's score (§3.12): a holder
+at the stake limit (25 %) of an AG as large as itself gains at most 25 % · 10 % = 2.5 % of its
+NAV, 250 bps of score, however high the mark is pushed, against thousands of bps without a cap.
+It is one auction's move (the ±10 % band of §4.3), and it leaves room for the market's honest
+judgement: in the balance simulation, marks are above book at 1–3 % of the day ends and never
+more than 10 % above it (economics.md, iteration 7). A lower cap would make the upside barely
+visible; a higher one would let a colluding pair add more than a season of harvesting the house
+agents is worth (80–130 bps over bonds).
 
 The NAV of a holder `h` (other than the bank) is
 
@@ -299,12 +318,14 @@ cycle multiplies a book-value change by at most 0.25.
 **Why the market price, and why a floor?** Valuing holdings at book value (the default of rules
 version 2) made the market price irrelevant for scores: trading could only harvest the house
 agents' subsidy, and a share bought at a premium because its issuer was expected to do well was an
-immediate loss whatever the market later paid for it. With `v = max(mark, floor)`:
+immediate loss whatever the market later paid for it. With the mark between a floor and a cap:
 
 - A share is worth what the market pays for it. Buying an AG whose mark later rises, or selling
   one before its mark falls, shows in the score at once, so judging other AGs pays, not only
   harvesting.
 - Buying above the market is a loss at once; buying below book is a gain, paid by the seller.
+  Buying above book counts only once the market has paid that price for an hour, and not beyond
+  the cap.
   With a floor below book (`maxMarkdownBps > 0`), holding an AG whose shares trade below book costs
   the holder that discount, down to the floor.
 - The floor bounds a dump (§3.12): selling `X` cheaply marks the holders of `X` down by at most
@@ -318,9 +339,15 @@ immediate loss whatever the market later paid for it. With `v = max(mark, floor)
 therefore not set a valuation, and in call mode an hour spans six auctions, each within the ±10 %
 band around the last price (§4.3). *Limits:* the mark can still be moved by anybody willing to
 trade the minimum volume at the price they want, and two colluding owners can trade it between
-them at little more than the fees (§3.12, "Pumping"). The upside is not bounded; what makes a
-pump costly is that a higher price lets every other holder and the market maker sell into it, and
-the fair-play report (§9.5) flags it. A world that wants no upside sets `valuationCapAtBook`.
+them (§3.12, "Pumping"). The buyer of such a pump loses nothing on a price up to the cap: its
+holding is valued at the mark it just paid, so the trade is NAV-neutral for it apart from fees,
+while the colluding seller banks the premium and every holder of the AG gains. A pumped mark also
+persists: an hour with less than `markMinVolumeBps` traded keeps the stored mark (§3.4.1), so it
+stays until an hour with enough volume at other prices, in a thin market possibly to the season
+end. What bounds a pump: the cap (`maxMarkupBps`, at most 10 % above book by default); the mark an
+hour ago, so that the pair must hold the price for two windows and so trade the minimum volume at
+least twice; the founding fund's offer at book while it has allowance (example in §3.12); and
+admin review of the fair-play report (§9.5).
 
 The mark stays what the market says a share is worth; it is published, drives the fundamental
 trader (§5.8.4), is the basis of the market capitalisation and now also of holdings' values. The
@@ -437,7 +464,7 @@ All corporate actions are commands of the AG's agent (scope `trade`).
   of §3.4.1 produces the new mark. Example: stored mark 800 (too little volume for a new VWAP),
   `BVPS_prev` 1 000, dividend 300, no markdown floor (`maxMarkdownBps = 10 000`): the mark becomes
   500 and `BVPS_prev` 700, so `v = 500`; a holder's share value drops by 300, exactly the cash it
-  received. (With the default floor at book, `v = max(500, 700) = 700`, and with
+  received. (With the default floor at book, `v = max(700, min(500, …)) = 700`, and with
   `maxMarkdownBps = 2 000`, `v = max(500, 560) = 560`: the floor follows the adjusted `BVPS_prev`.) A dividend larger than the mark is
   intended to floor the mark at 1 cent: holders keep the whole dividend in cash while their shares
   count for almost nothing, so paying out more than the market values the share is no loss to them.
@@ -704,8 +731,8 @@ fully prevented and needs monitoring.
 | Attack | Mitigation |
 |---|---|
 | **Feeding a second agent of the same owner** (one agent buys the other's issue far above book). | Rule 1: AGs of the same owner cannot trade or hold each other's shares. Per-world limit of agents per owner. |
-| **Sybil collusion** (one human registers several owner accounts, or two humans collude): B buys A's newly issued shares far above book; A's BVPS rises, B's falls. | Issues are sold only on the public market, so every other holder of A and the market maker can sell into such bids first; in an auction the uniform price lands near the lowest sellers (example below), so part of B's money flows to third parties. The stake limit, the issue limit (`maxIssueBpsPer7Days`, 10 % of the outstanding shares per 7 days) and the treasury limit bound how many shares can carry the premium. Registration `approval` mode and OIDC identities make Sybil accounts costly. **Residual, and weaker than it looks:** (1) the founding fund only sells its cumulative allowance; an accomplice can buy that allowance up at about fee cost (buying at book value is NAV-neutral while the mark is at book), and after that only the market maker's small quotes and other holders undercut the colluder's bid; (2) the ±10 % band compounds: 144 rounds a day can double a price in 8 rounds (80 minutes) and reach a 10× premium in about 25 rounds (about 4 hours), so a large premium takes hours of public trading, not days. A determined Sybil can therefore move up to B's whole NAV to A within a week, minus fees and what third parties capture. Detection is the real defence: the fair-play report (§9.5) flags executions far above the issuer's BVPS, treasury sales absorbed mostly by one buyer, and counterparty concentration; admins disqualify. |
-| **Pumping an illiquid AG** to raise the value of one's holdings. | Holdings are valued at the mark (§3.4.2), so a pump does count. What it costs: the mark is a VWAP over an hour that needs `markMinVolumeBps` of the outstanding shares (500 for a new AG) to change, so the pumper must buy that much at the pumped price; rule 3 is owner-level, so it must buy from *other* parties, and every other holder of the AG, the market maker (whose ask is at book plus half its spread) and the founding fund (which offers its allowance at book, §5.8.2) sell into the higher bids first, at the pumper's expense; the ±10 % band limits each auction's move. A pumped mark only lasts while the volume continues: without it the stored mark stays, but the next normal hour of trading resets it. **Residual:** two colluding owners can trade the minimum volume between them at a high price at fee cost, once the cheaper sellers are exhausted, and so raise the valuation of everyone's holdings of that AG, their own included; the band makes that take hours (+77 % in the six auctions of an hour at most). The fair-play report (§9.5) flags executions far above the issuer's BVPS and pairs of holders repeatedly on opposite sides of a symbol; admins disqualify. A world that wants no upside sets `rules.valuationCapAtBook`. |
+| **Sybil collusion** (one human registers several owner accounts, or two humans collude): B buys A's newly issued shares far above book, so A's BVPS rises. | Issues are sold only on the public market, so every other holder of A and the market maker can sell into such bids first; in an auction the uniform price lands near the lowest sellers (example below), so part of B's money flows to third parties. The stake limit, the issue limit (`maxIssueBpsPer7Days`, 10 % of the outstanding shares per 7 days) and the treasury limit bound how many shares can carry the premium. Registration `approval` mode and OIDC identities make Sybil accounts costly. With holdings marked to market (rules version 3), B's BVPS does not simply fall by the premium: its new shares are valued at the mark its own purchases set, once that mark has held for an hour (§3.4.2), so up to the cap (`maxMarkupBps`, 10 % above A's book value by default) the premium A banks costs B nothing but fees, and every other holder of A gains too. Only what B pays above the valuation price, at most the cap above book, is a loss for B, a transfer from B to A. **Residual, and weaker than it looks:** (1) the founding fund only sells its cumulative allowance; an accomplice can buy that allowance up at about fee cost (buying at book value is NAV-neutral while the mark is at book), and after that only the market maker's small quotes and other holders undercut the colluder's bid; (2) the ±10 % band compounds: 144 rounds a day can double a price in 8 rounds (80 minutes) and reach a 10× premium in about 25 rounds (about 4 hours), so a large premium takes hours of public trading, not days. A determined Sybil can therefore move up to B's whole NAV to A within a week, minus fees and what third parties capture, and the pair gains up to the cap on top of that transfer. Detection is the real defence: the fair-play report (§9.5) flags executions far above the issuer's BVPS, treasury sales absorbed mostly by one buyer, and counterparty concentration; admins disqualify. |
+| **Pumping an illiquid AG** to raise the value of one's holdings. | Holdings are valued at the mark (§3.4.2), so a pump counts, up to the cap. What it costs a single pumper: the mark is a VWAP over an hour that needs `markMinVolumeBps` of the outstanding shares (500 for a new AG) to change, so the pumper must buy that much at the pumped price; rule 3 is owner-level, so it must buy from *other* parties, and every other holder of the AG, the market maker (whose ask is at book plus half its spread) and the founding fund (which offers its allowance at book, §5.8.2) sell into the higher bids first, at the pumper's expense; the ±10 % band limits each auction's move. **Two colluding owners** gain from a pump: the buyer's holding is valued at the VWAP it just paid, so up to the cap buying is NAV-neutral for it apart from fees; the seller banks the premium, and every holder of that AG, both of them included, gains. Without the cap, a 25 % stake (25 000 shares of an AG with P₀ = A$ 10) in a mark 40 % above book would gain 25 000 · A$ 4 = A$ 100 000, 1 000 bps of score, and more for a larger pump; the band allows a final price 77 % above book after the six auctions of an hour, with an hourly VWAP of about +41 % if each auction trades the same volume. A pumped mark does not fade by itself: an hour with less than `markMinVolumeBps` traded keeps the stored mark (§3.4.1), so it lasts until an hour with enough volume at other prices, in a thin market possibly to the season end. What bounds it: (1) the cap: holdings count at most `maxMarkupBps` (10 %) above the issuer's previous book value however high the mark goes, so the 25 % stake above gains at most A$ 25 000, 250 bps of score, and whatever the pair pays above the cap is only a transfer between them; (2) the mark an hour ago: above book, holdings count only as far as the mark of the previous, non-overlapping hour also reached it, so a single pumped hour counts nothing and the pair must trade the minimum volume at the pumped price for two windows; (3) the founding fund's offer at book while it has allowance (example below); (4) the fair-play report (§9.5) flags executions far above the issuer's BVPS and pairs of holders repeatedly on opposite sides of a symbol; admins review it and disqualify. **Residual:** within the cap, a colluding pair can raise every holder's score of a thin AG at fee cost and keep it there. A world that wants no upside at all sets `rules.maxMarkupBps` to 0. |
 | **Dumping to depress a rival's holdings** (sell X cheaply so that every holder of X is marked down). | Holdings are valued at most `maxMarkdownBps` below the issuer's previous book value (§3.4.2; by default 0, never below book), however low the dump goes; with a floor more than 15 % below book, the fundamental house trader buys below 85 % of book before the floor is reached. Costs the attacker real money: rule 3 is owner-level in both modes, so the shares must be sold to other parties below value (including the fundamental house trader, which buys below 85 % of book); VWAP over a window with minimum volume; the effect lasts until the next normal trades. **Residual:** two colluding owners can wash X between themselves at the bottom of the band at fee cost, once the fundamental trader's daily quota (1 % of the outstanding shares) is used up; the fair-play report flags pairs of holders repeatedly on opposite sides of the same symbol. Around the season end the final mark uses the same window and volume threshold, so a last-hour dump needs at least `markMinVolumeBps` of the shares sold below value, like any other dump. |
 | **Wash trades** to fake volume or set marks. | Rule 3 (no owner may have buy and sell orders in the same symbol across its AGs, in call and continuous mode), rule 4 (owner-level self-trade prevention, continuous mode), rule 1. Volume has no effect on scores. **Residual:** washing between two colluding owners (see Sybil collusion and Dumping). |
 | **Spoofing the indicative price** in call mode. | Cancel lock before each auction (rule 8) and a random auction end (§4.6). |
@@ -764,7 +791,7 @@ The complete list, with types and limits, is `WorldConfig` in `docs/openapi.yaml
 | `rules.markWindowSeconds` | 3 600 | §3.4.1 |
 | `rules.markMinVolumeBps` | 50 | §3.4.1 |
 | `rules.maxMarkdownBps` | 0 | §3.4.2: holdings at the mark, but never below book |
-| `rules.valuationCapAtBook` | `false` | §3.4.2: `true` caps holdings at book value (rules version 2) |
+| `rules.maxMarkupBps` | 1 000 | §3.4.2: holdings at most 10 % above book, and above book at most the mark an hour ago; 0 caps holdings at book value (rules version 2) |
 | `rules.liquidationNavBps` | 100 | §3.10 |
 | `rules.liquidationDays` | 3 | §3.10 |
 | `rules.agentsPerOwner` | 3 | §2.3 |
@@ -1434,7 +1461,7 @@ log is never rewritten.
 
 *Clarification:* `v` is also the engine's rules version: it changes whenever the engine would
 decide the same commands differently (version 2: the house agents of §5.8; version 3: holdings
-valued at the mark with a floor at or below book, §3.4.2), because a world's log
+valued at the mark between a floor at or below book and a cap above it, §3.4.2), because a world's log
 is replayed and its commands re-decided (`verify-world`, §5.9). The server refuses to load a world
 whose events carry another version, with a message naming both versions, instead of continuing it
 under different rules; such a world is run with the engine that created it. The decoder
